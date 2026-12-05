@@ -120,9 +120,14 @@ pub fn run_catalog(
     let (current_hash, current_map) = signature.unwrap_or_default();
     let mut probed_versions = std::collections::BTreeMap::new();
     if cache.is_some() {
-        let adapters: std::collections::BTreeSet<crate::rule::model::AdapterId> = catalog
+        // Probe only adapters used by rules whose scope matches at least one
+        // index path — the same predicate that gates batch execution. A rule
+        // with no targets cannot run, and when its scope later matches the
+        // version-map mismatch forces re-evaluation.
+        let adapters: std::collections::BTreeSet<crate::rule::model::AdapterId> = contexts
             .iter()
-            .flat_map(|r| r.checks.iter())
+            .filter(|ctx| snapshot.entries.iter().any(|e| ctx.scope.matches(&e.path)))
+            .flat_map(|ctx| ctx.rule.checks.iter())
             .filter_map(|c| match c {
                 crate::rule::loader::ResolvedCheck::External { adapter, .. } => Some(*adapter),
                 _ => None,
