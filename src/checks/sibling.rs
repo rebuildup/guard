@@ -46,6 +46,7 @@ pub fn run(config: &SiblingConfig, ctx: &RuleContext, snapshot: &IndexSnapshot) 
                     .collect::<Vec<_>>()
                     .join(", ");
                 out.push(Violation {
+                    required: ctx.rule.file.required,
                     rule_id: ctx.rule.id.clone(),
                     rule_title: ctx.rule.file.title.clone(),
                     check: "path.sibling".to_string(),

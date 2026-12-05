@@ -1,6 +1,10 @@
 use guard::adapters;
+use guard::cache::ConformanceCache;
 use guard::checks;
 use guard::commands;
+use guard::config;
+use guard::doctor;
+use guard::hook;
 use guard::index;
 use guard::report::Report;
 use guard::rule::loader;
@@ -23,14 +27,22 @@ fn main() -> ExitCode {
             println!("{NAME} {VERSION}");
             ExitCode::SUCCESS
         }
+        Invocation::Setup { uninstall } => run_setup(uninstall),
         Invocation::Check {
             rules,
             root,
             no_cache,
-        } => run_check(&rules, &root, no_cache),
+            all,
+        } => run_check(&rules, &root, no_cache, all),
+        Invocation::Status => run_status(),
+        Invocation::Doctor => {
+            let (out, code) = doctor::run();
+            print!("{out}");
+            ExitCode::from(code)
+        }
         Invocation::Invalid(argument) => {
             eprintln!(
-                "error: unrecognized argument `{}`\n\nUsage: {NAME} [--help] [--version] check --rules <dir> [--rules <dir>...] [--root <path>]",
+                "error: unrecognized argument `{}`\n\nUsage: {NAME} [--help] [--version] <command>\n\nCommands:\n  setup [--uninstall]  install or remove the global pre-commit hook\n  check                check the git index against the rule catalog\n  status               show configuration, catalog, and cache state\n  doctor               diagnose hook, rules, tools, and cache",
                 argument.to_string_lossy()
             );
             ExitCode::from(2)
@@ -42,11 +54,17 @@ fn main() -> ExitCode {
 enum Invocation {
     Help,
     Version,
+    Setup {
+        uninstall: bool,
+    },
     Check {
         rules: Vec<PathBuf>,
         root: PathBuf,
         no_cache: bool,
+        all: bool,
     },
+    Status,
+    Doctor,
     Invalid(OsString),
 }
 
@@ -68,16 +86,41 @@ fn parse_invocation(args: &[OsString]) -> Invocation {
             Invocation::Invalid(args[1].clone())
         };
     }
-    if first == "check" {
-        return parse_check(&args[1..]);
+    match first.to_string_lossy().as_ref() {
+        "setup" => parse_setup(&args[1..]),
+        "check" => parse_check(&args[1..]),
+        "status" => {
+            if args.len() == 1 {
+                Invocation::Status
+            } else {
+                Invocation::Invalid(args[1].clone())
+            }
+        }
+        "doctor" => {
+            if args.len() == 1 {
+                Invocation::Doctor
+            } else {
+                Invocation::Invalid(args[1].clone())
+            }
+        }
+        _ => Invocation::Invalid(first.clone()),
     }
-    Invocation::Invalid(first.clone())
+}
+
+fn parse_setup(args: &[OsString]) -> Invocation {
+    match args {
+        [] => Invocation::Setup { uninstall: false },
+        [a] if a == "--uninstall" => Invocation::Setup { uninstall: true },
+        [a] => Invocation::Invalid(a.clone()),
+        [a, ..] => Invocation::Invalid(a.clone()),
+    }
 }
 
 fn parse_check(args: &[OsString]) -> Invocation {
     let mut rules = Vec::new();
     let mut root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut no_cache = false;
+    let mut all = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].to_string_lossy().into_owned();
@@ -97,21 +140,47 @@ fn parse_check(args: &[OsString]) -> Invocation {
                 root = PathBuf::from(v);
             }
             "--no-cache" => no_cache = true,
+            "--all" => all = true,
             other => return Invocation::Invalid(OsString::from(other)),
         }
         i += 1;
-    }
-    if rules.is_empty() {
-        return Invocation::Invalid(OsString::from("check requires --rules <dir>"));
     }
     Invocation::Check {
         rules,
         root,
         no_cache,
+        all,
     }
 }
 
-fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool) -> ExitCode {
+fn run_setup(uninstall: bool) -> ExitCode {
+    let result = if uninstall {
+        hook::uninstall()
+    } else {
+        hook::setup()
+    };
+    match result {
+        Ok(actions) => {
+            for a in &actions {
+                println!("guard: {a}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("guard: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitCode {
+    let roots = match config::rule_roots(rules) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("guard: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let snapshot = match index::load_snapshot(root) {
         Ok(s) => s,
         Err(e) => {
@@ -127,7 +196,7 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let catalog = match loader::load_catalog_with_registry(rules, registry.as_ref()) {
+    let catalog = match loader::load_catalog_with_registry(&roots, registry.as_ref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("guard: rule catalog load failed\n{e}");
@@ -142,7 +211,7 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool) -> ExitCode {
     } else {
         index::git_dir(root)
             .ok()
-            .map(|dir| guard::cache::ConformanceCache::load(&dir))
+            .map(|dir| ConformanceCache::load(&dir))
     };
     let (violations, diagnostics) =
         checks::run_catalog(&catalog.rules, &snapshot, &mut runner, cache.as_mut());
@@ -151,17 +220,66 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool) -> ExitCode {
     {
         eprintln!("guard: warning: conformance cache save failed: {e}");
     }
-    let report = Report {
+    let mut report = Report {
         violations,
         diagnostics,
     };
+    if all {
+        report.escalate_all();
+    }
     print!("{}", report.render());
     ExitCode::from(report.exit_code())
 }
 
+fn run_status() -> ExitCode {
+    let mut out = String::new();
+    match config::config_dir() {
+        Some(dir) => out.push_str(&format!("config dir: {}\n", dir.display())),
+        None => out.push_str("config dir: (unresolved)\n"),
+    }
+    match config::rule_roots(&[]) {
+        Ok(roots) => {
+            for r in &roots {
+                out.push_str(&format!("rule root: {}\n", r.display()));
+            }
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if let Ok(snapshot) = index::load_snapshot(&cwd) {
+                let repo_root = snapshot.root.clone();
+                let registry = commands::load_registry(&snapshot, Path::new(&repo_root))
+                    .ok()
+                    .flatten();
+                match loader::load_catalog_with_registry(&roots, registry.as_ref()) {
+                    Ok(cat) => {
+                        out.push_str(&format!("catalog: {} rule(s)\n", cat.rules.len()));
+                        for line in doctor::tool_report(&roots) {
+                            out.push_str(&format!("{line}\n"));
+                        }
+                    }
+                    Err(e) => out.push_str(&format!("catalog: load failed\n{e}")),
+                }
+                if let Ok(git_dir) = index::git_dir(&cwd) {
+                    let cache = ConformanceCache::load(&git_dir);
+                    let (rules, snapshots) = cache.stats();
+                    out.push_str(&format!(
+                        "cache: {} rule(s), {} snapshot(s) at {}\n",
+                        rules,
+                        snapshots,
+                        ConformanceCache::path_for_git_dir(&git_dir).display()
+                    ));
+                }
+            } else {
+                out.push_str("repo: (not inside a git worktree)\n");
+            }
+        }
+        Err(e) => out.push_str(&format!("rules: {e}\n")),
+    }
+    print!("{out}");
+    ExitCode::SUCCESS
+}
+
 fn print_help() {
     println!(
-        "{NAME} {VERSION}\n\nA development scaffold for a Git pre-commit rule enforcement CLI.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} check --rules <dir> [--rules <dir>...] [--root <path>] [--no-cache]"
+        "{NAME} {VERSION}\n\nEnforce concrete development rules on the Git index from a global pre-commit hook.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} setup [--uninstall]\n  {NAME} check [--rules <dir>...] [--root <path>] [--no-cache] [--all]\n  {NAME} status\n  {NAME} doctor"
     );
 }
 
@@ -190,7 +308,7 @@ mod tests {
     fn check_requires_rules_dir() {
         assert!(matches!(
             parse_invocation(&args(&["check"])),
-            Invocation::Invalid(_)
+            Invocation::Check { .. }
         ));
     }
 
@@ -209,6 +327,7 @@ mod tests {
                 rules,
                 root,
                 no_cache,
+                all,
             } => {
                 assert_eq!(
                     rules,
@@ -216,6 +335,24 @@ mod tests {
                 );
                 assert_eq!(root, PathBuf::from("/tmp/x"));
                 assert!(!no_cache);
+                assert!(!all);
+            }
+            other => panic!("expected Check, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_parses_all_and_no_cache() {
+        match parse_invocation(&args(&["check", "--all", "--no-cache"])) {
+            Invocation::Check {
+                rules,
+                no_cache,
+                all,
+                ..
+            } => {
+                assert!(rules.is_empty());
+                assert!(no_cache);
+                assert!(all);
             }
             other => panic!("expected Check, got {other:?}"),
         }
@@ -233,6 +370,24 @@ mod tests {
     fn parse_check_missing_value_is_invalid() {
         assert!(matches!(
             parse_check(&args(&["--rules"])),
+            Invocation::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn setup_and_doctor_subcommands() {
+        assert_eq!(
+            parse_invocation(&args(&["setup"])),
+            Invocation::Setup { uninstall: false }
+        );
+        assert_eq!(
+            parse_invocation(&args(&["setup", "--uninstall"])),
+            Invocation::Setup { uninstall: true }
+        );
+        assert_eq!(parse_invocation(&args(&["status"])), Invocation::Status);
+        assert_eq!(parse_invocation(&args(&["doctor"])), Invocation::Doctor);
+        assert!(matches!(
+            parse_invocation(&args(&["setup", "--bogus"])),
             Invocation::Invalid(_)
         ));
     }

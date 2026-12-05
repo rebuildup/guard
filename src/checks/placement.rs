@@ -76,6 +76,7 @@ fn compile_rules(config: &PlacementConfig) -> Vec<CompiledRule> {
 
 fn violation(ctx: &RuleContext, path: &str, condition: &str) -> Violation {
     Violation {
+        required: ctx.rule.file.required,
         rule_id: ctx.rule.id.clone(),
         rule_title: ctx.rule.file.title.clone(),
         check: "path.placement".to_string(),
