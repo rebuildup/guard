@@ -1,0 +1,120 @@
+schema_version: 1
+profile_version: 0.1.0
+updated_at: "2026-12-05"
+status: initial-scaffold
+
+stack:
+  app_type: cross-platform CLI
+  language: Rust
+  package_manager: Cargo
+  toolchain:
+    rust: "1.100.1"
+    bun: "1.4.5"
+    shellcheck: "0.11.0"
+    jactionlint: "2.7.0"
+    authority: mise.toml
+  edition: "2024"
+  targets:
+    - windows-native
+    - macos
+    - linux
+    - wsl-as-linux
+
+guidance_sources:
+  - name: Cargo build, test, and locking semantics
+    source: https://doc.rust-lang.org/cargo/
+    checked_at: "2026-12-05"
+  - name: Rust formatting validation
+    source: https://doc.rust-lang.org/stable/rustfmt/
+    checked_at: "2026-12-05"
+  - name: Clippy validation
+    source: https://doc.rust-lang.org/stable/clippy/
+    checked_at: "2026-12-05"
+  - name: GitHub Actions workflow syntax and hosted runner model
+    source: https://docs.github.com/actions
+    checked_at: "2026-12-05"
+
+verification_taxonomy:
+  unit:
+    meaning: small pure logic is tested without external boundaries
+    current_examples:
+      - command-line invocation parsing in src/main.rs
+  smoke:
+    meaning: the compiled CLI starts and exposes its currently supported help/version surface
+    current_examples:
+      - cargo run --locked -- --help
+      - cargo run --locked -- --version
+  integration:
+    meaning: all targets compile and tests run through the same Cargo dependency resolution
+    current_examples:
+      - cargo test --locked --all-targets --all-features
+      - cargo build --locked --all-targets --all-features
+      - bun scripts/quality/vendored-skills-contract.mts
+      - jactionlint .github/workflows/ci.yml
+  contract:
+    meaning: rule schema, checker adapter inputs, and enforcement results remain compatible
+    status: required when the rule engine is implemented; no implementation exists yet
+  end_to_end:
+    meaning: a temporary Git repository exercises the pre-commit path against the Git index
+    status: required when hook execution is implemented; no implementation exists yet
+  differential:
+    meaning: full-scan and incremental-scan results are compared on the same Git index snapshot
+    status: required when incremental inspection is implemented; no implementation exists yet
+
+change_type_mapping:
+  pure_rust_logic:
+    required: validate:fast
+  cargo_manifest_or_lockfile:
+    required: validate:integration
+  process_filesystem_or_git_boundary:
+    required: validate:integration plus the platform matrix in CI
+  rule_schema_or_checker_adapter:
+    required: validate:integration plus contract tests when the engine exists
+  hook_execution:
+    required: validate:integration plus end-to-end temporary-repository tests when implemented
+  release_candidate:
+    required: validate:release plus the full applicable platform matrix
+
+entrypoints:
+  fast: mise run validate:fast
+  integration: mise run validate:integration
+  release: mise run validate:release
+
+ci:
+  workflow: .github/workflows/ci.yml
+  trigger_semantics:
+    pull_request: integration validation for ticket and release pull requests
+    push_main_or_release: post-integration validation without duplicating ticket-branch pull_request runs
+    workflow_dispatch: manual validation
+  jobs:
+    rust:
+      matrix:
+        - ubuntu-latest
+        - macos-latest
+        - windows-latest
+      timeout_minutes: 15
+      rationale: the product requirement is cross-platform; the scaffold is small enough that the platform matrix is the representative integration gate
+  concurrency:
+    cancels_superseded_validation: true
+  permissions:
+    contents: read
+
+failure_policy:
+  fail_closed: true
+  successful_claims_require:
+    - current candidate SHA or a reproducible local working tree state
+    - the canonical entry point actually executed
+    - no skipped required validation
+    - no ignored failing exit status
+    - vendored Agent Skills match skills-lock.json computed hashes
+  prohibited:
+    - treating unreadable rule definitions as success
+    - treating missing required checks as success
+    - reusing stale validation after the candidate changes
+    - presenting mock-only checks as integration evidence
+
+current_limits:
+  - The inspection engine, rule schema, hook runner, state store, and external checker adapters are not implemented.
+  - The scaffold has no external Rust dependencies, so dependency advisory automation is not yet configured.
+  - Package or installer artifacts do not exist; release validation currently means compile-time release validation only.
+  - The GitHub remote does not exist yet because the public project name is undecided.

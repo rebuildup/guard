@@ -1,0 +1,48 @@
+[tools]
+rust = "1.100.1"
+bun = "1.4.5"
+shellcheck = "0.11.0"
+jactionlint = "2.7.0"
+
+[tasks."validate:fast"]
+description = "Run fast formatting, static analysis, and unit validation"
+run = [
+  "cargo fmt --all -- --check",
+  "shellcheck scripts/worktree/setup.sh scripts/worktree/teardown.sh",
+  "bun scripts/quality/vendored-skills-contract.mts",
+  "jactionlint .github/workflows/ci.yml",
+  "cargo clippy --locked --all-targets --all-features -- -D warnings",
+  "cargo test --locked --all-targets --all-features",
+]
+
+[tasks."validate:integration"]
+description = "Run the ticket integration gate"
+run = [
+  "cargo fmt --all -- --check",
+  "shellcheck scripts/worktree/setup.sh scripts/worktree/teardown.sh",
+  "bun scripts/quality/vendored-skills-contract.mts",
+  "jactionlint .github/workflows/ci.yml",
+  "cargo clippy --locked --all-targets --all-features -- -D warnings",
+  "cargo test --locked --all-targets --all-features",
+  "cargo build --locked --all-targets --all-features",
+]
+
+[tasks."validate:release"]
+description = "Run the release candidate gate"
+run = [
+  "cargo fmt --all -- --check",
+  "shellcheck scripts/worktree/setup.sh scripts/worktree/teardown.sh",
+  "bun scripts/quality/vendored-skills-contract.mts",
+  "jactionlint .github/workflows/ci.yml",
+  "cargo clippy --locked --all-targets --all-features -- -D warnings",
+  "cargo test --locked --all-targets --all-features",
+  "cargo build --locked --release --all-features",
+]
+
+[tasks."worktree:setup"]
+description = "Prepare this worktree; every worktree frontend calls this"
+run = "bash scripts/worktree/setup.sh"
+
+[tasks."worktree:teardown"]
+description = "Release out-of-tree resources before this worktree is removed"
+run = "bash scripts/worktree/teardown.sh"
