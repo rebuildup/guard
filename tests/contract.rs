@@ -945,6 +945,7 @@ fn assert_same_results(
     );
 }
 
+#[cfg(unix)]
 fn count_lines(p: &Path) -> usize {
     fs::read_to_string(p)
         .map(|s| s.lines().count())
@@ -1112,6 +1113,7 @@ JSON
 exit 0
 "#;
 
+#[cfg(unix)]
 fn file_local_oxlint_rule() -> String {
     r#"{
   "schema_version": 1, "title": "t", "summary": "s",
