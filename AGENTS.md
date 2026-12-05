@@ -1,6 +1,6 @@
 # Agent Contract
 
-このリポジトリは、Git indexを対象に具体的な開発規約を pre-commit hook で強制する Rust CLI を開発する。公開名は未確定であり、Cargo manifest の `guard` はローカル作業識別子にすぎない。公開リポジトリ名・配布名として確定してはいけない。
+このリポジトリは、Git indexを対象に具体的な開発規約を pre-commit hook で強制する Rust CLI `guard` を開発する。`guard` は project、repository、binary の正式名である。
 
 ## Canonical authorities
 

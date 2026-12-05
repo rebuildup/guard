@@ -115,6 +115,5 @@ failure_policy:
 
 current_limits:
   - The inspection engine, rule schema, hook runner, state store, and external checker adapters are not implemented.
-  - The scaffold has no external Rust dependencies, so dependency advisory automation is not yet configured.
+  - The scaffold has no external Rust dependencies. Dependabot is configured for Cargo and GitHub Actions; Cargo advisory evaluation remains inactive until dependencies are introduced.
   - Package or installer artifacts do not exist; release validation currently means compile-time release validation only.
-  - The GitHub remote does not exist yet because the public project name is undecided.
