@@ -66,4 +66,4 @@ Rust の `target/` を worktree 間で共有しない。詳細は `.agents/skill
 - 規約違反、規約読み込み失敗、必須検査の未実施を成功として報告しない
 - 実装前の責務・命名・影響範囲は `system-quality` と `code-naming` に従う
 - user へ返す判断は `engineering-decisions` の escalation 条件に限定する
-- global git hook への適用、常駐プロセス、コミット時 network 通信、AI モデル依存は今回の設計範囲外であり、導入する場合は ADR で再決定する
+- v0.1.0 の製品スコープは [ADR-0006](docs/adr/ADR-0006-enforcement-scope.md) と [Issue #7](https://github.com/rebuildup/guard/issues/7) に従う。global Git hook は製品の対象とする。常駐プロセス、コミット時 network 通信、AI モデル依存は非対象とする。
