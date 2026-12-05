@@ -51,7 +51,7 @@ built-in checker は path・Git index metadata・最小限の file content marke
 | `path.sibling` | 同一 directory 内の正規化名衝突 | `aliases`: `{ "variant": "canonical" }` の object (省略時は大小文字・区切り文字の正規化のみ)。同一 directory で正規化後に同名となる entry を拒否。 |
 | `path.placement` | 配置規則 | `rules`: `[{ "paths": [glob], "require_prefix": "..." または "forbid_tracked": true }]` の配列。`forbid_tracked` は index に存在すること自体を違反とする。 |
 | `tree.child-count` | directory の子数 | `child_count`: 整数。ある directory の子 entry 数がこの値と等しい場合に違反。`count_files` / `count_directories`: 既定 `true`。repository root 自体は評価対象外とする。単一 child directory の拒否は `child_count: 1`。 |
-| `tree.evidence` | 機械可読な証跡の要求 | `evidence`: 証跡を示す glob (例: 同一 directory の `*.status.json`) または frontmatter key 名。`targets` は `scope` で絞る。証跡が見つからない対象を違反とする。 |
+| `tree.evidence` | 機械可読な証跡の要求 | `evidence`: 証跡を示す glob (例: 同一 directory の `*.status.json`)。`/` を含まない glob は同一 directory 内の basename に、含む glob は repo 相対 path に適用する。対象 path と同じ directory に証跡が存在しない場合を違反とする。frontmatter key 形式は v1 未対応。 |
 
 ### external check
 
