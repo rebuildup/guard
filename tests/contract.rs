@@ -738,6 +738,23 @@ fn command_matching_output_is_clean() {
 }
 
 #[test]
+fn command_empty_contracts_needs_no_registry() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    // No `.guard/commands.json` in the index: a rule with an empty contract
+    // list has no targets, so the missing registry must not be an error.
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "generated.json",
+        "command",
+        r#"{"contracts":[]}"#,
+    );
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+}
+
+#[test]
 fn command_unregistered_contract_fails_catalog_load() {
     let f = Fixture::new();
     f.stage("src/a.ts", "x");

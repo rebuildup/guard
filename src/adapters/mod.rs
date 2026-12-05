@@ -254,6 +254,9 @@ impl<'a> ExternalRunner<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let registry = self.registry.clone().ok_or_else(|| {
             "command adapter requires a `.guard/commands.json` registry in the index".to_string()
         })?;
