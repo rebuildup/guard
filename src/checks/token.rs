@@ -30,6 +30,7 @@ pub fn run(config: &TokenConfig, ctx: &RuleContext, snapshot: &IndexSnapshot) ->
             for token in names::tokenize(seg) {
                 if let Some(canonical) = map.get(&token) {
                     out.push(Violation {
+                required: ctx.rule.file.required,
                         rule_id: ctx.rule.id.clone(),
                         rule_title: ctx.rule.file.title.clone(),
                         check: "path.token".to_string(),

@@ -24,6 +24,7 @@ pub fn run(config: &PatternConfig, ctx: &RuleContext, snapshot: &IndexSnapshot) 
         };
         if hit {
             out.push(Violation {
+                required: ctx.rule.file.required,
                 rule_id: ctx.rule.id.clone(),
                 rule_title: ctx.rule.file.title.clone(),
                 check: "path.pattern".to_string(),

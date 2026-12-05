@@ -55,6 +55,7 @@ pub fn run(
         if count == config.child_count {
             let pseudo = format!("{dir}/");
             out.push(Violation {
+                required: ctx.rule.file.required,
                 rule_id: ctx.rule.id.clone(),
                 rule_title: ctx.rule.file.title.clone(),
                 check: "tree.child-count".to_string(),

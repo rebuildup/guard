@@ -33,6 +33,8 @@ pub struct Violation {
     pub message: String,
     /// Optional concrete fix suggestion.
     pub suggestion: Option<String>,
+    /// `false` for advisory (`required: false`) rules: reported as warnings.
+    pub required: bool,
 }
 
 /// Diagnostics that are not violations but still fail the run when required.
@@ -40,6 +42,8 @@ pub struct Violation {
 pub struct CheckDiagnostic {
     pub rule_id: String,
     pub message: String,
+    /// Advisory-rule diagnostics render as warnings and do not fail the run.
+    pub required: bool,
 }
 
 pub struct RuleContext<'a> {
@@ -103,6 +107,7 @@ pub fn run_catalog(
             Err(e) => diagnostics.push(CheckDiagnostic {
                 rule_id: rule.id.clone(),
                 message: format!("rule setup failed: {e}"),
+                required: rule.file.required,
             }),
         }
     }
@@ -197,6 +202,7 @@ pub fn run_catalog(
                     diagnostics.push(CheckDiagnostic {
                         rule_id: rule.id.clone(),
                         message: format!("external check `{}` failed: {e}", adapter.as_str()),
+                        required: rule.file.required,
                     });
                 }
             }
@@ -233,6 +239,7 @@ pub fn run_catalog(
                             },
                             message: rule.file.message.replace("{path}", &path),
                             suggestion: None,
+                            required: rule.file.required,
                         });
                     }
                 }
@@ -271,6 +278,7 @@ pub fn run_catalog(
                 rule_id: "guard".to_string(),
                 message: "index changed while checks ran; conformance cache was not updated"
                     .to_string(),
+                required: true,
             });
         }
     }

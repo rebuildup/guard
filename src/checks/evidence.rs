@@ -44,6 +44,7 @@ pub fn run(config: &EvidenceConfig, ctx: &RuleContext, snapshot: &IndexSnapshot)
             .unwrap_or(false);
         if !found {
             out.push(Violation {
+                required: ctx.rule.file.required,
                 rule_id: ctx.rule.id.clone(),
                 rule_title: ctx.rule.file.title.clone(),
                 check: "tree.evidence".to_string(),

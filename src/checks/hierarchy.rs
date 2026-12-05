@@ -38,6 +38,7 @@ pub fn run(
                 .collect();
             if !shared.is_empty() {
                 out.push(Violation {
+                    required: ctx.rule.file.required,
                     rule_id: ctx.rule.id.clone(),
                     rule_title: ctx.rule.file.title.clone(),
                     check: "path.hierarchy".to_string(),

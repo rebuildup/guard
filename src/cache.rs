@@ -236,6 +236,11 @@ impl ConformanceCache {
         }
     }
 
+    /// Number of cached rule entries and retained snapshots (status/doctor).
+    pub fn stats(&self) -> (usize, usize) {
+        (self.state.rules.len(), self.state.snapshots.len())
+    }
+
     /// Drop entries for rules no longer in the catalog.
     pub fn retain_rules(&mut self, ids: &BTreeSet<String>) {
         let before = self.state.rules.len();
