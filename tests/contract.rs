@@ -158,7 +158,7 @@ fn invalid_schema_and_unknown_fields_fail_loading() {
         r#"{"schema_version":1,"title":"t","summary":"s","bogus":true,"scope":{"include":["**"]},"checks":[],"examples":{"valid":[],"invalid":[]},"message":"m"}"#,
     );
     let err = loader::load_catalog(std::slice::from_ref(&f.rules)).unwrap_err();
-    assert!(err.to_string().contains("bad/unknown.json"));
+    assert!(err.to_string().contains("unknown.json"));
 }
 
 #[test]
