@@ -784,21 +784,30 @@ fn command_contracts_empty_is_valid_without_registry() {
 
 // ---------- real tool integration (skipped when the tool is absent) ----------
 
-fn tool_on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| {
-            std::env::split_paths(&p).any(|d| {
-                let c = d.join(name);
-                c.is_file()
-            })
-        })
+/// A tool counts as available only if it resolves on PATH *and* answers a
+/// `--version` probe. Version-manager shims that exist but are not activated
+/// (e.g. bare `mise` shims outside `mise run`) correctly count as absent.
+fn tool_works(names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        let Some(p) = commands::resolve_on_path(name, None) else {
+            return false;
+        };
+        guard::adapters::run_process(
+            &p,
+            &["--version".to_string()],
+            Path::new("/"),
+            std::time::Duration::from_secs(15),
+            None,
+        )
+        .map(|o| o.status.success())
         .unwrap_or(false)
+    })
 }
 
 #[test]
 fn oxlint_real_tool_flags_debugger_and_ignores_unstaged() {
-    if !tool_on_path("oxlint") {
-        eprintln!("skip: oxlint not on PATH");
+    if !tool_works(&["oxlint"]) {
+        eprintln!("skip: oxlint not usable");
         return;
     }
     let f = Fixture::new();
@@ -830,8 +839,8 @@ fn oxlint_real_tool_flags_debugger_and_ignores_unstaged() {
 
 #[test]
 fn knip_real_tool_flags_unused_file() {
-    if !tool_on_path("knip") {
-        eprintln!("skip: knip not on PATH");
+    if !tool_works(&["knip"]) {
+        eprintln!("skip: knip not usable");
         return;
     }
     let f = Fixture::new();
@@ -855,8 +864,8 @@ fn knip_real_tool_flags_unused_file() {
 
 #[test]
 fn ast_grep_real_tool_flags_transparent_reexport() {
-    if !(tool_on_path("ast-grep") || tool_on_path("sg")) {
-        eprintln!("skip: ast-grep not on PATH");
+    if !(tool_works(&["ast-grep", "sg"])) {
+        eprintln!("skip: ast-grep not usable");
         return;
     }
     let f = Fixture::new();
