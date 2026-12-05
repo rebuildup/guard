@@ -14,6 +14,7 @@ mod token;
 
 use crate::index::IndexSnapshot;
 use crate::rule::loader::{BuiltinParams, LoadedRule, ScopeMatcher};
+use crate::rule::model::Granularity;
 use globset::GlobSet;
 use std::collections::BTreeMap;
 
@@ -76,54 +77,105 @@ impl<'a> RuleContext<'a> {
     }
 }
 
-/// Run every builtin check of every rule in the catalog against the snapshot.
+/// Run every check of every rule in the catalog against the snapshot.
 ///
-/// External checks are reported as diagnostics because their adapters are not
-/// implemented yet; a required rule with an unexecuted check never passes.
+/// Builtin checks run in-process; external checks are batched by
+/// `(adapter, config, version)` and executed by `runner` on a materialized
+/// index. A required check that cannot execute produces a diagnostic, never a
+/// silent pass.
 pub fn run_catalog(
     catalog: &[LoadedRule],
     snapshot: &IndexSnapshot,
+    runner: &mut crate::adapters::ExternalRunner,
 ) -> (Vec<Violation>, Vec<CheckDiagnostic>) {
     let mut violations = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut contexts: Vec<RuleContext> = Vec::new();
 
     for rule in catalog {
-        let ctx = match RuleContext::new(rule) {
-            Ok(c) => c,
-            Err(e) => {
-                diagnostics.push(CheckDiagnostic {
-                    rule_id: rule.id.clone(),
-                    message: format!("rule setup failed: {e}"),
-                });
-                continue;
+        match RuleContext::new(rule) {
+            Ok(ctx) => contexts.push(ctx),
+            Err(e) => diagnostics.push(CheckDiagnostic {
+                rule_id: rule.id.clone(),
+                message: format!("rule setup failed: {e}"),
+            }),
+        }
+    }
+
+    // Builtin checks run per rule.
+    for ctx in &contexts {
+        for check in &ctx.rule.checks {
+            if let crate::rule::loader::ResolvedCheck::Builtin {
+                checker, params, ..
+            } = check
+            {
+                let mut found = run_builtin(*checker, params, ctx, snapshot);
+                found.retain(|v| !ctx.is_excepted(&v.path));
+                violations.extend(found);
             }
-        };
-        for check in &rule.checks {
-            match check {
-                crate::rule::loader::ResolvedCheck::Builtin {
-                    checker, params, ..
-                } => {
-                    let mut found = run_builtin(*checker, params, &ctx, snapshot);
-                    found.retain(|v| !ctx.is_excepted(&v.path));
-                    violations.extend(found);
-                }
-                crate::rule::loader::ResolvedCheck::External {
-                    adapter,
-                    adapter_version,
-                    ..
-                } => {
-                    let version = adapter_version
-                        .as_deref()
-                        .map(|v| format!(" {v}"))
-                        .unwrap_or_default();
+        }
+    }
+
+    // Batch identical external checks and run each batch once.
+    let batches = crate::adapters::plan_batches(catalog);
+    for (adapter, members) in batches {
+        // Skip the tool entirely when no member rule's scope matches any index
+        // path: an inapplicable check must not launch the tool.
+        let member_ids: std::collections::BTreeSet<&str> =
+            members.iter().map(|(r, _, _)| r.id.as_str()).collect();
+        let any_targets = contexts.iter().any(|ctx| {
+            member_ids.contains(ctx.rule.id.as_str())
+                && snapshot.entries.iter().any(|e| ctx.scope.matches(&e.path))
+        });
+        if !any_targets {
+            continue;
+        }
+        let config = members.first().map(|(_, c, _)| *c).unwrap();
+        let version = members.first().and_then(|(_, _, v)| v.as_deref());
+        match runner.run_batch(adapter, config, version) {
+            Err(e) => {
+                for (rule, _, _) in &members {
                     diagnostics.push(CheckDiagnostic {
                         rule_id: rule.id.clone(),
-                        message: format!(
-                            "external check `{}`{} is not executed: adapter is not implemented",
-                            adapter.as_str(),
-                            version
-                        ),
+                        message: format!("external check `{}` failed: {e}", adapter.as_str()),
                     });
+                }
+            }
+            Ok(findings) => {
+                for (rule, _, _) in &members {
+                    let Some(ctx) = contexts.iter().find(|c| std::ptr::eq(c.rule, *rule)) else {
+                        continue;
+                    };
+                    let mut seen = std::collections::BTreeSet::new();
+                    for f in &findings {
+                        let applies = match &f.path {
+                            Some(p) => {
+                                ctx.scope.matches(p)
+                                    && !ctx.is_excepted(p)
+                                    && seen.insert((p.clone(), f.code.clone(), f.message.clone()))
+                            }
+                            // Whole-project findings apply only to
+                            // project-global rules.
+                            None => rule.granularity() == Granularity::ProjectGlobal,
+                        };
+                        if !applies {
+                            continue;
+                        }
+                        let path = f.path.clone().unwrap_or_else(|| "(project)".into());
+                        violations.push(Violation {
+                            rule_id: rule.id.clone(),
+                            rule_title: rule.file.title.clone(),
+                            check: adapter.as_str().to_string(),
+                            path: path.clone(),
+                            condition: if f.code.is_empty() {
+                                f.message.clone()
+                            } else {
+                                format!("{}: {}", f.code, f.message)
+                            },
+                            message: rule.file.message.replace("{path}", &path),
+                            suggestion: None,
+                        });
+                    }
                 }
             }
         }

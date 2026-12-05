@@ -137,6 +137,34 @@ fn parse_ls_files(raw: &[u8], root: String) -> Result<IndexSnapshot, String> {
     Ok(IndexSnapshot { root, entries })
 }
 
+/// Write all index blobs into `dest` via `git checkout-index`. The result
+/// contains exactly what the index tracks: unstaged worktree edits, untracked
+/// files, and `.git` metadata are absent. `dest` is created if needed and must
+/// be empty or non-existent; callers own its lifetime.
+pub fn materialize_index_into(repo_root: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| {
+        format!(
+            "failed to create materialization dir {}: {e}",
+            dest.display()
+        )
+    })?;
+    let prefix = format!("{}/", dest.display());
+    let result = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["checkout-index", "-a", "-f", "--prefix"])
+        .arg(&prefix)
+        .output()
+        .map_err(|e| format!("failed to run git checkout-index: {e}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "git checkout-index failed: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Read a blob's content from the object store by oid.
 #[allow(dead_code)]
 pub fn read_blob(cwd: &Path, oid: &str) -> Result<Vec<u8>, String> {

@@ -5,6 +5,7 @@
 //! sources, duplicate-ID rejection, content hashing on every load, and fail-closed
 //! diagnostics for any unreadable or invalid rule file.
 
+use crate::commands::CommandRegistry;
 use crate::rule::model::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -105,6 +106,16 @@ const SKIP_DIRS: &[&str] = &[
 /// Sources are additive: every root contributes rules, and identical IDs across
 /// roots are a conflict (a repository cannot shadow a trusted external rule).
 pub fn load_catalog(roots: &[PathBuf]) -> Result<Catalog, LoadError> {
+    load_catalog_with_registry(roots, None)
+}
+
+/// Load the catalog with an optional trusted command registry. `command`
+/// adapter contract IDs must resolve against the registry; without one, any
+/// non-empty `contracts` list is a load failure.
+pub fn load_catalog_with_registry(
+    roots: &[PathBuf],
+    registry: Option<&CommandRegistry>,
+) -> Result<Catalog, LoadError> {
     let mut diagnostics = Vec::new();
     let mut rules = Vec::new();
     let mut seen_ids: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -132,7 +143,7 @@ pub fn load_catalog(roots: &[PathBuf]) -> Result<Catalog, LoadError> {
             }
         };
         for path in files {
-            match load_rule_file(&root, &path) {
+            match load_rule_file(&root, &path, registry) {
                 Ok(rule) => {
                     if let Some(prev) = seen_ids.get(&rule.id) {
                         diagnostics.push(format!(
@@ -180,7 +191,11 @@ fn discover_rule_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn load_rule_file(root: &Path, path: &Path) -> Result<LoadedRule, String> {
+fn load_rule_file(
+    root: &Path,
+    path: &Path,
+    registry: Option<&CommandRegistry>,
+) -> Result<LoadedRule, String> {
     let bytes = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
     let content_hash = hex_sha256(&bytes);
     let text = String::from_utf8(bytes).map_err(|_| "rule file is not valid UTF-8".to_string())?;
@@ -215,7 +230,7 @@ fn load_rule_file(root: &Path, path: &Path) -> Result<LoadedRule, String> {
 
     let mut checks = Vec::with_capacity(file.checks.len());
     for check in &file.checks {
-        checks.push(resolve_check(check)?);
+        checks.push(resolve_check(check, registry)?);
     }
 
     Ok(LoadedRule {
@@ -227,7 +242,10 @@ fn load_rule_file(root: &Path, path: &Path) -> Result<LoadedRule, String> {
     })
 }
 
-fn resolve_check(check: &Check) -> Result<ResolvedCheck, String> {
+fn resolve_check(
+    check: &Check,
+    registry: Option<&CommandRegistry>,
+) -> Result<ResolvedCheck, String> {
     match check {
         Check::Builtin {
             checker,
@@ -248,6 +266,9 @@ fn resolve_check(check: &Check) -> Result<ResolvedCheck, String> {
             config,
         } => {
             validate_external_config(*adapter, config)?;
+            if *adapter == AdapterId::Command {
+                validate_command_contracts(config, registry)?;
+            }
             Ok(ResolvedCheck::External {
                 adapter: *adapter,
                 adapter_version: adapter_version.clone(),
@@ -256,6 +277,29 @@ fn resolve_check(check: &Check) -> Result<ResolvedCheck, String> {
             })
         }
     }
+}
+
+/// Every referenced contract ID must be registered; an absent registry means
+/// no contract is registered.
+fn validate_command_contracts(
+    config: &Value,
+    registry: Option<&CommandRegistry>,
+) -> Result<(), String> {
+    let ids: Vec<&str> = config
+        .get("contracts")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    for id in ids {
+        let registered = registry.and_then(|r| r.get(id)).is_some();
+        if !registered {
+            return Err(format!(
+                "command contract `{id}` is not registered in {}",
+                crate::commands::REGISTRY_PATH
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_builtin_config(checker: CheckerId, value: &Value) -> Result<BuiltinParams, String> {
@@ -350,8 +394,19 @@ fn validate_external_config(adapter: AdapterId, config: &Value) -> Result<(), St
             }
         }
         AdapterId::AstGrep => {
-            if !config.get("rules").is_some_and(Value::is_array) {
-                return Err("ast-grep config requires rules array".to_string());
+            let rules = config
+                .get("rules")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "ast-grep config requires rules array".to_string())?;
+            for r in rules {
+                let obj = r
+                    .as_object()
+                    .ok_or_else(|| "ast-grep rule entries must be objects".to_string())?;
+                for key in ["id", "language", "rule"] {
+                    if !obj.contains_key(key) {
+                        return Err(format!("ast-grep rule missing `{key}`"));
+                    }
+                }
             }
         }
         AdapterId::Clippy => require_string_array(config, "lints", adapter)?,

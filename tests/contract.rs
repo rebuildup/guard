@@ -3,9 +3,12 @@
 //! Each test builds a real temporary Git repository, stages files into the
 //! index, writes rule files, and asserts on loader diagnostics and violations.
 
+use guard::adapters::ExternalRunner;
 use guard::checks;
+use guard::commands;
 use guard::index;
 use guard::rule::loader;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,11 +56,35 @@ impl Fixture {
         fs::write(&p, json).unwrap();
     }
 
+    /// Run the full pipeline with an empty PATH for tool resolution, so
+    /// external checks deterministically report "tool not installed".
     fn check(&self) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
-        let catalog = loader::load_catalog(std::slice::from_ref(&self.rules))
-            .unwrap_or_else(|e| panic!("catalog load failed: {e}"));
+        self.check_with_path(Some(OsString::new()))
+    }
+
+    /// Run with the real process PATH (external tools may execute).
+    fn check_real(&self) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+        self.check_with_path(None)
+    }
+
+    /// Run with a caller-controlled PATH (e.g. stub tool directory).
+    fn check_with_path(
+        &self,
+        path: Option<OsString>,
+    ) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
         let snapshot = index::load_snapshot(&self.root).unwrap();
-        checks::run_catalog(&catalog.rules, &snapshot)
+        let repo_root = snapshot.root.clone();
+        let registry = commands::load_registry(&snapshot, Path::new(&repo_root))
+            .unwrap()
+            .unwrap_or_default();
+        let catalog =
+            loader::load_catalog_with_registry(std::slice::from_ref(&self.rules), Some(&registry))
+                .unwrap_or_else(|e| panic!("catalog load failed: {e}"));
+        let mut runner = ExternalRunner::new(&snapshot, Some(registry));
+        if let Some(p) = path {
+            runner = runner.with_path_env(p);
+        }
+        checks::run_catalog(&catalog.rules, &snapshot, &mut runner)
     }
 }
 
@@ -384,4 +411,480 @@ fn external_checks_report_diagnostics_not_silent_pass() {
     assert!(v.is_empty());
     assert_eq!(d.len(), 1);
     assert!(d[0].message.contains("knip"));
+}
+
+// ---------- Issue #10: external checker adapters ----------
+
+/// Write an executable stub tool into `<fixture>/stub-bin/<name>` and return
+/// the directory. The stub is a POSIX shell script (unix-only tests).
+#[cfg(unix)]
+fn stub_tool(f: &Fixture, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = f.root.join("stub-bin");
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(name);
+    fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// PATH containing `dir` followed by the real PATH.
+#[cfg(unix)]
+fn path_with(dir: &Path) -> OsString {
+    let real = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&real)))
+        .unwrap()
+}
+
+fn external_rule(adapter: &str, config: &str) -> String {
+    format!(
+        r#"{{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {{"include": ["**/*.ts"]}},
+  "checks": [{{"engine": "external", "adapter": "{adapter}", "granularity": "project-global", "config": {config}}}],
+  "examples": {{"valid": [], "invalid": []}},
+  "message": "{{path}}: violation"
+}}"#
+    )
+}
+
+fn write_ext_rule(f: &Fixture, sub: &str, name: &str, adapter: &str, config: &str) {
+    fs::create_dir_all(f.rules.join(sub)).unwrap();
+    fs::write(f.rules.join(sub).join(name), external_rule(adapter, config)).unwrap();
+}
+
+#[cfg(unix)]
+const OXLINT_STUB: &str = r#"
+COUNT=__COUNT__
+mkdir -p "$(dirname "$COUNT")"
+echo x >> "$COUNT"
+if [ "$1" = "--version" ]; then echo "Version: 9.9.9"; exit 0; fi
+cat <<'JSON'
+{"diagnostics":[{"message":"no debugger","code":"eslint(no-debugger)","severity":"error","filename":"src/a.ts"}],"number_of_files":1,"number_of_rules":1,"threads_count":1,"start_time":0}
+JSON
+exit 0
+"#;
+
+#[test]
+#[cfg(unix)]
+fn identical_external_checks_share_one_process() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let count = f.root.join("count.txt").display().to_string();
+    let body = OXLINT_STUB.replace("__COUNT__", &count);
+    let bin = stub_tool(&f, "oxlint", &body);
+    // Two different rule files with identical adapter+config must batch.
+    write_ext_rule(
+        &f,
+        "lint",
+        "one.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    write_ext_rule(
+        &f,
+        "lint",
+        "two.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 2); // 1 probe + 1 lint
+    // Both rules see the finding.
+    assert_eq!(v.len(), 2);
+    assert!(v.iter().any(|x| x.rule_id == "lint/one"));
+    assert!(v.iter().any(|x| x.rule_id == "lint/two"));
+    assert!(v.iter().all(|x| x.path == "src/a.ts"));
+}
+
+#[test]
+#[cfg(unix)]
+fn different_configs_launch_separate_processes() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let count = f.root.join("count.txt").display().to_string();
+    let body = OXLINT_STUB.replace("__COUNT__", &count);
+    let bin = stub_tool(&f, "oxlint", &body);
+    write_ext_rule(
+        &f,
+        "lint",
+        "one.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    write_ext_rule(
+        &f,
+        "lint",
+        "two.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-var"]}"#,
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    // 1 shared probe + 2 lint invocations = 3 process launches
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 3);
+    // The stub only reports no-debugger, which matches rule `one` but not `two`.
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].rule_id, "lint/one");
+}
+
+#[test]
+#[cfg(unix)]
+fn inapplicable_scope_never_launches_the_tool() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let count = f.root.join("count.txt").display().to_string();
+    let body = OXLINT_STUB.replace("__COUNT__", &count);
+    let bin = stub_tool(&f, "oxlint", &body);
+    // Scope matches nothing in the index.
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/docs-only.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["docs/**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(
+        v.is_empty() && d.is_empty(),
+        "violations={v:?} diagnostics={d:?}"
+    );
+    assert!(!Path::new(&count).exists(), "tool must not launch");
+}
+
+#[test]
+#[cfg(unix)]
+fn unparseable_tool_output_is_a_diagnostic() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let bin = stub_tool(
+        &f,
+        "oxlint",
+        r#"
+if [ "$1" = "--version" ]; then echo "Version: 9.9.9"; exit 0; fi
+echo "this is not json"
+exit 0
+"#,
+    );
+    write_ext_rule(
+        &f,
+        "lint",
+        "bad.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty());
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("unparseable"), "{}", d[0].message);
+}
+
+#[test]
+#[cfg(unix)]
+fn version_mismatch_is_a_diagnostic() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let body = OXLINT_STUB.replace("__COUNT__", "/tmp/guard-vm-count");
+    let bin = stub_tool(&f, "oxlint", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/pinned.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "adapter_version": "1.0.0", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty());
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("version"), "{}", d[0].message);
+}
+
+#[test]
+#[cfg(unix)]
+fn external_findings_respect_scope_and_exceptions() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    f.stage("src/b.ts", "x");
+    f.stage("other/c.ts", "x");
+    let count = f.root.join("count.txt").display().to_string();
+    // stub reports findings on src/a.ts and other/c.ts
+    let body = OXLINT_STUB.replace("__COUNT__", &count).replace(
+        r#""filename":"src/a.ts""#,
+        r#""filename":"src/a.ts"},{"message":"no debugger","code":"eslint(no-debugger)","severity":"error","filename":"other/c.ts""#,
+    );
+    let bin = stub_tool(&f, "oxlint", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/scoped.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**"], "exclude": ["src/b.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    // Only src/a.ts is in scope; other/c.ts is outside, src/b.ts excluded.
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/a.ts");
+    assert_eq!(v[0].rule_id, "lint/scoped");
+}
+
+// ---------- command adapter ----------
+
+fn registry_json(commands: &str) -> String {
+    format!(r#"{{"schema_version": 1, "commands": [{commands}]}}"#)
+}
+
+#[test]
+fn command_contract_drift_is_a_violation() {
+    let f = Fixture::new();
+    f.stage("gen.txt", "expected\n");
+    f.stage("src/a.ts", "x");
+    // Registry: contract regenerates gen.txt; the stub rewrites it.
+    let reg = registry_json(
+        r#"{"id":"gen","argv":["sh","-c","printf 'drifted\\n' > gen.txt"],"outputs":["gen.txt"],"timeout_seconds":30}"#,
+    );
+    f.stage(".guard/commands.json", &reg);
+    fs::create_dir_all(f.rules.join("hygiene")).unwrap();
+    fs::write(
+        f.rules.join("hygiene/generated.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "command", "granularity": "project-global", "config": {"contracts": ["gen"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: generated drift"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(None);
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "gen.txt");
+    assert!(v[0].condition.contains("differs"));
+}
+
+#[test]
+fn command_matching_output_is_clean() {
+    let f = Fixture::new();
+    f.stage("gen.txt", "same\n");
+    let reg = registry_json(
+        r#"{"id":"gen","argv":["sh","-c","printf 'same\\n' > gen.txt"],"outputs":["gen.txt"]}"#,
+    );
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "generated.json",
+        "command",
+        r#"{"contracts":["gen"]}"#,
+    );
+    // scope **/*.ts won't match gen.txt; use ** scope via custom rule
+    fs::remove_file(f.rules.join("hygiene/generated.json")).unwrap();
+    fs::write(
+        f.rules.join("hygiene/generated.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "command", "granularity": "project-global", "config": {"contracts": ["gen"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: generated drift"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+}
+
+#[test]
+fn command_unregistered_contract_fails_catalog_load() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "generated.json",
+        "command",
+        r#"{"contracts":["missing"]}"#,
+    );
+    let snapshot = index::load_snapshot(&f.root).unwrap();
+    let registry = commands::load_registry(&snapshot, Path::new(&snapshot.root))
+        .unwrap()
+        .unwrap_or_default();
+    let err = loader::load_catalog_with_registry(std::slice::from_ref(&f.rules), Some(&registry))
+        .unwrap_err();
+    assert!(err.to_string().contains("missing"), "{err}");
+}
+
+#[test]
+fn command_nonzero_exit_is_a_diagnostic() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg = registry_json(r#"{"id":"bad","argv":["sh","-c","exit 3"],"outputs":[]}"#);
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["bad"]}"#,
+    );
+    // command rule scope **/*.ts matches src/a.ts so the batch runs
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty());
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("exited"), "{}", d[0].message);
+}
+
+#[test]
+#[cfg(unix)]
+fn command_timeout_is_a_diagnostic() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg =
+        registry_json(r#"{"id":"slow","argv":["sleep","30"],"outputs":[],"timeout_seconds":1}"#);
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["slow"]}"#,
+    );
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty());
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("timed out"), "{}", d[0].message);
+}
+
+#[test]
+fn command_contracts_empty_is_valid_without_registry() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    // contracts: [] needs no registry and runs nothing.
+    write_ext_rule(&f, "hygiene", "gen.json", "command", r#"{"contracts":[]}"#);
+    let (v, d) = f.check();
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+}
+
+// ---------- real tool integration (skipped when the tool is absent) ----------
+
+/// A tool counts as available only if it resolves on PATH *and* answers a
+/// `--version` probe. Version-manager shims that exist but are not activated
+/// (e.g. bare `mise` shims outside `mise run`) correctly count as absent.
+fn tool_works(names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        let Some(p) = commands::resolve_on_path(name, None) else {
+            return false;
+        };
+        guard::adapters::run_process(
+            &p,
+            &["--version".to_string()],
+            Path::new("/"),
+            std::time::Duration::from_secs(15),
+            None,
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    })
+}
+
+#[test]
+fn oxlint_real_tool_flags_debugger_and_ignores_unstaged() {
+    if !tool_works(&["oxlint"]) {
+        eprintln!("skip: oxlint not usable");
+        return;
+    }
+    let f = Fixture::new();
+    f.stage("src/a.ts", "export const a = 1;\n");
+    write_ext_rule(
+        &f,
+        "lint",
+        "dbg.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    // clean index content: no violation even though worktree has debugger
+    let p = f.root.join("src/a.ts");
+    fs::write(&p, "debugger;\nexport const a = 1;\n").unwrap();
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    assert!(
+        v.is_empty(),
+        "unstaged content must not be inspected: {v:?}"
+    );
+    // stage the violation: now it must fire
+    git(&f.root, &["add", "--", "src/a.ts"]);
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/a.ts");
+    assert!(v[0].condition.contains("no-debugger"), "{}", v[0].condition);
+}
+
+#[test]
+fn knip_real_tool_flags_unused_file() {
+    if !tool_works(&["knip"]) {
+        eprintln!("skip: knip not usable");
+        return;
+    }
+    let f = Fixture::new();
+    f.stage(
+        "package.json",
+        r#"{"name":"probe","type":"module","main":"src/index.ts"}"#,
+    );
+    f.stage("src/index.ts", "export const x = 1;\n");
+    f.stage("src/orphan.ts", "export const y = 2;\n");
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "unused.json",
+        "knip",
+        r#"{"issue_types":["files"]}"#,
+    );
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    assert!(v.iter().any(|x| x.path == "src/orphan.ts"), "{v:?}");
+}
+
+#[test]
+fn ast_grep_real_tool_flags_transparent_reexport() {
+    if !(tool_works(&["ast-grep", "sg"])) {
+        eprintln!("skip: ast-grep not usable");
+        return;
+    }
+    let f = Fixture::new();
+    f.stage(
+        "src/git/index.ts",
+        "export { a } from './a';\nexport { b } from './b';\n",
+    );
+    f.stage("src/git/a.ts", "export const a = 1;\n");
+    f.stage("src/git/b.ts", "export const b = 2;\n");
+    write_ext_rule(
+        &f,
+        "structure",
+        "barrel.json",
+        "ast-grep",
+        r#"{"rules":[{"id":"transparent","language":"TypeScript","rule":{"kind":"program","regex":"^(\\s*export\\s+(?:\\*\\s+as\\s+[A-Za-z_$][A-Za-z0-9_$]*|\\*|\\{[^}]*\\})\\s+from\\s+['\"][^'\"]+['\"]\\s*;?\\s*)+$"}}]}"#,
+    );
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/git/index.ts");
+    assert!(v[0].condition.contains("transparent"), "{}", v[0].condition);
 }
