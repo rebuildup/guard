@@ -6,7 +6,7 @@
 //! they are never silently ignored.
 
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// One index entry. `path` is a normalized `/`-separated repo-relative path.
@@ -42,6 +42,14 @@ impl IndexSnapshot {
     pub fn paths(&self) -> Vec<String> {
         self.entries.iter().map(|e| e.path.clone()).collect()
     }
+}
+
+/// Absolute path of the worktree's git dir: `.git` for the main worktree,
+/// `.git/worktrees/<name>` for linked worktrees. Machine-local state such as
+/// the conformance cache belongs here, never in the working tree.
+pub fn git_dir(cwd: &Path) -> Result<PathBuf, String> {
+    let out = git(cwd, &["rev-parse", "--absolute-git-dir"])?;
+    Ok(PathBuf::from(out.trim()))
 }
 
 /// Load the index snapshot for the repository containing `cwd`.
