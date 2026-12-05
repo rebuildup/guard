@@ -23,7 +23,11 @@ fn main() -> ExitCode {
             println!("{NAME} {VERSION}");
             ExitCode::SUCCESS
         }
-        Invocation::Check { rules, root } => run_check(&rules, &root),
+        Invocation::Check {
+            rules,
+            root,
+            no_cache,
+        } => run_check(&rules, &root, no_cache),
         Invocation::Invalid(argument) => {
             eprintln!(
                 "error: unrecognized argument `{}`\n\nUsage: {NAME} [--help] [--version] check --rules <dir> [--rules <dir>...] [--root <path>]",
@@ -38,7 +42,11 @@ fn main() -> ExitCode {
 enum Invocation {
     Help,
     Version,
-    Check { rules: Vec<PathBuf>, root: PathBuf },
+    Check {
+        rules: Vec<PathBuf>,
+        root: PathBuf,
+        no_cache: bool,
+    },
     Invalid(OsString),
 }
 
@@ -69,6 +77,7 @@ fn parse_invocation(args: &[OsString]) -> Invocation {
 fn parse_check(args: &[OsString]) -> Invocation {
     let mut rules = Vec::new();
     let mut root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut no_cache = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].to_string_lossy().into_owned();
@@ -87,6 +96,7 @@ fn parse_check(args: &[OsString]) -> Invocation {
                 };
                 root = PathBuf::from(v);
             }
+            "--no-cache" => no_cache = true,
             other => return Invocation::Invalid(OsString::from(other)),
         }
         i += 1;
@@ -94,10 +104,14 @@ fn parse_check(args: &[OsString]) -> Invocation {
     if rules.is_empty() {
         return Invocation::Invalid(OsString::from("check requires --rules <dir>"));
     }
-    Invocation::Check { rules, root }
+    Invocation::Check {
+        rules,
+        root,
+        no_cache,
+    }
 }
 
-fn run_check(rules: &[PathBuf], root: &Path) -> ExitCode {
+fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool) -> ExitCode {
     let snapshot = match index::load_snapshot(root) {
         Ok(s) => s,
         Err(e) => {
@@ -121,7 +135,22 @@ fn run_check(rules: &[PathBuf], root: &Path) -> ExitCode {
         }
     };
     let mut runner = adapters::ExternalRunner::new(&snapshot, registry);
-    let (violations, diagnostics) = checks::run_catalog(&catalog.rules, &snapshot, &mut runner);
+    // Machine-local conformance cache under the worktree's git dir. A load
+    // failure degrades to a full check, never to a wrong result.
+    let mut cache = if no_cache {
+        None
+    } else {
+        index::git_dir(root)
+            .ok()
+            .map(|dir| guard::cache::ConformanceCache::load(&dir))
+    };
+    let (violations, diagnostics) =
+        checks::run_catalog(&catalog.rules, &snapshot, &mut runner, cache.as_mut());
+    if let Some(c) = cache.as_mut()
+        && let Err(e) = c.save()
+    {
+        eprintln!("guard: warning: conformance cache save failed: {e}");
+    }
     let report = Report {
         violations,
         diagnostics,
@@ -132,7 +161,7 @@ fn run_check(rules: &[PathBuf], root: &Path) -> ExitCode {
 
 fn print_help() {
     println!(
-        "{NAME} {VERSION}\n\nA development scaffold for a Git pre-commit rule enforcement CLI.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} check --rules <dir> [--rules <dir>...] [--root <path>]"
+        "{NAME} {VERSION}\n\nA development scaffold for a Git pre-commit rule enforcement CLI.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} check --rules <dir> [--rules <dir>...] [--root <path>] [--no-cache]"
     );
 }
 
@@ -176,12 +205,17 @@ mod tests {
             "--root",
             "/tmp/x",
         ])) {
-            Invocation::Check { rules, root } => {
+            Invocation::Check {
+                rules,
+                root,
+                no_cache,
+            } => {
                 assert_eq!(
                     rules,
                     vec![PathBuf::from("rules/common"), PathBuf::from("rules/repo")]
                 );
                 assert_eq!(root, PathBuf::from("/tmp/x"));
+                assert!(!no_cache);
             }
             other => panic!("expected Check, got {other:?}"),
         }

@@ -83,10 +83,15 @@ impl<'a> RuleContext<'a> {
 /// `(adapter, config, version)` and executed by `runner` on a materialized
 /// index. A required check that cannot execute produces a diagnostic, never a
 /// silent pass.
+///
+/// When `cache` is provided, rules whose observable inputs are unchanged
+/// since their last clean verification are skipped entirely; only rules that
+/// ran clean this run (or were reused) keep a conforming cache entry.
 pub fn run_catalog(
     catalog: &[LoadedRule],
     snapshot: &IndexSnapshot,
     runner: &mut crate::adapters::ExternalRunner,
+    cache: Option<&mut crate::cache::ConformanceCache>,
 ) -> (Vec<Violation>, Vec<CheckDiagnostic>) {
     let mut violations = Vec::new();
     let mut diagnostics = Vec::new();
@@ -102,8 +107,57 @@ pub fn run_catalog(
         }
     }
 
-    // Builtin checks run per rule.
+    // Conformance cache: fingerprint the index, probe engine versions once,
+    // and decide per rule whether anything it can observe has changed.
+    let signature = cache
+        .as_ref()
+        .map(|_| crate::cache::ConformanceCache::index_signature(snapshot));
+    let (current_hash, current_map) = signature.unwrap_or_default();
+    let mut probed_versions = std::collections::BTreeMap::new();
+    if cache.is_some() {
+        let adapters: std::collections::BTreeSet<crate::rule::model::AdapterId> = catalog
+            .iter()
+            .flat_map(|r| r.checks.iter())
+            .filter_map(|c| match c {
+                crate::rule::loader::ResolvedCheck::External { adapter, .. } => Some(*adapter),
+                _ => None,
+            })
+            .collect();
+        probed_versions = runner.probe_versions(&adapters);
+    }
+    let rule_versions = |rule: &LoadedRule| -> std::collections::BTreeMap<String, String> {
+        rule.checks
+            .iter()
+            .filter_map(|c| match c {
+                crate::rule::loader::ResolvedCheck::External { adapter, .. } => probed_versions
+                    .get(adapter.as_str())
+                    .map(|v| (adapter.as_str().to_string(), v.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let needed: std::collections::BTreeSet<&str> = match cache.as_deref() {
+        Some(c) => contexts
+            .iter()
+            .filter(|ctx| {
+                c.needs_check(
+                    ctx.rule,
+                    &ctx.scope,
+                    &current_hash,
+                    &current_map,
+                    &rule_versions(ctx.rule),
+                )
+            })
+            .map(|ctx| ctx.rule.id.as_str())
+            .collect(),
+        None => contexts.iter().map(|ctx| ctx.rule.id.as_str()).collect(),
+    };
+
+    // Builtin checks run per rule, skipping rules the cache proved clean.
     for ctx in &contexts {
+        if !needed.contains(ctx.rule.id.as_str()) {
+            continue;
+        }
         for check in &ctx.rule.checks {
             if let crate::rule::loader::ResolvedCheck::Builtin {
                 checker, params, ..
@@ -116,8 +170,13 @@ pub fn run_catalog(
         }
     }
 
-    // Batch identical external checks and run each batch once.
-    let batches = crate::adapters::plan_batches(catalog);
+    // Batch identical external checks and run each batch once. Only rules
+    // that need evaluation contribute checks to the batches.
+    let needed_rules: Vec<&LoadedRule> = catalog
+        .iter()
+        .filter(|r| needed.contains(r.id.as_str()))
+        .collect();
+    let batches = crate::adapters::plan_batches(&needed_rules);
     for (adapter, members) in batches {
         // Skip the tool entirely when no member rule's scope matches any index
         // path: an inapplicable check must not launch the tool.
@@ -178,6 +237,41 @@ pub fn run_catalog(
                     }
                 }
             }
+        }
+    }
+
+    if let Some(c) = cache {
+        // Re-read the index: if it moved while checks ran, results describe a
+        // superseded snapshot. Clean marks are withheld (the next run simply
+        // re-evaluates); dirty marks stay because they only force re-checks.
+        let stable = crate::index::load_snapshot(std::path::Path::new(&snapshot.root))
+            .map(|s| crate::cache::ConformanceCache::index_signature(&s).0 == current_hash)
+            .unwrap_or(false);
+        let failing: std::collections::BTreeSet<&str> = violations
+            .iter()
+            .map(|v| v.rule_id.as_str())
+            .chain(diagnostics.iter().map(|d| d.rule_id.as_str()))
+            .collect();
+        for rule in catalog {
+            let id = rule.id.as_str();
+            if failing.contains(id) {
+                c.mark_dirty(id);
+            } else if needed.contains(id) && stable {
+                c.mark_clean(rule, &current_hash, &current_map, &rule_versions(rule));
+            }
+        }
+        c.retain_rules(
+            &catalog
+                .iter()
+                .map(|r| r.id.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+        );
+        if !stable {
+            diagnostics.push(CheckDiagnostic {
+                rule_id: "guard".to_string(),
+                message: "index changed while checks ran; conformance cache was not updated"
+                    .to_string(),
+            });
         }
     }
     (violations, diagnostics)

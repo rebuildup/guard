@@ -291,6 +291,36 @@ impl<'a> ExternalRunner<'a> {
         }
         Ok(findings)
     }
+
+    /// Probe `--version` for each adapter once per run, reusing the same
+    /// cache `run_batch` uses. Returns adapter id -> version for probes that
+    /// succeeded; a missing tool or failed probe is simply absent. Used by
+    /// the conformance cache to detect engine upgrades without running
+    /// checks.
+    pub fn probe_versions(
+        &mut self,
+        adapters: &std::collections::BTreeSet<AdapterId>,
+    ) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for &adapter in adapters {
+            if adapter == AdapterId::Command {
+                continue;
+            }
+            let tool = spec(adapter);
+            let Some(binary) = tool
+                .binaries
+                .iter()
+                .find_map(|b| commands::resolve_on_path(b, self.path_env.as_deref()))
+            else {
+                continue;
+            };
+            if let Ok(v) = probe_version(&binary, tool.version_args, self.path_env.as_deref()) {
+                self.versions.insert(adapter, v.clone());
+                out.insert(adapter.as_str().to_string(), v);
+            }
+        }
+        out
+    }
 }
 
 /// Spawn a process with a timeout; kills and errors on expiry.
@@ -370,7 +400,7 @@ type BatchMember<'r> = (&'r LoadedRule, &'r Value, Option<String>);
 /// Group external checks by `(adapter, canonical config, required version)`
 /// so identical checks share one tool invocation. Returns batches in catalog
 /// order.
-pub fn plan_batches<'r>(rules: &'r [LoadedRule]) -> Vec<(AdapterId, Vec<BatchMember<'r>>)> {
+pub fn plan_batches<'r>(rules: &[&'r LoadedRule]) -> Vec<(AdapterId, Vec<BatchMember<'r>>)> {
     type Key = (AdapterId, String, String);
     let mut order: Vec<Key> = Vec::new();
     let mut groups: BTreeMap<Key, Vec<BatchMember<'r>>> = BTreeMap::new();
