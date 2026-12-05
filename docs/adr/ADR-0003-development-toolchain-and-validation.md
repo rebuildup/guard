@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-05
+- Follow-up: ADR-0005
 
 ## Context
 

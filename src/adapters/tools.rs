@@ -1,0 +1,499 @@
+//! Per-adapter command lines and report parsers.
+//!
+//! Each `run_*` function builds argv, executes the tool inside the
+//! materialized index directory, and normalizes findings. Tool reports are
+//! the source of truth: exit codes are not used to detect findings because
+//! several tools exit non-zero on findings and others do not. A report that
+//! cannot be parsed is an error, which the caller turns into a diagnostic.
+
+use super::{Finding, run_process};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn stdout_string(out: &std::process::Output) -> Result<String, String> {
+    String::from_utf8(out.stdout.clone()).map_err(|_| "tool produced non-UTF-8 output".to_string())
+}
+
+fn stderr_tail(out: &std::process::Output) -> String {
+    let s = String::from_utf8_lossy(&out.stderr);
+    s.lines().last().unwrap_or("").chars().take(200).collect()
+}
+
+/// Parse a JSON document from stdout; `what` names the tool for errors.
+fn parse_json_stdout(out: &std::process::Output, what: &str) -> Result<Value, String> {
+    let text = stdout_string(out)?;
+    serde_json::from_str(text.trim()).map_err(|e| {
+        format!(
+            "{what} produced unparseable output (exit {}): {e}; stderr: {}",
+            out.status,
+            stderr_tail(out)
+        )
+    })
+}
+
+// ---------- oxlint ----------
+
+/// `oxlint --format json -D <rule>... .`
+///
+/// `-D` forces each requested rule on at error severity so repo config cannot
+/// silence a guard-required rule. Findings are attributed by normalized rule
+/// code (`eslint(no-unused-vars)` -> `eslint/no-unused-vars`); diagnostics
+/// for unrequested rules are ignored because they belong to the repository's
+/// own lint configuration, not to this rule.
+pub fn run_oxlint(
+    binary: &Path,
+    config: &Value,
+    index_dir: &Path,
+    cfg_dir: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Vec<Finding>, String> {
+    let rules = string_list(config, "rules")?;
+    let mut args: Vec<String> = vec!["--format".into(), "json".into()];
+    for r in &rules {
+        args.push("--deny".into());
+        args.push(r.clone());
+    }
+    if let Some(override_cfg) = config.get("config") {
+        // An inline config object replaces config discovery for this run.
+        // It is written under the scratch config dir, never into the index.
+        let file = cfg_dir.join("oxlint.json");
+        std::fs::write(&file, serde_json::to_string_pretty(override_cfg).unwrap())
+            .map_err(|e| format!("oxlint config write: {e}"))?;
+        args.push("--config".into());
+        args.push(file.to_string_lossy().into_owned());
+    }
+    args.push(".".into());
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
+    let json = parse_json_stdout(&out, "oxlint")?;
+    let diagnostics = json
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "oxlint output missing `diagnostics` array".to_string())?;
+    Ok(diagnostics
+        .iter()
+        .filter_map(|d| {
+            let code = normalize_oxlint_code(d.get("code")?.as_str()?)?;
+            if !rules.iter().any(|r| rule_matches(r, &code)) {
+                return None;
+            }
+            Some(Finding {
+                path: d
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .map(|f| f.trim_start_matches("./").to_string()),
+                code,
+                message: d
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        })
+        .collect())
+}
+
+fn normalize_oxlint_code(code: &str) -> Option<String> {
+    // "eslint(no-unused-vars)" -> "eslint/no-unused-vars"
+    if let Some(open) = code.find('(')
+        && code.ends_with(')')
+    {
+        return Some(format!(
+            "{}/{}",
+            &code[..open],
+            &code[open + 1..code.len() - 1]
+        ));
+    }
+    Some(code.to_string())
+}
+
+// ---------- biome ----------
+
+/// `biome lint --config-path <generated> --reporter=json --max-diagnostics=none .`
+///
+/// Biome has no per-rule CLI flags, so the adapter generates a minimal config
+/// that enables exactly the requested rules at `error` severity. This keeps
+/// guard-required rules immune to repository config while leaving analysis to
+/// the tool. The generated file lives in the scratch config dir.
+pub fn run_biome(
+    binary: &Path,
+    config: &Value,
+    index_dir: &Path,
+    cfg_dir: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Vec<Finding>, String> {
+    let rules = string_list(config, "rules")?;
+    let mut rule_map = serde_json::Map::new();
+    for r in &rules {
+        // Accept "lint/group/rule", "group/rule", or bare "group" is invalid.
+        let trimmed = r.strip_prefix("lint/").unwrap_or(r);
+        let (group, name) = trimmed
+            .split_once('/')
+            .ok_or_else(|| format!("biome rule `{r}` must be `group/rule`"))?;
+        let entry = rule_map
+            .entry(group.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        entry
+            .as_object_mut()
+            .unwrap()
+            .insert(name.to_string(), Value::String("error".into()));
+    }
+    let generated = serde_json::json!({
+        "linter": { "enabled": true, "rules": Value::Object(rule_map) }
+    });
+    let cfg_file = cfg_dir.join("biome.json");
+    std::fs::write(&cfg_file, serde_json::to_string_pretty(&generated).unwrap())
+        .map_err(|e| format!("biome config write: {e}"))?;
+
+    let args = vec![
+        "lint".to_string(),
+        "--config-path".to_string(),
+        cfg_file.to_string_lossy().into_owned(),
+        "--reporter=json".to_string(),
+        "--max-diagnostics=none".to_string(),
+        ".".to_string(),
+    ];
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
+    let json = parse_json_stdout(&out, "biome")?;
+    let diagnostics = json
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "biome output missing `diagnostics` array".to_string())?;
+    Ok(diagnostics
+        .iter()
+        .filter_map(|d| {
+            let category = d.get("category")?.as_str()?;
+            let cat = category.strip_prefix("lint/").unwrap_or(category);
+            if !rules.iter().any(|r| {
+                let t = r.strip_prefix("lint/").unwrap_or(r);
+                cat == t || cat.starts_with(&format!("{t}/"))
+            }) {
+                return None;
+            }
+            let path = d
+                .pointer("/location/path")
+                .and_then(Value::as_str)
+                .map(|p| p.trim_start_matches("./").to_string());
+            Some(Finding {
+                path,
+                code: category.to_string(),
+                message: d
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        })
+        .collect())
+}
+
+// ---------- knip ----------
+
+/// `knip --reporter json --no-config-hints [--include <types>]`
+///
+/// Issue types select which problem classes count; findings are keyed by the
+/// file that owns the issue. Repository `package.json`/`knip.json` inside the
+/// materialized index provide project configuration.
+pub fn run_knip(
+    binary: &Path,
+    config: &Value,
+    index_dir: &Path,
+    cfg_dir: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Vec<Finding>, String> {
+    let mut args: Vec<String> = vec![
+        "--reporter".into(),
+        "json".into(),
+        "--no-config-hints".into(),
+    ];
+    if let Some(types) = config.get("issue_types").and_then(Value::as_array) {
+        let joined = types
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        args.push("--include".into());
+        args.push(joined);
+    }
+    if let Some(override_cfg) = config.get("config") {
+        let file = cfg_dir.join("knip.json");
+        std::fs::write(&file, serde_json::to_string_pretty(override_cfg).unwrap())
+            .map_err(|e| format!("knip config write: {e}"))?;
+        args.push("--config".into());
+        args.push(file.to_string_lossy().into_owned());
+    }
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
+    let json = parse_json_stdout(&out, "knip")?;
+    let issues = json
+        .get("issues")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "knip output missing `issues` array".to_string())?;
+    Ok(issues
+        .iter()
+        .filter_map(|issue| {
+            let file = issue.get("file")?.as_str()?;
+            // Collect the concrete issue entries across requested types.
+            // `cycles` entries are arrays of file lists; everything else is
+            // an array of names or objects.
+            let mut details = Vec::new();
+            for (key, value) in issue.as_object()? {
+                if matches!(
+                    key.as_str(),
+                    "file"
+                        | "binaries"
+                        | "catalog"
+                        | "catalogReferences"
+                        | "devDependencies"
+                        | "duplicates"
+                        | "optionalPeerDependencies"
+                        | "subpaths"
+                        | "unlisted"
+                        | "unresolved"
+                        | "namespaceMembers"
+                        | "enumMembers"
+                        | "nsExports"
+                        | "nsTypes"
+                ) {
+                    continue;
+                }
+                match value {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            details.push(format!("{key}: {}", item_label(item)));
+                        }
+                    }
+                    Value::Object(obj) if !obj.is_empty() => {
+                        details.push(format!(
+                            "{key}: {}",
+                            serde_json::to_string(&Value::Object(obj.clone())).unwrap_or_default()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if details.is_empty() {
+                return None;
+            }
+            Some(Finding {
+                path: Some(file.trim_start_matches("./").to_string()),
+                code: "knip".to_string(),
+                message: details.join("; "),
+            })
+        })
+        .collect())
+}
+
+fn item_label(item: &Value) -> String {
+    item.as_str()
+        .map(str::to_string)
+        .or_else(|| item.get("name").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| serde_json::to_string(item).ok())
+        .unwrap_or_default()
+}
+
+// ---------- ast-grep ----------
+
+/// `ast-grep scan --inline-rules <yaml> --json=stream <index_dir>`
+///
+/// Rule objects from the catalog are serialized to YAML documents separated
+/// by `---`, which is the only multi-rule input ast-grep accepts.
+pub fn run_ast_grep(
+    binary: &Path,
+    config: &Value,
+    index_dir: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Vec<Finding>, String> {
+    let rules = config
+        .get("rules")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "ast-grep config requires rules array".to_string())?;
+    let mut docs = Vec::new();
+    for rule in rules {
+        let mut doc = rule.clone();
+        // Ensure every rule reports at error severity so `--min-severity` is
+        // never needed; matches are violations regardless of severity.
+        if let Some(obj) = doc.as_object_mut() {
+            obj.entry("severity".to_string())
+                .or_insert(Value::String("error".into()));
+        }
+        docs.push(serde_yml::to_string(&doc).map_err(|e| format!("ast-grep rule yaml: {e}"))?);
+    }
+    let inline = docs.join("---\n");
+    let args = vec![
+        "scan".to_string(),
+        "--inline-rules".to_string(),
+        inline,
+        "--json=stream".to_string(),
+        ".".to_string(),
+    ];
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
+    if !out.status.success() && out.stdout.is_empty() {
+        return Err(format!(
+            "ast-grep failed (exit {}): {}",
+            out.status,
+            stderr_tail(&out)
+        ));
+    }
+    let text = stdout_string(&out)?;
+    let mut findings = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| format!("ast-grep output line unparseable: {e}; line: {line:.120}"))?;
+        findings.push(Finding {
+            path: v.get("file").and_then(Value::as_str).map(|f| {
+                f.trim_start_matches("./")
+                    .trim_start_matches(&format!("{}/", index_dir.display()))
+                    .to_string()
+            }),
+            code: v
+                .get("ruleId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            message: v
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    Ok(findings)
+}
+
+// ---------- clippy ----------
+
+/// `cargo clippy --offline --all-targets --message-format=json -- -D <lint>...`
+///
+/// Runs only when the batch's scopes match index paths (checked by the
+/// caller). `--offline` guarantees no network access; repositories whose
+/// dependencies are not already cached fail closed with a diagnostic.
+pub fn run_clippy(
+    binary: &Path,
+    config: &Value,
+    index_dir: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Vec<Finding>, String> {
+    let lints = string_list(config, "lints")?;
+    let mut args: Vec<String> = vec![
+        "clippy".into(),
+        "--offline".into(),
+        "--all-targets".into(),
+        "--message-format=json".into(),
+    ];
+    args.push("--".into());
+    for l in &lints {
+        args.push("-D".into());
+        args.push(l.clone());
+    }
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
+    let text = stdout_string(&out)?;
+    let mut findings = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let v: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue, // cargo emits non-JSON noise on some versions
+        };
+        if v.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        let msg = &v["message"];
+        let code = msg
+            .pointer("/code/code")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if code.is_empty() || !lints.iter().any(|l| lint_matches(l, code)) {
+            continue;
+        }
+        let level = msg.get("level").and_then(Value::as_str).unwrap_or("");
+        if !matches!(level, "warning" | "error" | "failure-note") {
+            continue;
+        }
+        let path = msg
+            .get("spans")
+            .and_then(Value::as_array)
+            .and_then(|s| s.first())
+            .and_then(|s| s.get("file_name"))
+            .and_then(Value::as_str)
+            .map(|f| {
+                f.trim_start_matches("./")
+                    .trim_start_matches(&format!("{}/", index_dir.display()))
+                    .to_string()
+            });
+        findings.push(Finding {
+            path,
+            code: code.to_string(),
+            message: msg
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    // cargo/clippy hard failures (no Cargo.toml, offline resolution failure)
+    // surface as diagnostics: nonzero exit with no parseable lint output.
+    if !out.status.success() && findings.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let meaningful: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+        if let Some(last) = meaningful.last() {
+            return Err(format!("cargo clippy failed: {last}"));
+        }
+    }
+    Ok(findings)
+}
+
+fn lint_matches(requested: &str, code: &str) -> bool {
+    if code == requested {
+        return true;
+    }
+    // `clippy::all` is the group containing every clippy lint.
+    if requested == "clippy::all" && code.starts_with("clippy::") {
+        return true;
+    }
+    // Group requests like `clippy::pedantic` cover `clippy::pedantic::*`.
+    code.starts_with(&format!("{requested}::"))
+}
+
+// ---------- shared ----------
+
+fn string_list(config: &Value, key: &str) -> Result<Vec<String>, String> {
+    config
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .ok_or_else(|| format!("adapter config requires `{key}` array"))
+}
+
+/// Does a requested rule cover a normalized finding code?
+/// Exact match, or the request is a category prefix (`eslint` covers
+/// `eslint/no-unused-vars`).
+pub fn rule_matches(requested: &str, code: &str) -> bool {
+    code == requested
+        || code
+            .strip_prefix(requested)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Unused import guard for PathBuf in older layouts.
+#[allow(dead_code)]
+fn _pathbuf(_: PathBuf) {}

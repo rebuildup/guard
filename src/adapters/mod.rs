@@ -1,0 +1,446 @@
+//! External checker adapters: run existing analyzers on the index snapshot.
+//!
+//! Adapters never reimplement analysis. They resolve the tool binary, verify
+//! its version, execute it once per compatible `(adapter, config)` batch inside
+//! a materialized index directory, normalize the report format, and map
+//! findings back onto rule scopes. Missing tools, version mismatches,
+//! timeouts, and unparseable output are diagnostics — never silent passes.
+//!
+//! Network access is not used: tools run with their normal offline behavior,
+//! and `clippy` additionally passes `--offline` so dependency resolution never
+//! reaches the network.
+
+mod tools;
+
+use crate::commands::{self, CommandRegistry};
+use crate::index::{IndexSnapshot, materialize_index_into};
+use crate::rule::loader::LoadedRule;
+use crate::rule::model::AdapterId;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// One normalized finding produced by an external tool.
+#[derive(Debug, Clone)]
+pub struct Finding {
+    /// Repo-relative path, or `None` for whole-project findings.
+    pub path: Option<String>,
+    /// Tool rule/lint/issue identifier, when the report carries one.
+    pub code: String,
+    pub message: String,
+}
+
+/// Per-adapter execution specification.
+struct ToolSpec {
+    /// Candidate binary names, in preference order.
+    binaries: &'static [&'static str],
+    timeout: Duration,
+    /// Extra argv appended for version probing.
+    version_args: &'static [&'static str],
+}
+
+fn spec(adapter: AdapterId) -> ToolSpec {
+    match adapter {
+        AdapterId::Oxlint => ToolSpec {
+            binaries: &["oxlint"],
+            timeout: Duration::from_secs(120),
+            version_args: &["--version"],
+        },
+        AdapterId::Biome => ToolSpec {
+            binaries: &["biome"],
+            timeout: Duration::from_secs(120),
+            version_args: &["--version"],
+        },
+        AdapterId::Knip => ToolSpec {
+            binaries: &["knip"],
+            timeout: Duration::from_secs(300),
+            version_args: &["--version"],
+        },
+        AdapterId::AstGrep => ToolSpec {
+            binaries: &["ast-grep", "sg"],
+            timeout: Duration::from_secs(120),
+            version_args: &["--version"],
+        },
+        AdapterId::Clippy => ToolSpec {
+            binaries: &["cargo"],
+            timeout: Duration::from_secs(600),
+            version_args: &["clippy", "--version"],
+        },
+        AdapterId::Command => ToolSpec {
+            binaries: &[],
+            timeout: Duration::from_secs(0),
+            version_args: &[],
+        },
+    }
+}
+
+/// Runs external checks for a catalog against one index snapshot.
+///
+/// The materialized index and per-tool config files are created lazily on the
+/// first external check and cleaned up on drop.
+pub struct ExternalRunner<'a> {
+    snapshot: &'a IndexSnapshot,
+    /// Filesystem path of the repository toplevel (for git object access).
+    repo_root: PathBuf,
+    registry: Option<CommandRegistry>,
+    /// PATH override for binary resolution and child processes (tests).
+    path_env: Option<OsString>,
+    scratch: Option<PathBuf>,
+    /// Probed tool versions, keyed by adapter (one probe per tool per run).
+    versions: std::collections::HashMap<AdapterId, String>,
+    /// Command contract results shared across batches (one run per contract).
+    command_results: std::collections::HashMap<String, Result<Vec<Finding>, String>>,
+}
+
+impl<'a> ExternalRunner<'a> {
+    pub fn new(snapshot: &'a IndexSnapshot, registry: Option<CommandRegistry>) -> Self {
+        Self {
+            snapshot,
+            repo_root: PathBuf::from(&snapshot.root),
+            registry,
+            path_env: None,
+            scratch: None,
+            versions: std::collections::HashMap::new(),
+            command_results: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Test hook: resolve tools and spawn children with a fixed PATH.
+    pub fn with_path_env(mut self, path: OsString) -> Self {
+        self.path_env = Some(path);
+        self
+    }
+
+    fn scratch_dir(&mut self) -> Result<&Path, String> {
+        if self.scratch.is_none() {
+            let dir = std::env::temp_dir().join(format!(
+                "guard-ext-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            self.scratch = Some(dir);
+        }
+        Ok(self.scratch.as_ref().unwrap())
+    }
+
+    /// Materialize the index once per run; returns `<scratch>/index`.
+    fn materialized(&mut self) -> Result<PathBuf, String> {
+        let scratch = self.scratch_dir()?.to_path_buf();
+        let index_dir = scratch.join("index");
+        if !index_dir.exists() {
+            materialize_index_into(&self.repo_root, &index_dir)?;
+        }
+        Ok(index_dir)
+    }
+
+    fn config_dir(&mut self) -> Result<PathBuf, String> {
+        let dir = self.scratch_dir()?.join("cfg");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create tool config dir: {e}"))?;
+        Ok(dir)
+    }
+
+    /// Run one batch of identical external checks. `members` are the
+    /// `(rule, check-config)` pairs sharing this batch; findings are returned
+    /// once and attributed per rule by the caller.
+    ///
+    /// Returns `Err` with a reader-facing diagnostic when the check cannot
+    /// execute at all; `Ok(findings)` may be empty.
+    pub fn run_batch(
+        &mut self,
+        adapter: AdapterId,
+        config: &Value,
+        required_version: Option<&str>,
+    ) -> Result<Vec<Finding>, String> {
+        if adapter == AdapterId::Command {
+            return self.run_command_batch(config);
+        }
+        let spec = spec(adapter);
+        let binary = spec
+            .binaries
+            .iter()
+            .find_map(|b| commands::resolve_on_path(b, self.path_env.as_deref()))
+            .ok_or_else(|| {
+                format!(
+                    "required tool `{}` is not installed or not on PATH",
+                    spec.binaries.join("/")
+                )
+            })?;
+        let version = match self.versions.get(&adapter) {
+            Some(v) => v.clone(),
+            None => {
+                let v = probe_version(&binary, spec.version_args, self.path_env.as_deref())?;
+                self.versions.insert(adapter, v.clone());
+                v
+            }
+        };
+        if let Some(required) = required_version
+            && !version.contains(required)
+        {
+            return Err(format!(
+                "tool `{}` version `{version}` does not satisfy required `{required}`",
+                binary.display()
+            ));
+        }
+        let index_dir = self.materialized()?;
+        match adapter {
+            AdapterId::Oxlint => {
+                let cfg = self.config_dir()?;
+                tools::run_oxlint(
+                    &binary,
+                    config,
+                    &index_dir,
+                    &cfg,
+                    spec.timeout,
+                    self.path_env.as_deref(),
+                )
+            }
+            AdapterId::Biome => {
+                let cfg = self.config_dir()?;
+                tools::run_biome(
+                    &binary,
+                    config,
+                    &index_dir,
+                    &cfg,
+                    spec.timeout,
+                    self.path_env.as_deref(),
+                )
+            }
+            AdapterId::Knip => {
+                let cfg = self.config_dir()?;
+                tools::run_knip(
+                    &binary,
+                    config,
+                    &index_dir,
+                    &cfg,
+                    spec.timeout,
+                    self.path_env.as_deref(),
+                )
+            }
+            AdapterId::AstGrep => tools::run_ast_grep(
+                &binary,
+                config,
+                &index_dir,
+                spec.timeout,
+                self.path_env.as_deref(),
+            ),
+            AdapterId::Clippy => tools::run_clippy(
+                &binary,
+                config,
+                &index_dir,
+                spec.timeout,
+                self.path_env.as_deref(),
+            ),
+            AdapterId::Command => unreachable!(),
+        }
+    }
+
+    /// `command` adapter: every contract ID is its own registered process.
+    /// Identical IDs across rules share one execution.
+    fn run_command_batch(&mut self, config: &Value) -> Result<Vec<Finding>, String> {
+        let ids: Vec<String> = config
+            .get("contracts")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let registry = self.registry.clone().ok_or_else(|| {
+            "command adapter requires a `.guard/commands.json` registry in the index".to_string()
+        })?;
+        let index_dir = self.materialized()?;
+        let mut findings = Vec::new();
+        for id in ids {
+            if !self.command_results.contains_key(&id) {
+                let contract = registry
+                    .get(&id)
+                    .ok_or_else(|| format!("command contract `{id}` is not registered"))?;
+                let result = commands::run_contract(
+                    contract,
+                    self.snapshot,
+                    &self.repo_root,
+                    &index_dir,
+                    self.path_env.as_deref(),
+                )
+                .map(|drifts| {
+                    drifts
+                        .into_iter()
+                        .map(|d| Finding {
+                            path: Some(d.path),
+                            code: format!("command/{id}"),
+                            message: d.detail,
+                        })
+                        .collect()
+                });
+                self.command_results.insert(id.clone(), result);
+            }
+            match self.command_results.get(&id) {
+                Some(Ok(fs)) => findings.extend(fs.iter().cloned()),
+                Some(Err(e)) => return Err(e.clone()),
+                None => unreachable!(),
+            }
+        }
+        Ok(findings)
+    }
+
+    /// Probe `--version` for each adapter once per run, reusing the same
+    /// cache `run_batch` uses. Returns adapter id -> version for probes that
+    /// succeeded; a missing tool or failed probe is simply absent. Used by
+    /// the conformance cache to detect engine upgrades without running
+    /// checks.
+    pub fn probe_versions(
+        &mut self,
+        adapters: &std::collections::BTreeSet<AdapterId>,
+    ) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for &adapter in adapters {
+            if adapter == AdapterId::Command {
+                continue;
+            }
+            let tool = spec(adapter);
+            let Some(binary) = tool
+                .binaries
+                .iter()
+                .find_map(|b| commands::resolve_on_path(b, self.path_env.as_deref()))
+            else {
+                continue;
+            };
+            if let Ok(v) = probe_version(&binary, tool.version_args, self.path_env.as_deref()) {
+                self.versions.insert(adapter, v.clone());
+                out.insert(adapter.as_str().to_string(), v);
+            }
+        }
+        out
+    }
+}
+
+/// Spawn a process with a timeout; kills and errors on expiry.
+pub fn run_process(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Output, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(p) = path_env {
+        cmd.env("PATH", p);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start {}: {e}", program.display()))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("failed to read {} output: {e}", program.display()));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} timed out after {}s",
+                    program.display(),
+                    timeout.as_secs()
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("wait failed for {}: {e}", program.display()));
+            }
+        }
+    }
+}
+
+fn probe_version(
+    binary: &Path,
+    args: &[&str],
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<String, String> {
+    let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let out = run_process(
+        binary,
+        &argv,
+        Path::new("/"),
+        Duration::from_secs(15),
+        path_env,
+    )?;
+    if !out.status.success() {
+        return Err(format!(
+            "`{}` --version failed: {}",
+            binary.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// One external check member: the rule, its config, and required version.
+type BatchMember<'r> = (&'r LoadedRule, &'r Value, Option<String>);
+
+/// Group external checks by `(adapter, canonical config, required version)`
+/// so identical checks share one tool invocation. Returns batches in catalog
+/// order.
+pub fn plan_batches<'r>(rules: &[&'r LoadedRule]) -> Vec<(AdapterId, Vec<BatchMember<'r>>)> {
+    type Key = (AdapterId, String, String);
+    let mut order: Vec<Key> = Vec::new();
+    let mut groups: BTreeMap<Key, Vec<BatchMember<'r>>> = BTreeMap::new();
+    for rule in rules {
+        for check in &rule.checks {
+            if let crate::rule::loader::ResolvedCheck::External {
+                adapter,
+                config,
+                adapter_version,
+                ..
+            } = check
+            {
+                let config_key = serde_json::to_string(config).unwrap_or_default();
+                let version_key = adapter_version.clone().unwrap_or_default();
+                let k = (*adapter, config_key, version_key);
+                if !groups.contains_key(&k) {
+                    order.push(k.clone());
+                }
+                groups
+                    .entry(k)
+                    .or_default()
+                    .push((rule, config, adapter_version.clone()));
+            }
+        }
+    }
+    // Keep deterministic catalog order rather than BTreeMap order.
+    order
+        .into_iter()
+        .filter_map(|k| groups.remove(&k).map(|v| (k.0, v)))
+        .collect()
+}
+
+/// Drop the scratch directory when the runner is done.
+impl Drop for ExternalRunner<'_> {
+    fn drop(&mut self) {
+        if let Some(dir) = self.scratch.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}

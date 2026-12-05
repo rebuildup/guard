@@ -1,0 +1,1205 @@
+//! Contract tests for the rule loader and built-in checkers (issue #9).
+//!
+//! Each test builds a real temporary Git repository, stages files into the
+//! index, writes rule files, and asserts on loader diagnostics and violations.
+
+use guard::adapters::ExternalRunner;
+use guard::checks;
+use guard::commands;
+use guard::index;
+use guard::rule::loader;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture {
+    root: PathBuf,
+    rules: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("guard-contract-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "test"]);
+        let rules = root.join("rules-src");
+        fs::create_dir_all(&rules).unwrap();
+        Self { root, rules }
+    }
+
+    fn stage(&self, path: &str, content: &str) {
+        let p = self.root.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, content).unwrap();
+        git(&self.root, &["add", "--", path]);
+    }
+
+    fn unstage(&self, path: &str) {
+        git(&self.root, &["rm", "-q", "--cached", "--", path]);
+    }
+
+    fn rename_index(&self, from: &str, to: &str) {
+        git(&self.root, &["mv", "--", from, to]);
+    }
+
+    fn write_rule(&self, name: &str, json: &str) {
+        let p = self.rules.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, json).unwrap();
+    }
+
+    /// Run the full pipeline with an empty PATH for tool resolution, so
+    /// external checks deterministically report "tool not installed".
+    fn check(&self) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+        self.check_with_path(Some(OsString::new()))
+    }
+
+    /// Run with the real process PATH (external tools may execute).
+    fn check_real(&self) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+        self.check_with_path(None)
+    }
+
+    /// Run with a caller-controlled PATH (e.g. stub tool directory).
+    fn check_with_path(
+        &self,
+        path: Option<OsString>,
+    ) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+        self.run(path, false)
+    }
+
+    /// Run with the conformance cache enabled, as `guard check` does.
+    fn check_cached(&self) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+        self.run(None, true)
+    }
+
+    /// Run with a caller-controlled PATH and the conformance cache enabled.
+    #[cfg(unix)]
+    fn check_cached_with_path(
+        &self,
+        path: OsString,
+    ) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+        self.run(Some(path), true)
+    }
+
+    fn run(
+        &self,
+        path: Option<OsString>,
+        use_cache: bool,
+    ) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+        let snapshot = index::load_snapshot(&self.root).unwrap();
+        let repo_root = snapshot.root.clone();
+        let registry = commands::load_registry(&snapshot, Path::new(&repo_root))
+            .unwrap()
+            .unwrap_or_default();
+        let catalog =
+            loader::load_catalog_with_registry(std::slice::from_ref(&self.rules), Some(&registry))
+                .unwrap_or_else(|e| panic!("catalog load failed: {e}"));
+        let mut runner = ExternalRunner::new(&snapshot, Some(registry));
+        if let Some(p) = path {
+            runner = runner.with_path_env(p);
+        }
+        if use_cache {
+            let git_dir = index::git_dir(&self.root).unwrap();
+            let mut cache = guard::cache::ConformanceCache::load(&git_dir);
+            let out = checks::run_catalog(&catalog.rules, &snapshot, &mut runner, Some(&mut cache));
+            cache.save().unwrap();
+            out
+        } else {
+            checks::run_catalog(&catalog.rules, &snapshot, &mut runner, None)
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed in {}", dir.display());
+}
+
+fn token_rule(map: &str) -> String {
+    format!(
+        r#"{{
+  "schema_version": 1,
+  "title": "t",
+  "summary": "s",
+  "scope": {{"include": ["**"]}},
+  "checks": [{{"engine": "builtin", "checker": "path.token", "granularity": "file-local", "config": {{"map": {map}, "match": "any-segment"}}}}],
+  "examples": {{"valid": [], "invalid": []}},
+  "message": "{{path}}: denied token"
+}}"#
+    )
+}
+
+#[test]
+fn token_rule_flags_denied_token_with_suggestion() {
+    let f = Fixture::new();
+    f.stage("src/configuration.ts", "x");
+    f.stage("src/config.ts", "x");
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    f.write_rule(
+        "naming/abbreviation.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+
+    let (violations, diagnostics) = f.check();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(violations.len(), 1);
+    let v = &violations[0];
+    assert_eq!(v.rule_id, "naming/abbreviation");
+    assert_eq!(v.path, "src/configuration.ts");
+    assert!(v.condition.contains("configuration"));
+    assert!(v.suggestion.as_deref().unwrap_or("").contains("config"));
+}
+
+#[test]
+fn adding_a_rule_file_changes_the_next_result() {
+    let f = Fixture::new();
+    f.stage("src/configuration.ts", "x");
+    // no rules yet: clean
+    let (v, _) = f.check();
+    assert!(v.is_empty());
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    f.write_rule(
+        "naming/abbreviation.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+}
+
+#[test]
+fn changing_and_deleting_rules_changes_results() {
+    let f = Fixture::new();
+    f.stage("src/configuration.ts", "x");
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    let rule_path = f.rules.join("naming/abbreviation.json");
+    fs::write(&rule_path, token_rule(r#"{"configuration":"config"}"#)).unwrap();
+    assert_eq!(f.check().0.len(), 1);
+
+    // change the map: the path no longer violates
+    fs::write(&rule_path, token_rule(r#"{"somethingelse":"other"}"#)).unwrap();
+    assert!(f.check().0.is_empty());
+
+    // restore a violating map, then delete the rule: clean again
+    fs::write(&rule_path, token_rule(r#"{"configuration":"config"}"#)).unwrap();
+    assert_eq!(f.check().0.len(), 1);
+    fs::remove_file(&rule_path).unwrap();
+    assert!(f.check().0.is_empty());
+}
+
+#[test]
+fn invalid_schema_and_unknown_fields_fail_loading() {
+    let f = Fixture::new();
+    f.write_rule(
+        "bad/unknown.json",
+        r#"{"schema_version":1,"title":"t","summary":"s","bogus":true,"scope":{"include":["**"]},"checks":[],"examples":{"valid":[],"invalid":[]},"message":"m"}"#,
+    );
+    let err = loader::load_catalog(std::slice::from_ref(&f.rules)).unwrap_err();
+    assert!(err.to_string().contains("unknown.json"));
+}
+
+#[test]
+fn unsupported_schema_version_fails() {
+    let f = Fixture::new();
+    f.write_rule(
+        "bad/version.json",
+        r#"{"schema_version":99,"title":"t","summary":"s","scope":{"include":["**"]},"checks":[{"engine":"builtin","checker":"path.token","granularity":"file-local","config":{"map":{}}}],"examples":{"valid":[],"invalid":[]},"message":"m"}"#,
+    );
+    assert!(loader::load_catalog(std::slice::from_ref(&f.rules)).is_err());
+}
+
+#[test]
+fn duplicate_rule_ids_across_roots_conflict() {
+    let f = Fixture::new();
+    let other = f.root.join("rules-other");
+    fs::create_dir_all(&other).unwrap();
+    for dir in [&f.rules, &other] {
+        fs::create_dir_all(dir.join("naming")).unwrap();
+        fs::write(
+            dir.join("naming/abbreviation.json"),
+            token_rule(r#"{"configuration":"config"}"#),
+        )
+        .unwrap();
+    }
+    let err = loader::load_catalog(&[f.rules.clone(), other]).unwrap_err();
+    assert!(err.to_string().contains("duplicate rule id"));
+}
+
+#[test]
+fn unknown_checker_config_key_fails() {
+    let f = Fixture::new();
+    f.write_rule(
+        "bad/config.json",
+        r#"{"schema_version":1,"title":"t","summary":"s","scope":{"include":["**"]},"checks":[{"engine":"builtin","checker":"path.token","granularity":"file-local","config":{"map":{},"surprise":1}}],"examples":{"valid":[],"invalid":[]},"message":"m"}"#,
+    );
+    assert!(loader::load_catalog(std::slice::from_ref(&f.rules)).is_err());
+}
+
+#[test]
+fn exceptions_suppress_violations() {
+    let f = Fixture::new();
+    f.stage("src/configuration.ts", "x");
+    f.stage("vendor/configuration.ts", "x");
+    let rule = token_rule(r#"{"configuration":"config"}"#).replacen(
+        "\"message\": \"{path}: denied token\"",
+        "\"message\": \"{path}: denied token\", \"exceptions\": [{\"path\": \"vendor/**\", \"reason\": \"vendored\", \"contract\": \"vendor contract\"}]",
+        1,
+    );
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    fs::write(f.rules.join("naming/abbreviation.json"), rule).unwrap();
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/configuration.ts");
+}
+
+#[test]
+fn untracked_and_unstaged_files_are_not_inspected() {
+    let f = Fixture::new();
+    // violating path exists on disk but was never added to the index
+    let p = f.root.join("src/configuration.ts");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, "x").unwrap();
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    f.write_rule(
+        "naming/abbreviation.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    assert!(f.check().0.is_empty());
+}
+
+#[test]
+fn deletion_can_create_a_single_child_violation() {
+    let f = Fixture::new();
+    f.stage("src/parser/a.txt", "x");
+    f.stage("src/parser/b.txt", "x");
+    f.stage("src/sibling.txt", "x");
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "tree.child-count", "granularity": "directory-local", "config": {"child_count": 1}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: single child"
+}"#;
+    fs::create_dir_all(f.rules.join("structure")).unwrap();
+    fs::write(f.rules.join("structure/single.json"), rule).unwrap();
+    // two children: clean
+    assert!(f.check().0.is_empty());
+    // remove one from the index: parser/ now has a single child
+    f.unstage("src/parser/b.txt");
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/parser/");
+}
+
+#[test]
+fn rename_is_evaluated_as_the_new_path() {
+    let f = Fixture::new();
+    f.stage("src/config.ts", "x");
+    f.rename_index("src/config.ts", "src/configuration.ts");
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    f.write_rule(
+        "naming/abbreviation.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/configuration.ts");
+}
+
+#[test]
+fn hierarchy_rule_flags_parent_child_token_repeat() {
+    let f = Fixture::new();
+    f.stage("src/workspace/workspace-state.ts", "x");
+    f.stage("src/workspace/state.ts", "x");
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.hierarchy", "granularity": "directory-local", "config": {"relation": "parent-child-shared-token"}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: repeated token"
+}"#;
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    fs::write(f.rules.join("naming/hierarchy.json"), rule).unwrap();
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/workspace/workspace-state.ts");
+}
+
+#[test]
+fn placement_rule_forbids_tracked_tmp() {
+    let f = Fixture::new();
+    f.stage(".tmp/scratch.txt", "x");
+    f.stage("src/ok.txt", "x");
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.placement", "granularity": "file-local", "config": {"rules": [{"paths": [".tmp/**"], "forbid_tracked": true}]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: bad placement"
+}"#;
+    fs::create_dir_all(f.rules.join("placement")).unwrap();
+    fs::write(f.rules.join("placement/tmp.json"), rule).unwrap();
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, ".tmp/scratch.txt");
+}
+
+#[test]
+fn sibling_rule_flags_alias_collision() {
+    let f = Fixture::new();
+    f.stage("src/config.ts", "x");
+    f.stage("src/configuration.ts", "x");
+    f.stage("src/other.ts", "x");
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.sibling", "granularity": "directory-local", "config": {"aliases": {"configuration": "config"}}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: collision"
+}"#;
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    fs::write(f.rules.join("naming/sibling.json"), rule).unwrap();
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 2);
+    assert!(v.iter().all(|x| x.path.starts_with("src/config")));
+}
+
+#[test]
+fn pattern_rule_flags_hyphenated_basename() {
+    let f = Fixture::new();
+    f.stage("src/git-status.ts", "x");
+    f.stage("src/git-repository-status.ts", "x");
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.pattern", "granularity": "file-local", "config": {"pattern": "^[^./\\-][^/\\\\]*-[^/\\\\]*-[^/\\\\]*$", "target": "basename"}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: too many hyphens"
+}"#;
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    fs::write(f.rules.join("naming/hyphen.json"), rule).unwrap();
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/git-repository-status.ts");
+}
+
+#[test]
+fn evidence_rule_requires_sibling_status_file() {
+    let f = Fixture::new();
+    f.stage("patches/fix.patch", "x");
+    f.stage("src/ok.txt", "x");
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**/*.patch"]},
+  "checks": [{"engine": "builtin", "checker": "tree.evidence", "granularity": "project-global", "config": {"evidence": "*.status.json"}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: missing evidence"
+}"#;
+    fs::create_dir_all(f.rules.join("hygiene")).unwrap();
+    fs::write(f.rules.join("hygiene/evidence.json"), rule).unwrap();
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "patches/fix.patch");
+}
+
+#[test]
+fn external_checks_report_diagnostics_not_silent_pass() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "knip", "granularity": "project-global", "config": {"issue_types": ["files"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: x"
+}"#;
+    fs::create_dir_all(f.rules.join("hygiene")).unwrap();
+    fs::write(f.rules.join("hygiene/knip.json"), rule).unwrap();
+    let (v, d) = f.check();
+    assert!(v.is_empty());
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("knip"));
+}
+
+// ---------- Issue #10: external checker adapters ----------
+
+/// Write an executable stub tool into `<fixture>/stub-bin/<name>` and return
+/// the directory. The stub is a POSIX shell script (unix-only tests).
+#[cfg(unix)]
+fn stub_tool(f: &Fixture, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = f.root.join("stub-bin");
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(name);
+    fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// PATH containing `dir` followed by the real PATH.
+#[cfg(unix)]
+fn path_with(dir: &Path) -> OsString {
+    let real = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&real)))
+        .unwrap()
+}
+
+fn external_rule(adapter: &str, config: &str) -> String {
+    format!(
+        r#"{{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {{"include": ["**/*.ts"]}},
+  "checks": [{{"engine": "external", "adapter": "{adapter}", "granularity": "project-global", "config": {config}}}],
+  "examples": {{"valid": [], "invalid": []}},
+  "message": "{{path}}: violation"
+}}"#
+    )
+}
+
+fn write_ext_rule(f: &Fixture, sub: &str, name: &str, adapter: &str, config: &str) {
+    fs::create_dir_all(f.rules.join(sub)).unwrap();
+    fs::write(f.rules.join(sub).join(name), external_rule(adapter, config)).unwrap();
+}
+
+#[cfg(unix)]
+const OXLINT_STUB: &str = r#"
+COUNT=__COUNT__
+mkdir -p "$(dirname "$COUNT")"
+echo x >> "$COUNT"
+if [ "$1" = "--version" ]; then echo "Version: 9.9.9"; exit 0; fi
+cat <<'JSON'
+{"diagnostics":[{"message":"no debugger","code":"eslint(no-debugger)","severity":"error","filename":"src/a.ts"}],"number_of_files":1,"number_of_rules":1,"threads_count":1,"start_time":0}
+JSON
+exit 0
+"#;
+
+#[test]
+#[cfg(unix)]
+fn identical_external_checks_share_one_process() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let count = f.root.join("count.txt").display().to_string();
+    let body = OXLINT_STUB.replace("__COUNT__", &count);
+    let bin = stub_tool(&f, "oxlint", &body);
+    // Two different rule files with identical adapter+config must batch.
+    write_ext_rule(
+        &f,
+        "lint",
+        "one.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    write_ext_rule(
+        &f,
+        "lint",
+        "two.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 2); // 1 probe + 1 lint
+    // Both rules see the finding.
+    assert_eq!(v.len(), 2);
+    assert!(v.iter().any(|x| x.rule_id == "lint/one"));
+    assert!(v.iter().any(|x| x.rule_id == "lint/two"));
+    assert!(v.iter().all(|x| x.path == "src/a.ts"));
+}
+
+#[test]
+#[cfg(unix)]
+fn different_configs_launch_separate_processes() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let count = f.root.join("count.txt").display().to_string();
+    let body = OXLINT_STUB.replace("__COUNT__", &count);
+    let bin = stub_tool(&f, "oxlint", &body);
+    write_ext_rule(
+        &f,
+        "lint",
+        "one.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    write_ext_rule(
+        &f,
+        "lint",
+        "two.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-var"]}"#,
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    // 1 shared probe + 2 lint invocations = 3 process launches
+    assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 3);
+    // The stub only reports no-debugger, which matches rule `one` but not `two`.
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].rule_id, "lint/one");
+}
+
+#[test]
+#[cfg(unix)]
+fn inapplicable_scope_never_launches_the_tool() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let count = f.root.join("count.txt").display().to_string();
+    let body = OXLINT_STUB.replace("__COUNT__", &count);
+    let bin = stub_tool(&f, "oxlint", &body);
+    // Scope matches nothing in the index.
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/docs-only.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["docs/**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(
+        v.is_empty() && d.is_empty(),
+        "violations={v:?} diagnostics={d:?}"
+    );
+    assert!(!Path::new(&count).exists(), "tool must not launch");
+}
+
+#[test]
+#[cfg(unix)]
+fn unparseable_tool_output_is_a_diagnostic() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let bin = stub_tool(
+        &f,
+        "oxlint",
+        r#"
+if [ "$1" = "--version" ]; then echo "Version: 9.9.9"; exit 0; fi
+echo "this is not json"
+exit 0
+"#,
+    );
+    write_ext_rule(
+        &f,
+        "lint",
+        "bad.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty());
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("unparseable"), "{}", d[0].message);
+}
+
+#[test]
+#[cfg(unix)]
+fn version_mismatch_is_a_diagnostic() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let body = OXLINT_STUB.replace("__COUNT__", "/tmp/guard-vm-count");
+    let bin = stub_tool(&f, "oxlint", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/pinned.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "adapter_version": "1.0.0", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty());
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("version"), "{}", d[0].message);
+}
+
+#[test]
+#[cfg(unix)]
+fn external_findings_respect_scope_and_exceptions() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    f.stage("src/b.ts", "x");
+    f.stage("other/c.ts", "x");
+    let count = f.root.join("count.txt").display().to_string();
+    // stub reports findings on src/a.ts and other/c.ts
+    let body = OXLINT_STUB.replace("__COUNT__", &count).replace(
+        r#""filename":"src/a.ts""#,
+        r#""filename":"src/a.ts"},{"message":"no debugger","code":"eslint(no-debugger)","severity":"error","filename":"other/c.ts""#,
+    );
+    let bin = stub_tool(&f, "oxlint", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/scoped.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**"], "exclude": ["src/b.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    // Only src/a.ts is in scope; other/c.ts is outside, src/b.ts excluded.
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/a.ts");
+    assert_eq!(v[0].rule_id, "lint/scoped");
+}
+
+// ---------- command adapter ----------
+
+fn registry_json(commands: &str) -> String {
+    format!(r#"{{"schema_version": 1, "commands": [{commands}]}}"#)
+}
+
+#[test]
+fn command_contract_drift_is_a_violation() {
+    let f = Fixture::new();
+    f.stage("gen.txt", "expected\n");
+    f.stage("src/a.ts", "x");
+    // Registry: contract regenerates gen.txt; the stub rewrites it.
+    let reg = registry_json(
+        r#"{"id":"gen","argv":["sh","-c","printf 'drifted\\n' > gen.txt"],"outputs":["gen.txt"],"timeout_seconds":30}"#,
+    );
+    f.stage(".guard/commands.json", &reg);
+    fs::create_dir_all(f.rules.join("hygiene")).unwrap();
+    fs::write(
+        f.rules.join("hygiene/generated.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "command", "granularity": "project-global", "config": {"contracts": ["gen"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: generated drift"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(None);
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "gen.txt");
+    assert!(v[0].condition.contains("differs"));
+}
+
+#[test]
+fn command_matching_output_is_clean() {
+    let f = Fixture::new();
+    f.stage("gen.txt", "same\n");
+    let reg = registry_json(
+        r#"{"id":"gen","argv":["sh","-c","printf 'same\\n' > gen.txt"],"outputs":["gen.txt"]}"#,
+    );
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "generated.json",
+        "command",
+        r#"{"contracts":["gen"]}"#,
+    );
+    // scope **/*.ts won't match gen.txt; use ** scope via custom rule
+    fs::remove_file(f.rules.join("hygiene/generated.json")).unwrap();
+    fs::write(
+        f.rules.join("hygiene/generated.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "command", "granularity": "project-global", "config": {"contracts": ["gen"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: generated drift"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+}
+
+#[test]
+fn command_empty_contracts_needs_no_registry() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    // No `.guard/commands.json` in the index: a rule with an empty contract
+    // list has no targets, so the missing registry must not be an error.
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "generated.json",
+        "command",
+        r#"{"contracts":[]}"#,
+    );
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+}
+
+#[test]
+fn command_unregistered_contract_fails_catalog_load() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "generated.json",
+        "command",
+        r#"{"contracts":["missing"]}"#,
+    );
+    let snapshot = index::load_snapshot(&f.root).unwrap();
+    let registry = commands::load_registry(&snapshot, Path::new(&snapshot.root))
+        .unwrap()
+        .unwrap_or_default();
+    let err = loader::load_catalog_with_registry(std::slice::from_ref(&f.rules), Some(&registry))
+        .unwrap_err();
+    assert!(err.to_string().contains("missing"), "{err}");
+}
+
+#[test]
+fn command_nonzero_exit_is_a_diagnostic() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg = registry_json(r#"{"id":"bad","argv":["sh","-c","exit 3"],"outputs":[]}"#);
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["bad"]}"#,
+    );
+    // command rule scope **/*.ts matches src/a.ts so the batch runs
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty());
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("exited"), "{}", d[0].message);
+}
+
+#[test]
+#[cfg(unix)]
+fn command_timeout_is_a_diagnostic() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg =
+        registry_json(r#"{"id":"slow","argv":["sleep","30"],"outputs":[],"timeout_seconds":1}"#);
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["slow"]}"#,
+    );
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty());
+    assert_eq!(d.len(), 1);
+    assert!(d[0].message.contains("timed out"), "{}", d[0].message);
+}
+
+#[test]
+fn command_contracts_empty_is_valid_without_registry() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    // contracts: [] needs no registry and runs nothing.
+    write_ext_rule(&f, "hygiene", "gen.json", "command", r#"{"contracts":[]}"#);
+    let (v, d) = f.check();
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+}
+
+// ---------- real tool integration (skipped when the tool is absent) ----------
+
+/// A tool counts as available only if it resolves on PATH *and* answers a
+/// `--version` probe. Version-manager shims that exist but are not activated
+/// (e.g. bare `mise` shims outside `mise run`) correctly count as absent.
+fn tool_works(names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        let Some(p) = commands::resolve_on_path(name, None) else {
+            return false;
+        };
+        guard::adapters::run_process(
+            &p,
+            &["--version".to_string()],
+            Path::new("/"),
+            std::time::Duration::from_secs(15),
+            None,
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    })
+}
+
+#[test]
+fn oxlint_real_tool_flags_debugger_and_ignores_unstaged() {
+    if !tool_works(&["oxlint"]) {
+        eprintln!("skip: oxlint not usable");
+        return;
+    }
+    let f = Fixture::new();
+    f.stage("src/a.ts", "export const a = 1;\n");
+    write_ext_rule(
+        &f,
+        "lint",
+        "dbg.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    // clean index content: no violation even though worktree has debugger
+    let p = f.root.join("src/a.ts");
+    fs::write(&p, "debugger;\nexport const a = 1;\n").unwrap();
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    assert!(
+        v.is_empty(),
+        "unstaged content must not be inspected: {v:?}"
+    );
+    // stage the violation: now it must fire
+    git(&f.root, &["add", "--", "src/a.ts"]);
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/a.ts");
+    assert!(v[0].condition.contains("no-debugger"), "{}", v[0].condition);
+}
+
+#[test]
+fn knip_real_tool_flags_unused_file() {
+    if !tool_works(&["knip"]) {
+        eprintln!("skip: knip not usable");
+        return;
+    }
+    let f = Fixture::new();
+    f.stage(
+        "package.json",
+        r#"{"name":"probe","type":"module","main":"src/index.ts"}"#,
+    );
+    f.stage("src/index.ts", "export const x = 1;\n");
+    f.stage("src/orphan.ts", "export const y = 2;\n");
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "unused.json",
+        "knip",
+        r#"{"issue_types":["files"]}"#,
+    );
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    assert!(v.iter().any(|x| x.path == "src/orphan.ts"), "{v:?}");
+}
+
+#[test]
+fn ast_grep_real_tool_flags_transparent_reexport() {
+    if !(tool_works(&["ast-grep", "sg"])) {
+        eprintln!("skip: ast-grep not usable");
+        return;
+    }
+    let f = Fixture::new();
+    f.stage(
+        "src/git/index.ts",
+        "export { a } from './a';\nexport { b } from './b';\n",
+    );
+    f.stage("src/git/a.ts", "export const a = 1;\n");
+    f.stage("src/git/b.ts", "export const b = 2;\n");
+    write_ext_rule(
+        &f,
+        "structure",
+        "barrel.json",
+        "ast-grep",
+        r#"{"rules":[{"id":"transparent","language":"TypeScript","rule":{"kind":"program","regex":"^(\\s*export\\s+(?:\\*\\s+as\\s+[A-Za-z_$][A-Za-z0-9_$]*|\\*|\\{[^}]*\\})\\s+from\\s+['\"][^'\"]+['\"]\\s*;?\\s*)+$"}}]}"#,
+    );
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/git/index.ts");
+    assert!(v[0].condition.contains("transparent"), "{}", v[0].condition);
+}
+
+// ---------- conformance cache (issue #11) ----------
+
+fn sorted_results(
+    v: &[checks::Violation],
+    d: &[checks::CheckDiagnostic],
+) -> (Vec<String>, Vec<String>) {
+    let mut vs: Vec<String> = v
+        .iter()
+        .map(|x| format!("{}|{}|{}", x.rule_id, x.path, x.condition))
+        .collect();
+    vs.sort();
+    let mut ds: Vec<String> = d
+        .iter()
+        .map(|x| format!("{}:{}", x.rule_id, x.message))
+        .collect();
+    ds.sort();
+    (vs, ds)
+}
+
+fn assert_same_results(
+    a: &(Vec<checks::Violation>, Vec<checks::CheckDiagnostic>),
+    b: &(Vec<checks::Violation>, Vec<checks::CheckDiagnostic>),
+) {
+    assert_eq!(
+        sorted_results(&a.0, &a.1),
+        sorted_results(&b.0, &b.1),
+        "cached and full results diverged"
+    );
+}
+
+#[cfg(unix)]
+fn count_lines(p: &Path) -> usize {
+    fs::read_to_string(p)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?} failed");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn cache_repeat_run_is_identical() {
+    let f = Fixture::new();
+    f.stage("src/ok.ts", "x");
+    f.write_rule(
+        "naming/clean.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    let first = f.check_cached();
+    let second = f.check_cached();
+    assert!(first.0.is_empty() && first.1.is_empty(), "{first:?}");
+    assert_same_results(&first, &second);
+}
+
+#[test]
+fn cache_matches_full_after_add_delete_rename() {
+    let f = Fixture::new();
+    f.write_rule(
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    f.stage("src/ok.ts", "x");
+    assert_same_results(&f.check_cached(), &f.check());
+
+    f.stage("src/configuration-a.ts", "x");
+    assert_same_results(&f.check_cached(), &f.check());
+    assert!(!f.check_cached().0.is_empty());
+
+    f.unstage("src/configuration-a.ts");
+    fs::remove_file(f.root.join("src/configuration-a.ts")).unwrap();
+    assert_same_results(&f.check_cached(), &f.check());
+
+    f.rename_index("src/ok.ts", "src/configuration-b.ts");
+    assert_same_results(&f.check_cached(), &f.check());
+    assert!(!f.check_cached().0.is_empty());
+}
+
+#[test]
+fn cache_rule_change_forces_recheck() {
+    let f = Fixture::new();
+    f.write_rule("naming/x.json", &token_rule(r#"{"zzz":"yyy"}"#));
+    let rule_path = f.rules.join("naming/x.json");
+    f.stage("src/ok.ts", "x");
+    assert!(f.check_cached().0.is_empty());
+
+    // Editing the rule file must invalidate the cached verdict.
+    fs::write(&rule_path, token_rule(r#"{"ok":"fine"}"#)).unwrap();
+    let (v, _) = f.check_cached();
+    assert!(!v.is_empty());
+    assert_same_results(&(v, f.check_cached().1.clone()), &f.check());
+}
+
+#[test]
+fn cache_unstaged_worktree_content_is_invisible() {
+    let f = Fixture::new();
+    f.write_rule(
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    f.stage("src/ok.ts", "x");
+    let clean = f.check_cached();
+    assert!(clean.0.is_empty());
+
+    // Worktree edits that never reach the index change nothing.
+    fs::write(f.root.join("src/ok.ts"), "configuration\n").unwrap();
+    assert_same_results(&f.check_cached(), &clean);
+
+    // Staging the change alters the index and is detected.
+    git(&f.root, &["add", "--", "src/ok.ts"]);
+    assert_same_results(&f.check_cached(), &f.check());
+}
+
+#[test]
+fn cache_corrupt_file_degrades_to_full_check() {
+    let f = Fixture::new();
+    f.stage("src/configuration.ts", "x");
+    f.write_rule(
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    assert_same_results(&f.check_cached(), &f.check());
+
+    let cache_path = index::git_dir(&f.root)
+        .unwrap()
+        .join("guard")
+        .join("conformance-v1.json");
+    fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    fs::write(&cache_path, "this is not json {{{").unwrap();
+    assert_same_results(&f.check_cached(), &f.check());
+
+    // A missing cache file is equally safe.
+    fs::remove_file(&cache_path).unwrap();
+    assert_same_results(&f.check_cached(), &f.check());
+}
+
+#[test]
+fn cache_branch_switch_matches_full() {
+    let f = Fixture::new();
+    f.write_rule(
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    f.stage("src/ok.ts", "x");
+    git(&f.root, &["add", "-A"]);
+    git(&f.root, &["commit", "-qm", "base"]);
+    let base = git_out(&f.root, &["branch", "--show-current"]);
+
+    git(&f.root, &["checkout", "-qb", "alt"]);
+    f.stage("src/configuration.ts", "x");
+    git(&f.root, &["commit", "-qam", "violation"]);
+    assert_same_results(&f.check_cached(), &f.check());
+    assert!(!f.check_cached().0.is_empty());
+
+    git(&f.root, &["checkout", "-q", &base]);
+    assert_same_results(&f.check_cached(), &f.check());
+    assert!(f.check_cached().0.is_empty());
+}
+
+#[test]
+fn cache_parallel_runs_agree_with_full() {
+    let f = Fixture::new();
+    f.stage("src/ok.ts", "x");
+    f.stage("src/configuration.ts", "x");
+    f.write_rule(
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    let expected = f.check();
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| f.check_cached());
+        let b = s.spawn(|| f.check_cached());
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_same_results(&a, &expected);
+    assert_same_results(&b, &expected);
+}
+
+/// Stub that counts only real check invocations (`--version` probes excluded).
+#[cfg(unix)]
+const CLEAN_OXLINT_STUB: &str = r#"
+if [ "$1" = "--version" ]; then echo "Version: 9.9.9"; exit 0; fi
+COUNT=__COUNT__
+mkdir -p "$(dirname "$COUNT")"
+echo x >> "$COUNT"
+cat <<'JSON'
+{"diagnostics":[],"number_of_files":0,"number_of_rules":0,"threads_count":1,"start_time":0}
+JSON
+exit 0
+"#;
+
+#[cfg(unix)]
+fn file_local_oxlint_rule() -> String {
+    r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "file-local", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#
+    .to_string()
+}
+
+#[cfg(unix)]
+fn setup_clean_oxlint(f: &Fixture) -> (PathBuf, OsString, PathBuf) {
+    f.stage("src/a.ts", "x");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(f.rules.join("lint/x.json"), file_local_oxlint_rule()).unwrap();
+    let count = f.root.join("count.txt");
+    let body = CLEAN_OXLINT_STUB.replace("__COUNT__", &count.display().to_string());
+    let bin = stub_tool(f, "oxlint", &body);
+    (count, path_with(&bin), bin)
+}
+
+#[test]
+#[cfg(unix)]
+fn cache_full_hit_launches_no_checker_runs() {
+    let f = Fixture::new();
+    let (count, path, _bin) = setup_clean_oxlint(&f);
+    let first = f.check_cached_with_path(path.clone());
+    assert!(first.0.is_empty() && first.1.is_empty(), "{first:?}");
+    assert_eq!(
+        count_lines(&count),
+        1,
+        "first run executes the checker once"
+    );
+
+    let second = f.check_cached_with_path(path);
+    assert_same_results(&first, &second);
+    assert_eq!(
+        count_lines(&count),
+        1,
+        "full cache hit must not launch the checker"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn cache_file_local_external_skips_unrelated_changes() {
+    let f = Fixture::new();
+    let (count, path, _bin) = setup_clean_oxlint(&f);
+    assert!(f.check_cached_with_path(path.clone()).1.is_empty());
+    assert_eq!(count_lines(&count), 1);
+
+    // Out-of-scope addition: rule is not re-evaluated at all.
+    f.stage("docs/readme.md", "x");
+    let (v, d) = f.check_cached_with_path(path.clone());
+    assert!(v.is_empty() && d.is_empty(), "{v:?} {d:?}");
+    assert_eq!(count_lines(&count), 1, "unrelated change must not relaunch");
+
+    // In-scope addition: file-local rule re-evaluates.
+    f.stage("src/b.ts", "x");
+    f.check_cached_with_path(path.clone());
+    assert_eq!(count_lines(&count), 2, "in-scope change must relaunch");
+
+    // Tool config change: adapter dependency forces re-evaluation.
+    f.stage(".oxlintrc.json", "{}");
+    f.check_cached_with_path(path.clone());
+    assert_eq!(
+        count_lines(&count),
+        3,
+        "adapter config change must relaunch"
+    );
+}
