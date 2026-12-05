@@ -1,5 +1,5 @@
 [tools]
-rust = "1.100.1"
+rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"] }
 bun = "1.4.5"
 shellcheck = "0.11.0"
 jactionlint = "2.7.0"
