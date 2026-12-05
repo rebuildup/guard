@@ -6,14 +6,16 @@
 
 ## Context
 
-public repository では dependency alert、依存更新、GitHub Actions の trust boundary を初期状態から明示する必要がある。一方、ADR-0002 は `main` への正規 delivery path を current release PR に限定する。GitHub Dependabot の version updates は `target-branch` を指定しない限り default branch へ PR を作成し、security updates は常に default branch へ PR を作成する。この挙動をそのまま有効化すると、release-driven topology と自動化の向きが衝突する。
+public repository では dependency alert、依存更新、GitHub Actions の trust boundary を初期状態から明示する必要がある。一方、ADR-0002 は `main` への正規 delivery path を current release PR に限定する。GitHub Dependabot の version updates は `target-branch` を指定しない限り default branch へ PR を作成し、security updates は常に default branch へ PR を作成する。また `.github/dependabot.yml` は default branch から読まれる。この挙動をそのまま有効化すると、release-driven topology と自動化の向きが衝突する。
 
 調査日: 2026-12-05  
-確認元: [Dependabot pull requests](https://docs.github.com/en/code-security/concepts/supply-chain-security/dependabot-pull-requests)
+確認元: [Dependabot pull requests](https://docs.github.com/en/code-security/concepts/supply-chain-security/dependabot-pull-requests)、[About the dependabot.yml file](https://docs.github.com/en/code-security/concepts/supply-chain-security/about-the-dependabot-yml-file)
 
 ## Decision
 
 Dependabot version updates は Cargo と GitHub Actions に対して有効化し、`target-branch` を active release branch に設定する。初期の対象は `release-0-1-0` とする。新しい release branch へ移行した時点で、branch 作成と同じ変更で `target-branch` を更新する。
+
+この設定は default branch の `.github/dependabot.yml` に届いた時点で実効化する。したがって、最初の release integration が `main` へ merge されるまで、Dependabot は公開直後の `target-branch` を持たない設定を読みうる。その transitional state で `main` 向けの Dependabot PR が現れた場合は merge せず close し、必要な更新だけを Issue 化して release branch 向けに実施する。
 
 Dependabot vulnerability alerts は有効な検出手段として維持する。Dependabot security updates は無効化し、脆弱性修正 PR を default branch へ自動生成させない。alert を確認した場合は通常どおり GitHub Issue を作成し、release branch 向けの ticket PR で修正する。
 
