@@ -1,0 +1,86 @@
+# 規約ファイル契約 (rule file contract)
+
+`guard` が読み込む規約ファイルの機械可読な形式を定義する。規約本文の正本は所有者 repository (共通規約は aude-skills、個人規約は dotfiles、固有規約は対象 repository) にあり、この文書と `schema/rule-file.schema.json` は形式と実行 semantics だけを定める。設計上の責務境界は [ADR-0001](adr/ADR-0001-rule-engine-responsibility-boundaries.md) と [ADR-0006](adr/ADR-0006-enforcement-scope.md) を参照。
+
+## 形式
+
+- 1 ファイル 1 規約。ファイル形式は JSON のみ。
+- `schema_version` は整数で、実行中の `guard` が対応する版と一致しなければならない。不一致は読み込み失敗である。
+- JSON Schema (`schema/rule-file.schema.json`) に適合しないファイル、未知の field、未知の `checker` / `adapter` / `config` key、参照不正は全て読み込み失敗であり、成功扱いしない。
+- コメントや実行可能な任意コードを規約ファイルへ埋め込まない。規約ファイルはデータであり、shell 実行や式評価の対象にしない。
+
+## discovery と rule ID
+
+- 規約 root directory を再帰的に走査し、`*.json` を規約ファイルとして読む。隠し directory と `node_modules` 等の生成物 directory は走査しない。
+- rule ID は規約 root からの相対 path から `.json` 接尾辞を除いた POSIX 形式の文字列とする (例: `naming/abbreviation`)。ID は安定であり、ファイル名変更は ID 変更を意味する。
+- 規約 source は加算的である。共通 (aude-skills)・個人 (dotfiles)・対象 repository の規約は全て適用される。信頼済み source の規約を対象 repository が無効化・上書きする手段は提供しない。
+- 異なる source 間で同一 ID が存在する場合は衝突として読み込み失敗にする。ID の一意性は path で保証し、内容の優先順位付けは行わない。
+- 規約 root の走査自体に失敗した場合 (権限、IO エラー、ディレクトリではない等) は読み込み失敗である。一部だけ読めた状態を成功扱いしない。
+
+## 必須 field
+
+| field | 型 | 意味 |
+| --- | --- | --- |
+| `schema_version` | integer | 形式版。現行は `1`。 |
+| `title` | string | 規約の短い名前。 |
+| `summary` | string | 何を拒否・要求するかの説明。 |
+| `rationale` | string | 任意。存在理由の背景。 |
+| `scope` | object | `include` (必須、index path への glob の非空配列) と `exclude` (任意)。評価対象 path の絞り込み。 |
+| `checks` | array | 1 件以上の check。各 check が engine・granularity・config を持つ。 |
+| `exceptions` | array | 任意。`{path, reason, contract?}`。`path` は具体的な glob、`reason` は必須、`contract` は外部契約・framework 規定・仕様への pointer。repository 全体を覆う例外は認めない。 |
+| `examples` | object | `valid` / `invalid` の配列。各要素は文字列 (path または snippet) または `{path?, content?, note?}`。check 種別ごとの解釈は後述。 |
+| `message` | string | 違反 message の template。`{path}`・`{rule}` を参照できる。 |
+| `required` | boolean | 既定 `true`。`false` の規約は違反を warning として報告する。ただし実行不能な required 規約は常に fail closed。 |
+| `limitations` | array of string | 任意。規約の一部を機械判定できない場合に、未対応の側面を明示する。未対応を黙って除外しないための欄であり、記載された側面は適合判定の対象外であることを意味する。 |
+
+## check の種類
+
+各 check は `engine` で種類を判別する discriminated union である。
+
+### built-in check
+
+`{"engine": "builtin", "checker": "<id>", "granularity": "...", "config": {...}}`
+
+built-in checker は path・Git index metadata・最小限の file content marker のみを扱い、言語解析や lint rule を再実装しない。`granularity` は `file-local` / `directory-local` / `project-global` のいずれかで、その check の結果を完全に決定する最小 scope を宣言する。証明できない場合は `project-global` とする。
+
+| checker | 責務 | config (v1) |
+| --- | --- | --- |
+| `path.token` | path の token (basename・directory 名を区切り文字と camelCase で分割した単位) に対する辞書規則 | `map`: `{ "denied-token": "canonical-token" }` の object。denied token が path に現れたら違反。`match`: `"basename"` (既定) または `"any-segment"`。 |
+| `path.pattern` | 明示 pattern による path 判定 | `pattern`: Rust regex。`target`: `"basename"` / `"path"` / `"any-segment"`。 |
+| `path.hierarchy` | 親子 directory・leaf の token 関係 | `relation`: `"parent-child-shared-token"` (親 directory 名の token が子 entry の token と 1 つ以上一致する階層を拒否)。token 分割は既定規則 (区切り文字と camelCase) を使う。framework 規定名の除外は `exceptions` で行う。 |
+| `path.sibling` | 同一 directory 内の正規化名衝突 | `aliases`: `{ "variant": "canonical" }` の object (省略時は大小文字・区切り文字の正規化のみ)。同一 directory で正規化後に同名となる entry を拒否。 |
+| `path.placement` | 配置規則 | `rules`: `[{ "paths": [glob], "require_prefix": "..." または "forbid_tracked": true }]` の配列。`forbid_tracked` は index に存在すること自体を違反とする。 |
+| `tree.child-count` | directory の子数 | `child_count`: 整数。ある directory の子 entry 数がこの値と等しい場合に違反。`count_files` / `count_directories`: 既定 `true`。repository root 自体は評価対象外とする。単一 child directory の拒否は `child_count: 1`。 |
+| `tree.evidence` | 機械可読な証跡の要求 | `evidence`: 証跡を示す glob (例: 同一 directory の `*.status.json`) または frontmatter key 名。`targets` は `scope` で絞る。証跡が見つからない対象を違反とする。 |
+
+### external check
+
+`{"engine": "external", "adapter": "<id>", "adapter_version"?: "...", "granularity": "...", "config": {...}}`
+
+external check は既存解析器へ委譲する。adapter は解析規則を実装せず、対象解決・index snapshot からの入力生成・process 実行・結果正規化・version/report 取得だけを担当する。adapter が未導入・version 不一致・timeout・出力 parse 失敗の場合は fail closed である。adapter ごとの `config` でサポートする key と rule 参照は adapter contract で定義し、未知 key は読み込み失敗とする。
+
+| adapter | 用途 | config (v1) |
+| --- | --- | --- |
+| `oxlint` | JS/TS lint rule | `rules`: `["plugin/rule", ...]`。`config`: inline override object (任意)。対象拡張子は adapter が決める。 |
+| `biome` | JS/TS/JSON/CSS lint・format 規則 | `rules`: `["group/rule", ...]`。`config`: inline override object (任意)。 |
+| `knip` | 未使用 file/export/dependency・循環の検出 | `issue_types`: `["files", "exports", "types", "dependencies", "cycles"]` の部分集合。`config`: knip config への override object (任意)。 |
+| `ast-grep` | 構文パターン規則 | `rules`: `[{ "id": "...", "language": "...", "rule": {...} }]` (ast-grep rule の object 配列)。 |
+| `clippy` | Rust lint | `lints`: `["clippy::lint-name", ...]`。`config`: `clippy.toml` への override object (任意)。 |
+| `command` | 信頼済み生成・検証 command (generated 規約等) | `contracts`: 対象 repository が登録した生成契約 ID の配列。command argv・inputs・outputs・workdir は登録側が持ち、規約ファイルは ID 参照だけを持つ。空配列は対象なしを意味し valid。登録のない ID は読み込み失敗。 |
+
+## examples の解釈
+
+- `path.*` / `tree.*` check を持つ規約では、example は repository-relative path を基本とする。`{path, note}` object で補足できる。
+- external check (特に `command`・構文規則) では、`{path, content, note}` で path と content snippet を組にできる。
+- examples は契約テストと文書の両方で使う。実行可能な判定との一致は #9 以降の contract test が保証する。
+
+## 適用と判定
+
+- `scope.include` / `exclude` は Git index 上の path に対する glob で評価する。glob は `*`・`**`・`?`・`[...]`・`{a,b}` の brace 展開をサポートし、OS 依存の path 表記差を吸収するため `/` 区切りに正規化して比較する。`*` と `?` は `/` を跨がず、`**` は任意の深さに一致する。
+- `exceptions` は `scope` 適用後の path に対して評価し、適用された違反を抑制する。例外自体も規約 file の一部として hash に含まれる。
+- 規約の判定入力には rule file の内容 hash、schema version、checker/adapter の identity と version、対象 index blob identity、関連設定 hash が含まれる (#11 の cache key)。
+- 規約の追加・変更・削除は次回のローカル検査から有効であり、CLI の再ビルドを要求しない。
+
+## v0.1.0 catalog
+
+v0.1.0 で有効化する共通規約の一覧と正本上の位置は [rule-catalog.md](rule-catalog.md) を参照。catalog は release ごとの scope contract であり、規約本文は引き続き所有者 repository が正本を持つ。
