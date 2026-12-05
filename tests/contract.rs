@@ -448,7 +448,6 @@ fn external_rule(adapter: &str, config: &str) -> String {
     )
 }
 
-#[cfg(unix)]
 fn write_ext_rule(f: &Fixture, sub: &str, name: &str, adapter: &str, config: &str) {
     fs::create_dir_all(f.rules.join(sub)).unwrap();
     fs::write(f.rules.join(sub).join(name), external_rule(adapter, config)).unwrap();
