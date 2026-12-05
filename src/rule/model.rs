@@ -130,12 +130,13 @@ impl CheckerId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AdapterId {
     Oxlint,
     Biome,
     Knip,
+    #[serde(rename = "ast-grep")]
     AstGrep,
     Clippy,
     Command,

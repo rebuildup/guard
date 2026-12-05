@@ -1,4 +1,6 @@
+use guard::adapters;
 use guard::checks;
+use guard::commands;
 use guard::index;
 use guard::report::Report;
 use guard::rule::loader;
@@ -96,13 +98,6 @@ fn parse_check(args: &[OsString]) -> Invocation {
 }
 
 fn run_check(rules: &[PathBuf], root: &Path) -> ExitCode {
-    let catalog = match loader::load_catalog(rules) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("guard: rule catalog load failed\n{e}");
-            return ExitCode::from(1);
-        }
-    };
     let snapshot = match index::load_snapshot(root) {
         Ok(s) => s,
         Err(e) => {
@@ -110,7 +105,23 @@ fn run_check(rules: &[PathBuf], root: &Path) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let (violations, diagnostics) = checks::run_catalog(&catalog.rules, &snapshot);
+    let repo_root = std::path::PathBuf::from(&snapshot.root);
+    let registry = match commands::load_registry(&snapshot, &repo_root) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("guard: command registry load failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let catalog = match loader::load_catalog_with_registry(rules, registry.as_ref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("guard: rule catalog load failed\n{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut runner = adapters::ExternalRunner::new(&snapshot, registry);
+    let (violations, diagnostics) = checks::run_catalog(&catalog.rules, &snapshot, &mut runner);
     let report = Report {
         violations,
         diagnostics,

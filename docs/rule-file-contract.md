@@ -68,6 +68,14 @@ external check は既存解析器へ委譲する。adapter は解析規則を実
 | `clippy` | Rust lint | `lints`: `["clippy::lint-name", ...]`。`config`: `clippy.toml` への override object (任意)。 |
 | `command` | 信頼済み生成・検証 command (generated 規約等) | `contracts`: 対象 repository が登録した生成契約 ID の配列。command argv・inputs・outputs・workdir は登録側が持ち、規約ファイルは ID 参照だけを持つ。空配列は対象なしを意味し valid。登録のない ID は読み込み失敗。 |
 
+### external check の実行契約
+
+- 入力は Git index の materialized snapshot (`git checkout-index`) であり、working tree の未 staging 内容・untracked file・`.git` は含まない。検査用の一時 directory で実行し、index と working tree を変更しない。
+- 同一 `adapter`・同一 `config`・同一 `adapter_version` の check は 1 回の process 起動にまとめる。規約ごとに 1 process とはしない。scope が index 上のどの path にも一致しない batch は tool を起動しない。
+- tool の version は run ごとに 1 回だけ probe し、`adapter_version` が指定された場合は報告 version への部分一致で検証する。不一致・tool 不在・timeout・出力 parse 失敗はすべて diagnostic であり、規約違反とは区別される。required 規約の check が実行できない場合は成功としない。
+- `oxlint` は要求 rule を `-D` で強制し、repo 側 config で無効化できないようにする。`config` key は config file 全体の override として扱う。`biome` は要求 rule のみを `error` で有効化した生成 config を使う。`knip` は `issue_types` を `--include` に、`config` を knip config override に渡す。`ast-grep` は rule object 配列を YAML 化して `--inline-rules` に渡す (rule object は ast-grep の rule schema に従い、regex 指定は `regex` key を使う)。`clippy` は `cargo clippy --offline` で実行し、network による依存取得を行わない。依存が cache にない repository では diagnostic になる。
+- `command` adapter の登録は index で追跡される `.guard/commands.json` が正本である。`{"schema_version": 1, "commands": [{"id", "argv": [...], "outputs": [glob...], "timeout_seconds"?}]}`。argv は shell を介さない配列実行であり、規約ファイルは任意 command を指定できない。`outputs` に一致する file は実行後に index blob と byte 比較し、差分・未追跡の生成物は違反となる。contract は batch をまたいで 1 回だけ実行される。
+
 ## examples の解釈
 
 - `path.*` / `tree.*` check を持つ規約では、example は repository-relative path を基本とする。`{path, note}` object で補足できる。
