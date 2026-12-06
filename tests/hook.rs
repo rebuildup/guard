@@ -341,7 +341,8 @@ fn run_hook(env: &Env, repo: &Repo, sh: &Path) -> Output {
         .env("GUARD_CONFIG_DIR", &env.config_dir)
         .env("GIT_CONFIG_GLOBAL", &env.git_config)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GUARD_BIN", guard_bin());
+        // MSYS2 sh cannot exec backslash paths; normalize for Windows.
+        .env("GUARD_BIN", guard_bin().replace('\\', "/"));
     cmd.output().unwrap()
 }
 

@@ -72,7 +72,9 @@ pub fn hook_script() -> &'static str {
 # stdin, working directory, and exit status. Only pre-commit runs `guard check`.
 
 # Pure shell expansion: must not depend on external tools being on PATH.
+# Git for Windows may pass $0 with backslash separators, so strip both.
 hook_name="${0##*/}"
+hook_name="${hook_name##*\\}"
 
 # The repository's own hook at the default location is shadowed by the global
 # core.hooksPath; run it first so existing hook behavior is preserved. Skip it
