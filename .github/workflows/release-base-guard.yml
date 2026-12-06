@@ -1,0 +1,41 @@
+name: release-base-guard
+
+# Mechanical gate for the release-driven delivery model: pull requests into
+# `main` must originate from an approved `release-*` branch. Ticket branches
+# (number-only) integrate into the active release branch instead. This check
+# is registered as a required status check on `main`; it prevents accidental
+# base selection but does not replace the explicit user authorization required
+# for a release merge.
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - edited
+
+permissions:
+  contents: read
+
+jobs:
+  base-guard:
+    name: release-base-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require a release branch head
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          case "$HEAD_REF" in
+            release-*)
+              echo "OK: head branch '$HEAD_REF' is a release branch"
+              ;;
+            *)
+              echo "::error::pull requests to main must come from a release-* branch; got '$HEAD_REF'. Target the active release branch instead."
+              exit 1
+              ;;
+          esac
