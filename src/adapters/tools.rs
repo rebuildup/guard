@@ -46,7 +46,6 @@ pub fn run_oxlint(
     config: &Value,
     index_dir: &Path,
     cfg_dir: &Path,
-    repo_root: &Path,
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<Finding>, String> {
@@ -66,7 +65,7 @@ pub fn run_oxlint(
         args.push(file.to_string_lossy().into_owned());
     }
     args.push(".".into());
-    let out = run_process(binary, &args, index_dir, repo_root, timeout, path_env)?;
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
     let json = parse_json_stdout(&out, "oxlint")?;
     let diagnostics = json
         .get("diagnostics")
@@ -122,7 +121,6 @@ pub fn run_biome(
     config: &Value,
     index_dir: &Path,
     cfg_dir: &Path,
-    repo_root: &Path,
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<Finding>, String> {
@@ -157,7 +155,7 @@ pub fn run_biome(
         "--max-diagnostics=none".to_string(),
         ".".to_string(),
     ];
-    let out = run_process(binary, &args, index_dir, repo_root, timeout, path_env)?;
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
     let json = parse_json_stdout(&out, "biome")?;
     let diagnostics = json
         .get("diagnostics")
@@ -203,7 +201,6 @@ pub fn run_knip(
     config: &Value,
     index_dir: &Path,
     cfg_dir: &Path,
-    repo_root: &Path,
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<Finding>, String> {
@@ -228,7 +225,7 @@ pub fn run_knip(
         args.push("--config".into());
         args.push(file.to_string_lossy().into_owned());
     }
-    let out = run_process(binary, &args, index_dir, repo_root, timeout, path_env)?;
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
     let json = parse_json_stdout(&out, "knip")?;
     let issues = json
         .get("issues")
@@ -307,7 +304,6 @@ pub fn run_ast_grep(
     binary: &Path,
     config: &Value,
     index_dir: &Path,
-    repo_root: &Path,
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<Finding>, String> {
@@ -334,7 +330,7 @@ pub fn run_ast_grep(
         "--json=stream".to_string(),
         ".".to_string(),
     ];
-    let out = run_process(binary, &args, index_dir, repo_root, timeout, path_env)?;
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
     if !out.status.success() && out.stdout.is_empty() {
         return Err(format!(
             "ast-grep failed (exit {}): {}",
@@ -386,7 +382,6 @@ pub fn run_clippy(
     binary: &Path,
     config: &Value,
     index_dir: &Path,
-    repo_root: &Path,
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<Finding>, String> {
@@ -402,7 +397,7 @@ pub fn run_clippy(
         args.push("-D".into());
         args.push(l.clone());
     }
-    let out = run_process(binary, &args, index_dir, repo_root, timeout, path_env)?;
+    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
     let text = stdout_string(&out)?;
     let mut findings = Vec::new();
     for line in text.lines() {

@@ -194,21 +194,6 @@ fn feed_dir_map(hasher: &mut Sha256, label: &str, dir: &Path) {
     }
 }
 
-fn ancestor_config_files(names: &[&str]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut dir = std::env::current_dir().ok();
-    while let Some(d) = dir {
-        for name in names {
-            let p = d.join(name);
-            if p.is_file() {
-                out.push(p);
-            }
-        }
-        dir = d.parent().map(|p| p.to_path_buf());
-    }
-    out
-}
-
 fn feed_env_vars(hasher: &mut Sha256, keep: impl Fn(&str) -> bool, skip: &[&str]) {
     let vars: BTreeMap<String, String> = std::env::vars()
         .filter(|(k, _)| keep(k) && !skip.contains(&k.as_str()))
@@ -220,8 +205,12 @@ fn feed_env_vars(hasher: &mut Sha256, keep: impl Fn(&str) -> bool, skip: &[&str]
 
 /// mise resolves `<data>/installs/<plugin>/<version>`; version selection is a
 /// function of config files plus the installed version set, so the fingerprint
-/// covers the installs plugin/version map (names + dir mtimes), every config
-/// file mise could read, MISE_* env, and the data dir itself.
+/// covers the installs plugin/version map (names + dir mtimes), machine-global
+/// config files, and MISE_* env. Repository config files are *not* part of
+/// engine identity: they are index content, and the conformance cache already
+/// re-evaluates affected rules when index paths change (see
+/// `adapter_config_globs`). Working-tree ancestors of the guard process are
+/// deliberately excluded — tool resolution never reads them.
 fn mise_state_fingerprint() -> Option<String> {
     let mut h = Sha256::new();
     if let Some(root) = mise_data_dir() {
@@ -250,23 +239,17 @@ fn mise_state_fingerprint() -> Option<String> {
         );
         feed_file_contents(&mut h, "global-mise-toml", &home.join(".mise.toml"));
     }
-    for p in ancestor_config_files(&[
-        "mise.toml",
-        ".mise.toml",
-        ".config/mise.toml",
-        ".config/mise/config.toml",
-    ]) {
-        feed_file_contents(&mut h, &format!("cfg:{}", p.display()), &p);
-    }
     feed_env_vars(&mut h, |k| k.starts_with("MISE_"), &["MISE_DATA_DIR"]);
     Some(hex(&h.finalize()))
 }
 
 /// rustup proxies are hardlinks to the rustup binary and resolve the active
-/// toolchain at exec time. The fingerprint covers the proxy itself, every
-/// installed toolchain's `bin/` entries, rustup settings, repo
-/// `rust-toolchain*` files, and toolchain-selection env vars — any change
-/// that could alter `cargo clippy --version` output invalidates identity.
+/// toolchain at exec time from the process cwd — the materialized index —
+/// plus machine-global state. The fingerprint covers the proxy itself,
+/// every installed toolchain's `bin/` entries, rustup settings, and
+/// toolchain-selection env vars. Repository `rust-toolchain*` files are
+/// index content handled by the conformance cache's config globs, not by
+/// engine identity.
 fn rustup_state_fingerprint(binary: &Path) -> Option<String> {
     let mut h = Sha256::new();
     feed_path_stat(&mut h, "proxy", binary);
@@ -286,9 +269,6 @@ fn rustup_state_fingerprint(binary: &Path) -> Option<String> {
                 }
             }
         }
-    }
-    for p in ancestor_config_files(&["rust-toolchain.toml", "rust-toolchain"]) {
-        feed_file_contents(&mut h, &format!("cfg:{}", p.display()), &p);
     }
     feed_env_vars(
         &mut h,
