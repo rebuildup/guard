@@ -553,6 +553,7 @@ fn non_enforcing_shim_chains_local_hook_without_running_guard() {
         "#!/bin/sh\necho commit-msg-ran \"$1\" >&2\nexit 0\n",
     )
     .unwrap();
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
@@ -589,6 +590,7 @@ fn non_enforcing_shim_propagates_local_hook_stdin() {
     // pre-push receives ref lines on stdin; the shim must not consume them.
     let local = repo.root.join(".git/hooks/pre-push");
     fs::write(&local, "#!/bin/sh\nhead -1 | grep -q refs/heads/main\n").unwrap();
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
