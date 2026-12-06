@@ -1458,6 +1458,7 @@ fn cache_hit_with_dispatcher_shims_launches_nothing() {
 /// fails unless the sandbox env is present, proves the cwd is the
 /// materialized index (no working-tree files visible), and echoes the
 /// version pinned by the config it finds there.
+#[cfg(unix)]
 fn mise_shim_script(counter: &Path, version_key: &str) -> String {
     let count = counter.display().to_string();
     format!(
@@ -1497,6 +1498,7 @@ fn oxlint_rule(adapter_version: &str) -> String {
     )
 }
 
+#[cfg(unix)]
 fn shim_fixture(f: &Fixture, version_key: &str) -> (PathBuf, OsString) {
     let mise_data = f.root.join("mise-data");
     let shims = mise_data.join("shims");
