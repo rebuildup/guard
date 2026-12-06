@@ -4,8 +4,9 @@ name: release
 #
 # - Tag push (`v*`): builds all targets and publishes a GitHub Release whose
 #   assets are consumed by the mise `github:` backend.
-# - workflow_dispatch: candidate build. Produces the same archives as Actions
-#   artifacts for verification without creating a release.
+# - Candidate branch push (`candidate-*`) or workflow_dispatch: produces the
+#   same archives as Actions artifacts without publishing a release. A
+#   candidate ref must point directly to the frozen release commit.
 #
 # Asset naming is the mise github-backend contract: `guard-<version>-<target>`
 # archives plus per-asset `.sha256` files and a `SHA256SUMS` manifest on
@@ -16,6 +17,8 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - "candidate-*"
   workflow_dispatch:
 
 permissions:
@@ -70,7 +73,7 @@ jobs:
           echo "value=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Verify tag matches Cargo version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
           set -euo pipefail
@@ -83,7 +86,7 @@ jobs:
         shell: bash
         run: cargo build --locked --release --target ${{ matrix.target }}
 
-      - name: Stage archive
+      - name: Stage payload
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.value }}
@@ -99,11 +102,34 @@ jobs:
             cp "target/${TARGET}/release/guard" "$stage/guard"
             chmod +x "$stage/guard"
           fi
-          if [ "$ARCHIVE" = "zip" ]; then
-            tar -a -cf "dist/guard-${VERSION}-${TARGET}.zip" -C dist "guard-${VERSION}-${TARGET}"
-          else
-            tar -czf "dist/guard-${VERSION}-${TARGET}.tar.gz" -C dist "guard-${VERSION}-${TARGET}"
-          fi
+
+      - name: Create tar.gz archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          tar -czf "dist/guard-${VERSION}-${TARGET}.tar.gz" -C dist "guard-${VERSION}-${TARGET}"
+
+      - name: Create zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          Compress-Archive -Path "dist/guard-${env:VERSION}-${env:TARGET}" -DestinationPath "dist/guard-${env:VERSION}-${env:TARGET}.zip"
+
+      - name: Checksum and clean staging
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
           if [ "$RUNNER_OS" = "macOS" ]; then
             (cd dist && shasum -a 256 "guard-${VERSION}-${TARGET}.${ARCHIVE}" > "guard-${VERSION}-${TARGET}.${ARCHIVE}.sha256")
           else
@@ -113,7 +139,7 @@ jobs:
           find dist -mindepth 1 -type d -exec rm -rf {} +
 
       - name: Upload candidate artifact
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/candidate-')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: guard-${{ matrix.target }}
@@ -121,7 +147,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload dist for release job
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
@@ -131,7 +157,7 @@ jobs:
   publish:
     name: publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
