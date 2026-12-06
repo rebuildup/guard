@@ -7,14 +7,15 @@
 //! rules that apply to it.
 //!
 //! Layout:
-//! - `config.json` — optional `{ "rules": ["<dir>", ...] }` listing additive
-//!   rule roots. Missing file means "use the default root".
+//! - `config.json` — optional `{ "rules": ["<dir>", ...], "required": [...] }`
+//!   listing additive rule roots plus roots that must contribute rules.
+//!   Missing file means "use the default root".
 //! - `rules/` — default rule root when no config file (or no `rules` key)
 //!   is present.
 //! - `hooks/` — directory referenced by the global `core.hooksPath`.
 
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// File name of the optional JSON configuration inside the config dir.
 pub const CONFIG_FILE: &str = "config.json";
@@ -27,6 +28,49 @@ pub const HOOKS_DIR: &str = "hooks";
 struct FileConfig {
     #[serde(default)]
     rules: Vec<String>,
+    #[serde(default)]
+    required: Vec<RequiredSpec>,
+}
+
+/// A rule root that must contribute rules for `check` to pass. Accepts either
+/// a plain path string (minimum one rule) or an object with an explicit
+/// `min_rules` floor.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum RequiredSpec {
+    Path(String),
+    Detailed {
+        path: String,
+        #[serde(default = "default_min_rules")]
+        min_rules: usize,
+    },
+}
+
+fn default_min_rules() -> usize {
+    1
+}
+
+impl RequiredSpec {
+    fn path(&self) -> &str {
+        match self {
+            Self::Path(p) => p,
+            Self::Detailed { path, .. } => path,
+        }
+    }
+
+    fn min_rules(&self) -> usize {
+        match self {
+            Self::Path(_) => 1,
+            Self::Detailed { min_rules, .. } => *min_rules,
+        }
+    }
+}
+
+/// A resolved required root: absolute path plus the minimum number of rules
+/// it must contribute.
+pub struct RequiredRoot {
+    pub path: PathBuf,
+    pub min_rules: usize,
 }
 
 /// Resolve the guard configuration directory.
@@ -74,6 +118,24 @@ pub fn default_rules_dir() -> Option<PathBuf> {
     config_dir().map(|d| d.join(RULES_DIR))
 }
 
+/// Read and parse `config.json`, or `None` when absent.
+fn read_file_config(dir: &Path) -> Result<Option<FileConfig>, String> {
+    let file = dir.join(CONFIG_FILE);
+    if !file.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let cfg: FileConfig =
+        serde_json::from_str(&text).map_err(|e| format!("{} is invalid: {e}", file.display()))?;
+    Ok(Some(cfg))
+}
+
+fn resolve_entry(dir: &std::path::Path, entry: &str) -> PathBuf {
+    let p = PathBuf::from(entry);
+    if p.is_absolute() { p } else { dir.join(p) }
+}
+
 /// Rule roots for a `check` run: explicit `--rules` arguments win; otherwise
 /// `config.json` `rules` entries (expanded against the config dir when
 /// relative); otherwise the default `rules/` directory.
@@ -87,22 +149,32 @@ pub fn rule_roots(explicit: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
                 .to_string(),
         );
     };
-    let file = dir.join(CONFIG_FILE);
-    if file.exists() {
-        let text = std::fs::read_to_string(&file)
-            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-        let cfg: FileConfig = serde_json::from_str(&text)
-            .map_err(|e| format!("{} is invalid: {e}", file.display()))?;
-        if !cfg.rules.is_empty() {
-            return Ok(cfg
-                .rules
-                .iter()
-                .map(|r| {
-                    let p = PathBuf::from(r);
-                    if p.is_absolute() { p } else { dir.join(p) }
-                })
-                .collect());
-        }
+    if let Some(cfg) = read_file_config(&dir)?
+        && !cfg.rules.is_empty()
+    {
+        return Ok(cfg.rules.iter().map(|r| resolve_entry(&dir, r)).collect());
     }
     Ok(vec![dir.join(RULES_DIR)])
+}
+
+/// Required rule roots declared by `config.json`. Explicit `--rules` runs are
+/// manual verification and bypass this adoption contract entirely.
+pub fn required_rule_roots(explicit: &[PathBuf]) -> Result<Vec<RequiredRoot>, String> {
+    if !explicit.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(dir) = config_dir() else {
+        return Ok(Vec::new());
+    };
+    let Some(cfg) = read_file_config(&dir)? else {
+        return Ok(Vec::new());
+    };
+    Ok(cfg
+        .required
+        .iter()
+        .map(|r| RequiredRoot {
+            path: resolve_entry(&dir, r.path()),
+            min_rules: r.min_rules(),
+        })
+        .collect())
 }

@@ -274,21 +274,78 @@ fn check_uses_config_rules_without_flags() {
     assert!(stdout(&out).contains("warning"), "{}", stdout(&out));
 }
 
+/// Locate a POSIX `sh` to execute the hook shims. On Windows hosted runners
+/// this resolves Git for Windows' bundled `sh.exe`; returns `None` only when
+/// no usable shell exists (tests then skip rather than fake coverage).
+fn sh_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("GUARD_TEST_SH") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    // Search PATH for sh / sh.exe, returning an absolute path so tests can
+    // spawn it even with a modified child PATH.
+    let names: &[&str] = if cfg!(windows) {
+        &["sh.exe", "sh", "bash.exe"]
+    } else {
+        &["sh", "bash"]
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in names {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    // Derive from the git executable: <root>/{cmd,bin}/git.exe ->
+    // <root>/usr/bin/sh.exe (Git for Windows layout).
+    let git = if cfg!(windows) {
+        Command::new("where")
+            .arg("git.exe")
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()
+                    .map(|l| PathBuf::from(l.trim()))
+            })
+    } else {
+        None
+    }?;
+    let root = git.parent()?.parent()?; // <root>/cmd or <root>/bin -> <root>
+    for rel in [
+        Path::new("usr").join("bin").join("sh.exe"),
+        Path::new("bin").join("sh.exe"),
+    ] {
+        let p = root.join(rel);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    // Well-known install location on GitHub-hosted Windows runners.
+    let p = Path::new(r"C:\Program Files\Git\usr\bin\sh.exe");
+    p.exists().then(|| p.to_path_buf())
+}
+
 /// Run the installed shim exactly as Git would (cwd = repo root).
-#[cfg(unix)]
-fn run_hook(env: &Env, repo: &Repo) -> Output {
+fn run_hook(env: &Env, repo: &Repo, sh: &Path) -> Output {
     let hook = env.config_dir.join("hooks").join("pre-commit");
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new(sh);
     cmd.arg(&hook)
         .current_dir(&repo.root)
         .env("GUARD_CONFIG_DIR", &env.config_dir)
         .env("GIT_CONFIG_GLOBAL", &env.git_config)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GUARD_BIN", guard_bin());
+        // MSYS2 sh cannot exec backslash paths; normalize for Windows.
+        .env("GUARD_BIN", guard_bin().replace('\\', "/"));
     cmd.output().unwrap()
 }
 
-#[cfg(unix)]
 fn hook_env_setup() -> (Env, Repo) {
     let env = Env::new();
     let repo = Repo::new(&env);
@@ -302,49 +359,57 @@ fn hook_env_setup() -> (Env, Repo) {
 }
 
 #[test]
-#[cfg(unix)]
 fn hook_allows_clean_and_rejects_violation() {
     let (env, repo) = hook_env_setup();
+    let Some(sh) = sh_path() else {
+        return;
+    };
     repo.stage("src/ok.ts", "x");
-    let ok = run_hook(&env, &repo);
+    let ok = run_hook(&env, &repo, &sh);
     assert!(ok.status.success(), "{}", stdout(&ok));
 
     repo.stage("src/configuration.ts", "x");
-    let bad = run_hook(&env, &repo);
+    let bad = run_hook(&env, &repo, &sh);
     assert_eq!(bad.status.code(), Some(1));
     assert!(stdout(&bad).contains("violation"), "{}", stdout(&bad));
 }
 
 #[test]
-#[cfg(unix)]
 fn hook_works_on_first_commit() {
     let (env, repo) = hook_env_setup();
+    let Some(sh) = sh_path() else {
+        return;
+    };
     // No commits yet: HEAD is unborn, index still inspected.
     repo.stage("src/ok.ts", "x");
-    assert!(run_hook(&env, &repo).status.success());
+    assert!(run_hook(&env, &repo, &sh).status.success());
     repo.stage("src/configuration.ts", "x");
-    assert_eq!(run_hook(&env, &repo).status.code(), Some(1));
+    assert_eq!(run_hook(&env, &repo, &sh).status.code(), Some(1));
 }
 
 #[test]
-#[cfg(unix)]
 fn hook_ignores_untracked_and_unstaged() {
     let (env, repo) = hook_env_setup();
+    let Some(sh) = sh_path() else {
+        return;
+    };
     repo.stage("src/ok.ts", "x");
     // Untracked violating name: not in the index, not inspected.
     fs::create_dir_all(repo.root.join("src")).unwrap();
     fs::write(repo.root.join("src/configuration-untracked.ts"), "x").unwrap();
-    assert!(run_hook(&env, &repo).status.success());
+    assert!(run_hook(&env, &repo, &sh).status.success());
 
     // Staging it puts it in the index: now rejected.
     git(&repo.root, &["add", "--", "src/configuration-untracked.ts"]);
-    assert_eq!(run_hook(&env, &repo).status.code(), Some(1));
+    assert_eq!(run_hook(&env, &repo, &sh).status.code(), Some(1));
 }
 
 #[test]
-#[cfg(unix)]
 fn hookchains_existing_local_hook() {
     let (env, repo) = hook_env_setup();
+    let Some(sh) = sh_path() else {
+        return;
+    };
     // A pre-existing repo-local hook at the default location.
     let local = repo.root.join(".git/hooks/pre-commit");
     fs::write(&local, "#!/bin/sh\necho local-hook-ran >&2\nexit 0\n").unwrap();
@@ -355,15 +420,17 @@ fn hookchains_existing_local_hook() {
     }
 
     repo.stage("src/ok.ts", "x");
-    let out = run_hook(&env, &repo);
+    let out = run_hook(&env, &repo, &sh);
     assert!(out.status.success(), "{}", stdout(&out));
     assert!(stderr(&out).contains("local-hook-ran"), "{}", stderr(&out));
 }
 
 #[test]
-#[cfg(unix)]
 fn hook_preserves_existing_hook_failure() {
     let (env, repo) = hook_env_setup();
+    let Some(sh) = sh_path() else {
+        return;
+    };
     let local = repo.root.join(".git/hooks/pre-commit");
     fs::write(&local, "#!/bin/sh\nexit 3\n").unwrap();
     #[cfg(unix)]
@@ -374,22 +441,24 @@ fn hook_preserves_existing_hook_failure() {
 
     // Clean index, failing local hook: commit must still fail with its code.
     repo.stage("src/ok.ts", "x");
-    let out = run_hook(&env, &repo);
+    let out = run_hook(&env, &repo, &sh);
     assert_eq!(out.status.code(), Some(3));
 
     // Failing local hook + guard violation: local failure is not masked.
     repo.stage("src/configuration.ts", "x");
-    let out = run_hook(&env, &repo);
+    let out = run_hook(&env, &repo, &sh);
     assert_eq!(out.status.code(), Some(3));
 }
 
 #[test]
-#[cfg(unix)]
 fn hook_missing_binary_fails_closed() {
     let (env, repo) = hook_env_setup();
+    let Some(sh) = sh_path() else {
+        return;
+    };
     repo.stage("src/ok.ts", "x");
     let hook = env.config_dir.join("hooks").join("pre-commit");
-    let out = Command::new("/bin/sh")
+    let out = Command::new(&sh)
         .arg(&hook)
         .current_dir(&repo.root)
         .env("GUARD_CONFIG_DIR", &env.config_dir)
@@ -404,7 +473,6 @@ fn hook_missing_binary_fails_closed() {
 }
 
 #[test]
-#[cfg(unix)]
 fn repo_local_hooks_path_bypasses_guard_and_doctor_warns() {
     let (env, repo) = hook_env_setup();
     repo.stage("src/configuration.ts", "x");
@@ -432,4 +500,226 @@ fn status_reports_state() {
     let text = stdout(&out);
     assert!(text.contains("rule root"), "{text}");
     assert!(text.contains("catalog: 1 rule(s)"), "{text}");
+}
+
+#[test]
+fn setup_installs_shim_for_every_git_hook_name() {
+    let env = Env::new();
+    assert!(run_guard(&env, &["setup"], &env.root).status.success());
+    let hooks = env.config_dir.join("hooks");
+    for name in [
+        "applypatch-msg",
+        "pre-applypatch",
+        "post-applypatch",
+        "pre-commit",
+        "pre-merge-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+        "pre-rebase",
+        "post-checkout",
+        "post-merge",
+        "pre-push",
+        "pre-auto-gc",
+        "post-rewrite",
+        "sendemail-validate",
+        "fsmonitor-watchman",
+        "p4-changelist",
+        "p4-prepare-changelist",
+        "p4-post-changelist",
+        "p4-pre-submit",
+        "post-index-change",
+        "reference-transaction",
+        "pre-receive",
+        "update",
+        "proc-receive",
+        "post-receive",
+        "post-update",
+        "push-to-checkout",
+    ] {
+        assert!(hooks.join(name).exists(), "missing shim {name}");
+    }
+}
+
+#[test]
+fn non_enforcing_shim_chains_local_hook_without_running_guard() {
+    let (env, repo) = hook_env_setup();
+    let Some(sh) = sh_path() else {
+        return;
+    };
+    // A repo-local commit-msg hook at the default location.
+    let local = repo.root.join(".git/hooks/commit-msg");
+    fs::write(
+        &local,
+        "#!/bin/sh\necho commit-msg-ran \"$1\" >&2\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    repo.stage("src/ok.ts", "x");
+    let hook = env.config_dir.join("hooks").join("commit-msg");
+    let out = Command::new(&sh)
+        .arg(&hook)
+        .arg("COMMIT_EDITMSG")
+        .current_dir(&repo.root)
+        .env("GUARD_CONFIG_DIR", &env.config_dir)
+        .env("GIT_CONFIG_GLOBAL", &env.git_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // Guard binary deliberately absent: non-pre-commit shims must not
+        // invoke it, so a missing binary cannot break other hook types.
+        .env("GUARD_BIN", "/nonexistent/guard")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("commit-msg-ran COMMIT_EDITMSG"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn non_enforcing_shim_propagates_local_hook_stdin() {
+    let (env, repo) = hook_env_setup();
+    let Some(sh) = sh_path() else {
+        return;
+    };
+    // pre-push receives ref lines on stdin; the shim must not consume them.
+    let local = repo.root.join(".git/hooks/pre-push");
+    fs::write(&local, "#!/bin/sh\nhead -1 | grep -q refs/heads/main\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    repo.stage("src/ok.ts", "x");
+    let hook = env.config_dir.join("hooks").join("pre-push");
+    let mut child = Command::new(&sh)
+        .arg(&hook)
+        .arg("origin")
+        .arg("git@example.com:repo.git")
+        .current_dir(&repo.root)
+        .env("GUARD_CONFIG_DIR", &env.config_dir)
+        .env("GIT_CONFIG_GLOBAL", &env.git_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GUARD_BIN", "/nonexistent/guard")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"refs/heads/main abc123 refs/heads/main def456\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+fn write_config(env: &Env, json: &str) {
+    fs::write(env.config_dir.join("config.json"), json).unwrap();
+}
+
+fn write_root_rule(root: &Path, name: &str, json: &str) {
+    let dir = root.join(name).parent().unwrap().to_path_buf();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(root.join(name), json).unwrap();
+}
+
+#[test]
+fn required_root_rejects_empty_common_catalog_despite_personal_rules() {
+    let env = Env::new();
+    let repo = Repo::new(&env);
+    let common = env.config_dir.join("rules/common");
+    let personal = env.config_dir.join("rules/personal");
+    fs::create_dir_all(&common).unwrap();
+    fs::create_dir_all(&personal).unwrap();
+    // Personal rules exist; the common catalog is empty.
+    write_root_rule(
+        &personal,
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    write_config(
+        &env,
+        r#"{ "rules": ["rules/common", "rules/personal"], "required": ["rules/common"] }"#,
+    );
+    repo.stage("src/ok.ts", "x");
+
+    let out = run_guard(&env, &["check"], &repo.root);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("required catalog"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("rules/common"), "{}", stderr(&out));
+
+    // Restoring the common catalog makes the same commit pass.
+    write_root_rule(
+        &common,
+        "naming/y.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    let out = run_guard(&env, &["check"], &repo.root);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn required_root_honors_min_rules_and_object_form() {
+    let env = Env::new();
+    let repo = Repo::new(&env);
+    let common = env.config_dir.join("rules/common");
+    fs::create_dir_all(&common).unwrap();
+    write_root_rule(
+        &common,
+        "naming/y.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    write_config(
+        &env,
+        r#"{ "rules": ["rules/common"], "required": [{"path": "rules/common", "min_rules": 2}] }"#,
+    );
+    repo.stage("src/ok.ts", "x");
+    let out = run_guard(&env, &["check"], &repo.root);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("expected at least 2"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn explicit_rules_flag_bypasses_required_roots() {
+    let env = Env::new();
+    let repo = Repo::new(&env);
+    let common = env.config_dir.join("rules/common");
+    fs::create_dir_all(&common).unwrap();
+    write_config(
+        &env,
+        r#"{ "rules": ["rules/common"], "required": ["rules/common"] }"#,
+    );
+    repo.stage("src/ok.ts", "x");
+    // Manual verification with an explicit, populated root is unaffected.
+    let manual = env.root.join("manual-rules");
+    write_root_rule(
+        &manual,
+        "naming/z.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    let out = run_guard(
+        &env,
+        &["check", "--rules", manual.to_str().unwrap()],
+        &repo.root,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
 }

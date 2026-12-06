@@ -213,6 +213,39 @@ pub fn load_catalog_with_registry(
     }
 }
 
+/// Verify each required root independently contributes at least its declared
+/// minimum number of rules. Uses the same load path as the real catalog, so
+/// unreadable roots, invalid files, and registry violations all fail here too.
+/// A root that exists but yields too few rules — an empty or partially
+/// synced catalog — is a failure even when other roots supply rules.
+pub fn verify_required_roots(
+    required: &[crate::config::RequiredRoot],
+    registry: Option<&CommandRegistry>,
+) -> Result<(), LoadError> {
+    let mut diagnostics = Vec::new();
+    for req in required {
+        match load_catalog_with_registry(std::slice::from_ref(&req.path), registry) {
+            Ok(cat) if cat.rules.len() >= req.min_rules => {}
+            Ok(cat) => diagnostics.push(format!(
+                "required rule root {}: contributed {} rule(s), expected at least {}",
+                req.path.display(),
+                cat.rules.len(),
+                req.min_rules
+            )),
+            Err(e) => diagnostics.extend(
+                e.diagnostics
+                    .iter()
+                    .map(|d| format!("required rule root {}: {d}", req.path.display())),
+            ),
+        }
+    }
+    if diagnostics.is_empty() {
+        Ok(())
+    } else {
+        Err(LoadError { diagnostics })
+    }
+}
+
 fn discover_rule_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
