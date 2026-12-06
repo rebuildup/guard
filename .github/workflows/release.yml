@@ -1,0 +1,167 @@
+name: release
+
+# Builds the distribution artifacts.
+#
+# - Tag push (`v*`): builds all targets and publishes a GitHub Release whose
+#   assets are consumed by the mise `github:` backend.
+# - workflow_dispatch: candidate build. Produces the same archives as Actions
+#   artifacts for verification without creating a release.
+#
+# Asset naming is the mise github-backend contract: `guard-<version>-<target>`
+# archives plus per-asset `.sha256` files and a `SHA256SUMS` manifest on
+# releases. mise auto-detection scores repo-name-prefixed, OS/arch-matching
+# archive assets highest.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install project toolchain
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          cache: false
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+          echo "value=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify tag matches Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "v${{ steps.version.outputs.value }}" = "${GITHUB_REF_NAME}" ] || {
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${{ steps.version.outputs.value }}" >&2
+            exit 1
+          }
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Stage archive
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          stage="dist/guard-${VERSION}-${TARGET}"
+          mkdir -p "$stage"
+          if [ "$ARCHIVE" = "zip" ]; then
+            cp "target/${TARGET}/release/guard.exe" "$stage/guard.exe"
+          else
+            cp "target/${TARGET}/release/guard" "$stage/guard"
+            chmod +x "$stage/guard"
+          fi
+          if [ "$ARCHIVE" = "zip" ]; then
+            tar -a -cf "dist/guard-${VERSION}-${TARGET}.zip" -C dist "guard-${VERSION}-${TARGET}"
+          else
+            tar -czf "dist/guard-${VERSION}-${TARGET}.tar.gz" -C dist "guard-${VERSION}-${TARGET}"
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            (cd dist && shasum -a 256 "guard-${VERSION}-${TARGET}.${ARCHIVE}" > "guard-${VERSION}-${TARGET}.${ARCHIVE}.sha256")
+          else
+            (cd dist && sha256sum "guard-${VERSION}-${TARGET}.${ARCHIVE}" > "guard-${VERSION}-${TARGET}.${ARCHIVE}.sha256")
+          fi
+          # Keep only release artifacts; staged directories are not uploaded.
+          find dist -mindepth 1 -type d -exec rm -rf {} +
+
+      - name: Upload candidate artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guard-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload dist for release job
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download all dist artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build checksum manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum guard-*.tar.gz guard-*.zip guard-*.sha256 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/guard-*.tar.gz dist/guard-*.zip dist/guard-*.sha256 dist/SHA256SUMS \
+            --title "guard ${GITHUB_REF_NAME}" \
+            --notes "guard ${GITHUB_REF_NAME} — source ${GITHUB_SHA}. Per-target archives plus SHA256SUMS. Install via mise github backend: github:rebuildup/guard"
