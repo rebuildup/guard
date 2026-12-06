@@ -839,6 +839,7 @@ fn tool_works(names: &[&str]) -> bool {
             &p,
             &["--version".to_string()],
             Path::new("/"),
+            Path::new("/"),
             std::time::Duration::from_secs(15),
             None,
         )
@@ -1435,5 +1436,69 @@ fn cache_hit_with_dispatcher_shims_launches_nothing() {
         std::env::remove_var("MISE_DATA_DIR");
         std::env::remove_var("CARGO_HOME");
         std::env::remove_var("RUSTUP_HOME");
+    }
+}
+
+/// Issue #41: tools execute with cwd = materialized index in the system temp
+/// dir, so a mise shim cannot discover the checked repo's `mise.toml` pin.
+/// Guard must pass `MISE_CD=<repo root>` so project-local pins resolve.
+#[test]
+#[cfg(unix)]
+fn mise_shim_receives_repo_root_via_mise_cd() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    // The repo pins the tool locally; the shim refuses to run without it.
+    fs::write(
+        f.root.join("mise.toml"),
+        "[tools]\n\"npm:oxlint\" = \"9.9.9\"\n",
+    )
+    .unwrap();
+
+    let mise_data = f.root.join("mise-data");
+    let shims = mise_data.join("shims");
+    fs::create_dir_all(&shims).unwrap();
+    let count = f.root.join("launches.txt");
+    let counter = count.display().to_string();
+    // Mimics real mise: version config is discovered from MISE_CD (the
+    // directory mise was "started in"), not the process cwd.
+    let body = format!(
+        "COUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\nif [ ! -f \"$MISE_CD/mise.toml\" ]; then echo \"No version is set for shim\" >&2; exit 1; fi\nif [ \"$1\" = \"--version\" ]; then echo \"Version: 9.9.9\"; exit 0; fi\ncat <<'JSON'\n{{\"diagnostics\":[],\"number_of_files\":0,\"number_of_rules\":0,\"threads_count\":1,\"start_time\":0}}\nJSON\nexit 0\n"
+    );
+    let oxlint = shims.join("oxlint");
+    fs::write(&oxlint, format!("#!/bin/sh\n{body}")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&oxlint, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    unsafe {
+        std::env::set_var("MISE_DATA_DIR", &mise_data);
+    }
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/js.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let path = std::env::join_paths([shims].into_iter().chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+
+    let (_v, d) = f.check_with_path(Some(path));
+    assert!(
+        d.is_empty(),
+        "mise shim must resolve the repo-local pin via MISE_CD: {d:?}"
+    );
+    assert!(count_lines(&count) > 0, "tool should have executed");
+
+    unsafe {
+        std::env::remove_var("MISE_DATA_DIR");
     }
 }
