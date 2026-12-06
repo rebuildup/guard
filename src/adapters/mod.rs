@@ -176,7 +176,12 @@ impl<'a> ExternalRunner<'a> {
         let version = match self.versions.get(&adapter) {
             Some(v) => v.clone(),
             None => {
-                let v = probe_version(&binary, spec.version_args, self.path_env.as_deref())?;
+                let v = probe_version(
+                    &binary,
+                    spec.version_args,
+                    &self.repo_root,
+                    self.path_env.as_deref(),
+                )?;
                 self.versions.insert(adapter, v.clone());
                 v
             }
@@ -198,6 +203,7 @@ impl<'a> ExternalRunner<'a> {
                     config,
                     &index_dir,
                     &cfg,
+                    &self.repo_root,
                     spec.timeout,
                     self.path_env.as_deref(),
                 )
@@ -209,6 +215,7 @@ impl<'a> ExternalRunner<'a> {
                     config,
                     &index_dir,
                     &cfg,
+                    &self.repo_root,
                     spec.timeout,
                     self.path_env.as_deref(),
                 )
@@ -220,6 +227,7 @@ impl<'a> ExternalRunner<'a> {
                     config,
                     &index_dir,
                     &cfg,
+                    &self.repo_root,
                     spec.timeout,
                     self.path_env.as_deref(),
                 )
@@ -228,6 +236,7 @@ impl<'a> ExternalRunner<'a> {
                 &binary,
                 config,
                 &index_dir,
+                &self.repo_root,
                 spec.timeout,
                 self.path_env.as_deref(),
             ),
@@ -235,6 +244,7 @@ impl<'a> ExternalRunner<'a> {
                 &binary,
                 config,
                 &index_dir,
+                &self.repo_root,
                 spec.timeout,
                 self.path_env.as_deref(),
             ),
@@ -329,7 +339,12 @@ impl<'a> ExternalRunner<'a> {
             let identity = wrappers.identity(&binary).or_else(|| fingerprint(&binary));
             let identity = match identity {
                 Some(fp) => fp,
-                None => match probe_version(&binary, tool.version_args, self.path_env.as_deref()) {
+                None => match probe_version(
+                    &binary,
+                    tool.version_args,
+                    &self.repo_root,
+                    self.path_env.as_deref(),
+                ) {
                     Ok(v) => {
                         self.versions.insert(adapter, v.clone());
                         format!("ver:{v}")
@@ -362,7 +377,12 @@ impl<'a> ExternalRunner<'a> {
             else {
                 continue;
             };
-            if let Ok(v) = probe_version(&binary, tool.version_args, self.path_env.as_deref()) {
+            if let Ok(v) = probe_version(
+                &binary,
+                tool.version_args,
+                &self.repo_root,
+                self.path_env.as_deref(),
+            ) {
                 self.versions.insert(adapter, v.clone());
                 out.insert(adapter.as_str().to_string(), v);
             }
@@ -401,10 +421,16 @@ fn fingerprint(binary: &Path) -> Option<String> {
 }
 
 /// Spawn a process with a timeout; kills and errors on expiry.
+///
+/// `repo_root` is the checked repository root. When `program` is a mise shim,
+/// `MISE_CD` points config discovery at the repository so project-local
+/// `mise.toml` pins resolve even though the process cwd is the materialized
+/// index in the system temp dir. Non-mise tools ignore the variable.
 pub fn run_process(
     program: &Path,
     args: &[String],
     cwd: &Path,
+    repo_root: &Path,
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<Output, String> {
@@ -414,6 +440,9 @@ pub fn run_process(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if identity::is_mise_shim(program) {
+        cmd.env("MISE_CD", repo_root);
+    }
     if let Some(p) = path_env {
         cmd.env("PATH", p);
     }
@@ -451,6 +480,7 @@ pub fn run_process(
 fn probe_version(
     binary: &Path,
     args: &[&str],
+    repo_root: &Path,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<String, String> {
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
@@ -458,6 +488,7 @@ fn probe_version(
         binary,
         &argv,
         Path::new("/"),
+        repo_root,
         Duration::from_secs(15),
         path_env,
     )?;

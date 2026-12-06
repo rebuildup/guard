@@ -66,6 +66,16 @@ impl WrapperStates {
     }
 }
 
+/// `true` when `binary` resolves inside the mise shims directory, i.e. it is
+/// a dispatcher artifact whose version config is discovered from the process
+/// cwd — which for guard is a materialized index in the system temp dir, not
+/// the checked repository.
+pub(crate) fn is_mise_shim(binary: &Path) -> bool {
+    mise_data_dir()
+        .map(|d| binary.starts_with(d.join("shims")))
+        .unwrap_or(false)
+}
+
 fn cargo_home_bin() -> Option<PathBuf> {
     let home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
