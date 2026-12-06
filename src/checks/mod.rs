@@ -133,7 +133,7 @@ pub fn run_catalog(
                 _ => None,
             })
             .collect();
-        probed_versions = runner.probe_versions(&adapters);
+        probed_versions = runner.engine_identities(&adapters);
     }
     let rule_versions = |rule: &LoadedRule| -> std::collections::BTreeMap<String, String> {
         rule.checks

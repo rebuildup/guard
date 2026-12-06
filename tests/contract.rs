@@ -1203,3 +1203,31 @@ fn cache_file_local_external_skips_unrelated_changes() {
         "adapter config change must relaunch"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn cache_tool_replacement_forces_recheck() {
+    let f = Fixture::new();
+    let (count, path, bin) = setup_clean_oxlint(&f);
+    assert!(f.check_cached_with_path(path.clone()).1.is_empty());
+    assert_eq!(count_lines(&count), 1);
+    // A second identical run is a cache hit: no relaunch.
+    f.check_cached_with_path(path.clone());
+    assert_eq!(count_lines(&count), 1);
+
+    // Replace the tool binary in place: the filesystem fingerprint must
+    // change even though PATH resolution and the version string do not.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let body = CLEAN_OXLINT_STUB.replace("__COUNT__", &count.display().to_string());
+    fs::write(
+        bin.join("oxlint"),
+        format!("#!/bin/sh\n{body}\n// upgraded\n"),
+    )
+    .unwrap();
+    f.check_cached_with_path(path);
+    assert_eq!(
+        count_lines(&count),
+        2,
+        "tool binary replacement must invalidate the cache"
+    );
+}

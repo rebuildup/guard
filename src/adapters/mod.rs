@@ -40,6 +40,10 @@ struct ToolSpec {
     timeout: Duration,
     /// Extra argv appended for version probing.
     version_args: &'static [&'static str],
+    /// `true` when a filesystem fingerprint cannot identify the engine
+    /// (e.g. rustup proxies resolve toolchains at exec time), so engine
+    /// identity always requires a `--version` probe.
+    probe_only: bool,
 }
 
 fn spec(adapter: AdapterId) -> ToolSpec {
@@ -48,31 +52,37 @@ fn spec(adapter: AdapterId) -> ToolSpec {
             binaries: &["oxlint"],
             timeout: Duration::from_secs(120),
             version_args: &["--version"],
+            probe_only: false,
         },
         AdapterId::Biome => ToolSpec {
             binaries: &["biome"],
             timeout: Duration::from_secs(120),
             version_args: &["--version"],
+            probe_only: false,
         },
         AdapterId::Knip => ToolSpec {
             binaries: &["knip"],
             timeout: Duration::from_secs(300),
             version_args: &["--version"],
+            probe_only: false,
         },
         AdapterId::AstGrep => ToolSpec {
             binaries: &["ast-grep", "sg"],
             timeout: Duration::from_secs(120),
             version_args: &["--version"],
+            probe_only: false,
         },
         AdapterId::Clippy => ToolSpec {
             binaries: &["cargo"],
             timeout: Duration::from_secs(600),
             version_args: &["clippy", "--version"],
+            probe_only: true,
         },
         AdapterId::Command => ToolSpec {
             binaries: &[],
             timeout: Duration::from_secs(0),
             version_args: &[],
+            probe_only: false,
         },
     }
 }
@@ -295,11 +305,56 @@ impl<'a> ExternalRunner<'a> {
         Ok(findings)
     }
 
-    /// Probe `--version` for each adapter once per run, reusing the same
-    /// cache `run_batch` uses. Returns adapter id -> version for probes that
-    /// succeeded; a missing tool or failed probe is simply absent. Used by
-    /// the conformance cache to detect engine upgrades without running
-    /// checks.
+    /// Engine identity for each adapter, once per run. Returns adapter id ->
+    /// identity string used by the conformance cache to detect engine changes
+    /// without running checks.
+    ///
+    /// Identity is a filesystem fingerprint (`fp:`) when the resolved binary
+    /// is a real versioned artifact — no process is launched. It falls back
+    /// to a `--version` probe (`ver:`) when the binary is a dispatcher shim
+    /// (e.g. mise shims symlink to a shared runtime) or the spec requires it
+    /// (rustup proxies). A missing tool or failed probe yields no entry, so
+    /// the cache treats the engine as changed and re-checks.
+    pub fn engine_identities(
+        &mut self,
+        adapters: &std::collections::BTreeSet<AdapterId>,
+    ) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for &adapter in adapters {
+            if adapter == AdapterId::Command {
+                continue;
+            }
+            let tool = spec(adapter);
+            let Some(binary) = tool
+                .binaries
+                .iter()
+                .find_map(|b| commands::resolve_on_path(b, self.path_env.as_deref()))
+            else {
+                continue;
+            };
+            let identity = if !tool.probe_only {
+                fingerprint(&binary)
+            } else {
+                None
+            };
+            let identity = match identity {
+                Some(fp) => fp,
+                None => match probe_version(&binary, tool.version_args, self.path_env.as_deref()) {
+                    Ok(v) => {
+                        self.versions.insert(adapter, v.clone());
+                        format!("ver:{v}")
+                    }
+                    Err(_) => continue,
+                },
+            };
+            out.insert(adapter.as_str().to_string(), identity);
+        }
+        out
+    }
+
+    /// Probe `--version` for each adapter once per run. Used by `doctor`
+    /// where a human-readable version is required; the conformance cache
+    /// uses `engine_identities` instead so cache hits launch no processes.
     pub fn probe_versions(
         &mut self,
         adapters: &std::collections::BTreeSet<AdapterId>,
@@ -324,6 +379,35 @@ impl<'a> ExternalRunner<'a> {
         }
         out
     }
+}
+
+/// Filesystem fingerprint of a resolved tool binary: canonical path, length,
+/// and mtime. Returns `None` when the path is a dispatcher shim — a symlink
+/// whose canonical target's file name does not contain the invoked binary
+/// name (e.g. `~/.local/share/mise/shims/oxlint` -> `mise`). In that case the
+/// metadata describes the shared runtime, not the tool, so identity must come
+/// from a version probe instead.
+fn fingerprint(binary: &Path) -> Option<String> {
+    let name = binary.file_name()?.to_str()?;
+    let meta = std::fs::metadata(binary).ok()?;
+    let canonical = std::fs::canonicalize(binary).ok()?;
+    if canonical != binary {
+        let target_name = canonical.file_name()?.to_str()?;
+        if !target_name.contains(name) {
+            return None;
+        }
+    }
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!(
+        "fp:{}:{}:{}",
+        canonical.display(),
+        meta.len(),
+        mtime.as_nanos()
+    ))
 }
 
 /// Spawn a process with a timeout; kills and errors on expiry.
