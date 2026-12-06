@@ -181,8 +181,8 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitC
             return ExitCode::from(1);
         }
     };
-    let snapshot = match index::load_snapshot(root) {
-        Ok(s) => s,
+    let (snapshot, git_dir) = match index::load_snapshot_and_git_dir(root) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("guard: index snapshot failed: {e}");
             return ExitCode::from(1);
@@ -225,9 +225,7 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitC
     let mut cache = if no_cache {
         None
     } else {
-        index::git_dir(root)
-            .ok()
-            .map(|dir| ConformanceCache::load(&dir))
+        Some(ConformanceCache::load(&git_dir))
     };
     let (violations, diagnostics) =
         checks::run_catalog(&catalog.rules, &snapshot, &mut runner, cache.as_mut());
