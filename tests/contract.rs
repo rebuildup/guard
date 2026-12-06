@@ -18,8 +18,10 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Tests that mutate process-wide version-manager env vars must not run
 /// concurrently; the guard is held for the whole test body.
+#[cfg(unix)]
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(unix)]
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1486,6 +1488,7 @@ exit 0
     )
 }
 
+#[cfg(unix)]
 fn oxlint_rule(adapter_version: &str) -> String {
     format!(
         r#"{{
@@ -1524,6 +1527,7 @@ fn shim_fixture(f: &Fixture, version_key: &str) -> (PathBuf, OsString) {
     (count, path)
 }
 
+#[cfg(unix)]
 fn violation_keys(v: &[checks::Violation]) -> Vec<(String, String, String)> {
     v.iter()
         .map(|x| (x.rule_id.clone(), x.path.clone(), x.condition.clone()))
