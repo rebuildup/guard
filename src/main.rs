@@ -42,7 +42,7 @@ fn main() -> ExitCode {
         }
         Invocation::Invalid(argument) => {
             eprintln!(
-                "error: unrecognized argument `{}`\n\nUsage: {NAME} [--help] [--version] <command>\n\nCommands:\n  setup [--uninstall]  install or remove the global pre-commit hook\n  check                check the git index against the rule catalog\n  status               show configuration, catalog, and cache state\n  doctor               diagnose hook, rules, tools, and cache",
+                "error: unrecognized argument `{}`\n\nUsage: {NAME} [--help] [--version] <command>\n\nCommands:\n  setup [--uninstall]  install or remove the global git hook shims\n  check                check the git index against the rule catalog\n  status               show configuration, catalog, and cache state\n  doctor               diagnose hook, rules, tools, and cache",
                 argument.to_string_lossy()
             );
             ExitCode::from(2)
@@ -196,6 +196,22 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitC
             return ExitCode::from(1);
         }
     };
+    // Adoption contract: config-declared required roots (e.g. the synced
+    // common catalog) must each contribute their minimum rules. Explicit
+    // --rules runs are manual verification and skip this.
+    let required = match config::required_rule_roots(rules) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("guard: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !required.is_empty()
+        && let Err(e) = loader::verify_required_roots(&required, registry.as_ref())
+    {
+        eprintln!("guard: required catalog check failed\n{e}");
+        return ExitCode::from(1);
+    }
     let catalog = match loader::load_catalog_with_registry(&roots, registry.as_ref()) {
         Ok(c) => c,
         Err(e) => {
@@ -242,6 +258,18 @@ fn run_status() -> ExitCode {
             for r in &roots {
                 out.push_str(&format!("rule root: {}\n", r.display()));
             }
+            match config::required_rule_roots(&[]) {
+                Ok(required) => {
+                    for req in &required {
+                        out.push_str(&format!(
+                            "required root: {} (min {} rule(s))\n",
+                            req.path.display(),
+                            req.min_rules
+                        ));
+                    }
+                }
+                Err(e) => out.push_str(&format!("required roots: {e}\n")),
+            }
             let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if let Ok(snapshot) = index::load_snapshot(&cwd) {
                 let repo_root = snapshot.root.clone();
@@ -279,7 +307,7 @@ fn run_status() -> ExitCode {
 
 fn print_help() {
     println!(
-        "{NAME} {VERSION}\n\nEnforce concrete development rules on the Git index from a global pre-commit hook.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} setup [--uninstall]\n  {NAME} check [--rules <dir>...] [--root <path>] [--no-cache] [--all]\n  {NAME} status\n  {NAME} doctor"
+        "{NAME} {VERSION}\n\nEnforce concrete development rules on the Git index from global git hook shims.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} setup [--uninstall]\n  {NAME} check [--rules <dir>...] [--root <path>] [--no-cache] [--all]\n  {NAME} status\n  {NAME} doctor"
     );
 }
 
