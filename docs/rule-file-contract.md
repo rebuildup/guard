@@ -89,6 +89,7 @@ external check は既存解析器へ委譲する。adapter は解析規則を実
 - `scope.include` / `exclude` は Git index 上の path に対する glob で評価する。glob は `*`・`**`・`?`・`[...]`・`{a,b}` の brace 展開をサポートし、OS 依存の path 表記差を吸収するため `/` 区切りに正規化して比較する。`*` と `?` は `/` を跨がず、`**` は任意の深さに一致する。
 - `exceptions` は `scope` 適用後の path に対して評価し、適用された違反を抑制する。例外自体も規約 file の一部として hash に含まれる。
 - 規約の判定入力には rule file の内容 hash、schema version、checker/adapter の identity と version、対象 index blob identity、関連設定 hash が含まれる (#11 の cache key)。
+- adapter の engine identity は次の順で決まる。解決した binary が version manager の shim/proxy (mise shims、rustup proxy) の場合は manager 状態 (install・toolchain・config・選択 env) の複合 filesystem fingerprint、実体 binary の場合は binary 自身の fingerprint、判定不能な dispatcher の場合のみ `--version` probe を使う。fingerprint 経路では cache hit 時に外部 process を一切起動しない。manager 状態のいずれかが変化すれば identity が変わり安全に再検査される。
 - 規約の追加・変更・削除は次回のローカル検査から有効であり、CLI の再ビルドを要求しない。
 
 ## v0.1.0 catalog

@@ -10,6 +10,7 @@
 //! and `clippy` additionally passes `--offline` so dependency resolution never
 //! reaches the network.
 
+mod identity;
 mod tools;
 
 use crate::commands::{self, CommandRegistry};
@@ -40,10 +41,6 @@ struct ToolSpec {
     timeout: Duration,
     /// Extra argv appended for version probing.
     version_args: &'static [&'static str],
-    /// `true` when a filesystem fingerprint cannot identify the engine
-    /// (e.g. rustup proxies resolve toolchains at exec time), so engine
-    /// identity always requires a `--version` probe.
-    probe_only: bool,
 }
 
 fn spec(adapter: AdapterId) -> ToolSpec {
@@ -52,37 +49,31 @@ fn spec(adapter: AdapterId) -> ToolSpec {
             binaries: &["oxlint"],
             timeout: Duration::from_secs(120),
             version_args: &["--version"],
-            probe_only: false,
         },
         AdapterId::Biome => ToolSpec {
             binaries: &["biome"],
             timeout: Duration::from_secs(120),
             version_args: &["--version"],
-            probe_only: false,
         },
         AdapterId::Knip => ToolSpec {
             binaries: &["knip"],
             timeout: Duration::from_secs(300),
             version_args: &["--version"],
-            probe_only: false,
         },
         AdapterId::AstGrep => ToolSpec {
             binaries: &["ast-grep", "sg"],
             timeout: Duration::from_secs(120),
             version_args: &["--version"],
-            probe_only: false,
         },
         AdapterId::Clippy => ToolSpec {
             binaries: &["cargo"],
             timeout: Duration::from_secs(600),
             version_args: &["clippy", "--version"],
-            probe_only: true,
         },
         AdapterId::Command => ToolSpec {
             binaries: &[],
             timeout: Duration::from_secs(0),
             version_args: &[],
-            probe_only: false,
         },
     }
 }
@@ -310,16 +301,19 @@ impl<'a> ExternalRunner<'a> {
     /// without running checks.
     ///
     /// Identity is a filesystem fingerprint (`fp:`) when the resolved binary
-    /// is a real versioned artifact — no process is launched. It falls back
-    /// to a `--version` probe (`ver:`) when the binary is a dispatcher shim
-    /// (e.g. mise shims symlink to a shared runtime) or the spec requires it
-    /// (rustup proxies). A missing tool or failed probe yields no entry, so
-    /// the cache treats the engine as changed and re-checks.
+    /// is a real versioned artifact — no process is launched. Dispatcher
+    /// shims and proxies get a composite manager-state fingerprint (`fx:`)
+    /// covering installs, toolchains, configs, and selection env, so steady-
+    /// state cache hits still launch nothing. It falls back to a `--version`
+    /// probe (`ver:`) only for unrecognized dispatchers. A missing tool or
+    /// failed probe yields no entry, so the cache treats the engine as
+    /// changed and re-checks.
     pub fn engine_identities(
         &mut self,
         adapters: &std::collections::BTreeSet<AdapterId>,
     ) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
+        let mut wrappers = identity::WrapperStates::new();
         for &adapter in adapters {
             if adapter == AdapterId::Command {
                 continue;
@@ -332,11 +326,7 @@ impl<'a> ExternalRunner<'a> {
             else {
                 continue;
             };
-            let identity = if !tool.probe_only {
-                fingerprint(&binary)
-            } else {
-                None
-            };
+            let identity = wrappers.identity(&binary).or_else(|| fingerprint(&binary));
             let identity = match identity {
                 Some(fp) => fp,
                 None => match probe_version(&binary, tool.version_args, self.path_env.as_deref()) {

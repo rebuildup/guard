@@ -1315,3 +1315,125 @@ fn invalid_requires_glob_fails_catalog_load() {
         .unwrap_err();
     assert!(err.to_string().contains("requires"), "{err}");
 }
+
+// ---------- dispatcher-managed engine identity (#24) ----------
+
+/// A full cache hit must launch zero external processes even when tools are
+/// resolved through version-manager shims/proxies (mise, rustup). Identity
+/// comes from a composite filesystem fingerprint of the manager state, so a
+/// steady-state run performs no `--version` probes and no check executions.
+#[test]
+#[cfg(unix)]
+fn cache_hit_with_dispatcher_shims_launches_nothing() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    f.stage("src/main.rs", "fn main() {}");
+    f.stage(
+        "Cargo.toml",
+        "[package]\nname = \"t\"\nversion = \"0.0.0\"\n",
+    );
+
+    // Fake mise installation: shims/oxlint + installs/<plugin>/<version>.
+    let mise_data = f.root.join("mise-data");
+    let shims = mise_data.join("shims");
+    let version_dir = mise_data.join("installs").join("npm-oxlint").join("9.9.9");
+    fs::create_dir_all(&shims).unwrap();
+    fs::create_dir_all(&version_dir).unwrap();
+    let count = f.root.join("launches.txt");
+    let counter = count.display().to_string();
+    let shim_body = format!(
+        "COUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\nif [ \"$1\" = \"--version\" ]; then echo \"Version: 9.9.9\"; exit 0; fi\ncat <<'JSON'\n{{\"diagnostics\":[],\"number_of_files\":0,\"number_of_rules\":0,\"threads_count\":1,\"start_time\":0}}\nJSON\nexit 0\n"
+    );
+    let oxlint = shims.join("oxlint");
+    fs::write(&oxlint, format!("#!/bin/sh\n{shim_body}")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&oxlint, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Fake rustup installation: cargo_home/bin/cargo proxy + toolchain bins.
+    let cargo_home = f.root.join("cargo-home");
+    let rustup_home = f.root.join("rustup-home");
+    let proxy_bin = cargo_home.join("bin");
+    let tc_bin = rustup_home.join("toolchains").join("test-tc").join("bin");
+    fs::create_dir_all(&proxy_bin).unwrap();
+    fs::create_dir_all(&tc_bin).unwrap();
+    fs::write(
+        rustup_home.join("settings.toml"),
+        "default_toolchain = \"test-tc\"\n",
+    )
+    .unwrap();
+    fs::write(tc_bin.join("cargo"), "fake-cargo").unwrap();
+    fs::write(tc_bin.join("clippy-driver"), "fake-clippy").unwrap();
+    let cargo_body = format!(
+        "COUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\nif [ \"$2\" = \"--version\" ] || [ \"$3\" = \"--version\" ]; then echo \"cargo 1.0.0\"; exit 0; fi\nexit 0\n"
+    );
+    let cargo = proxy_bin.join("cargo");
+    fs::write(&cargo, format!("#!/bin/sh\n{cargo_body}")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Point the version managers at the fake installations. These variables
+    // are read only by the engine-identity code, and the fake roots are
+    // unique to this fixture, so parallel tests cannot observe a collision.
+    unsafe {
+        std::env::set_var("MISE_DATA_DIR", &mise_data);
+        std::env::set_var("CARGO_HOME", &cargo_home);
+        std::env::set_var("RUSTUP_HOME", &rustup_home);
+    }
+
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/js.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        f.rules.join("lint/rs.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.rs"]},
+  "checks": [{"engine": "external", "adapter": "clippy", "granularity": "project-global", "config": {"lints": ["clippy::all"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+
+    // PATH resolves oxlint through the mise shim dir and cargo through the
+    // rustup proxy dir; real PATH remains as fallback.
+    let path = std::env::join_paths([shims.clone(), proxy_bin.clone()].into_iter().chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+
+    // Cold run: both dispatcher checks execute once each.
+    let (_v, d) = f.check_cached_with_path(path.clone());
+    assert!(d.is_empty(), "diagnostics: {d:?}");
+    let cold_launches = count_lines(&count);
+    assert!(cold_launches > 0, "cold run should launch the tools");
+
+    // Warm run: composite fingerprints identify the engines without any
+    // process launch — no probes, no check executions.
+    let (_v, d) = f.check_cached_with_path(path);
+    assert!(d.is_empty(), "diagnostics: {d:?}");
+    assert_eq!(
+        count_lines(&count),
+        cold_launches,
+        "cache hit through mise/rustup dispatchers must launch zero processes"
+    );
+
+    unsafe {
+        std::env::remove_var("MISE_DATA_DIR");
+        std::env::remove_var("CARGO_HOME");
+        std::env::remove_var("RUSTUP_HOME");
+    }
+}
