@@ -49,7 +49,7 @@ verification_taxonomy:
     current_examples:
       - cargo test --locked --all-targets --all-features
       - cargo build --locked --all-targets --all-features
-      - bun scripts/quality/vendored-skills-contract.mts
+      - bun scripts/skills-contract.mts
       - jactionlint .github/workflows/ci.yml
   contract:
     meaning: rule schema, checker adapter inputs, and enforcement results remain compatible

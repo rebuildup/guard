@@ -20,7 +20,7 @@ mise run validate:integration
 mise run validate:release
 ```
 
-`validate:fast` は開発中の高速入口、`validate:integration` は ticket integration gate、`validate:release` は release candidate gate である。詳細な適用条件は `quality/profile.yaml` に従う。
+`validate:fast` は開発中の高速入口、`validate:integration` は ticket integration gate、`validate:release` は release candidate gate である。詳細な適用条件は `quality-profile.yaml` に従う。
 
 ## Worktree lifecycle
 

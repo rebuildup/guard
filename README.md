@@ -45,13 +45,13 @@ mise run validate:integration
 mise run validate:release
 ```
 
-各入口の意味と CI での使い方は `quality/profile.yaml` に定義する。`validate:integration` は ticket integration gate、`validate:release` は release candidate gate である。toolchain と workflow lint の選定理由は [ADR-0003](docs/adr/ADR-0003-development-toolchain-and-validation.md) に記録する。
+各入口の意味と CI での使い方は `quality-profile.yaml` に定義する。`validate:integration` は ticket integration gate、`validate:release` は release candidate gate である。toolchain と workflow lint の選定理由は [ADR-0003](docs/adr/ADR-0003-development-toolchain-and-validation.md) に記録する。
 
 ## Documentation index
 
 - [AGENTS.md](AGENTS.md) — agent が最初に読む root contract
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Issue / branch / PR / release の進め方
-- [quality/profile.yaml](quality/profile.yaml) — validation taxonomy と gate
+- [quality-profile.yaml](quality-profile.yaml) — validation taxonomy と gate
 - [docs/adr/](docs/adr/) — 長寿命な設計判断
 - `.agents/skills/` — project-local に複製した Agent Skills
 
