@@ -76,23 +76,64 @@ pub(crate) fn is_mise_shim(binary: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// User home across platforms: `HOME` on unix-likes, `USERPROFILE` (with
+/// `HOMEDRIVE`+`HOMEPATH` fallback) on Windows.
+fn home_dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("HOME") {
+        return Some(PathBuf::from(h));
+    }
+    if let Some(p) = std::env::var_os("USERPROFILE") {
+        return Some(PathBuf::from(p));
+    }
+    match (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+        (Some(d), Some(p)) => Some(PathBuf::from(d).join(p)),
+        _ => None,
+    }
+}
+
 fn cargo_home_bin() -> Option<PathBuf> {
     let home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cargo")))?;
+        .or_else(|| home_dir().map(|h| h.join(".cargo")))?;
     Some(home.join("bin"))
 }
 
+/// mise data dir: `MISE_DATA_DIR` is authoritative when set. Otherwise the
+/// platform conventions apply — `XDG_DATA_HOME`/`~/.local/share` on unix,
+/// `%LOCALAPPDATA%`/`%APPDATA%` on Windows (matching mise's own `dirs`-based
+/// resolution). Among platform candidates the first existing directory wins;
+/// when none exist the first candidate keeps fingerprints deterministic.
 fn mise_data_dir() -> Option<PathBuf> {
-    std::env::var_os("MISE_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share/mise")))
+    if let Some(d) = std::env::var_os("MISE_DATA_DIR") {
+        return Some(PathBuf::from(d));
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(unix)]
+    {
+        if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
+            candidates.push(Path::new(&x).join("mise"));
+        }
+    }
+    #[cfg(windows)]
+    for var in ["LOCALAPPDATA", "APPDATA"] {
+        if let Some(d) = std::env::var_os(var) {
+            candidates.push(Path::new(&d).join("mise"));
+        }
+    }
+    if let Some(h) = home_dir() {
+        candidates.push(h.join(".local/share/mise"));
+    }
+    candidates
+        .iter()
+        .find(|p| p.is_dir())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
 }
 
 fn rustup_home() -> Option<PathBuf> {
     std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".rustup")))
+        .or_else(|| home_dir().map(|h| h.join(".rustup")))
 }
 
 fn feed(hasher: &mut Sha256, label: &str, payload: &[u8]) {
@@ -200,8 +241,8 @@ fn mise_state_fingerprint() -> Option<String> {
             }
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = Path::new(&home);
+    if let Some(home) = home_dir() {
+        let home = home.as_path();
         feed_file_contents(
             &mut h,
             "global-config",
