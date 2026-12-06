@@ -40,6 +40,17 @@ guard doctor                # hook/規約/tool/cache の診断
 - **fail closed**: pre-commit shim で `guard` binary が PATH にない場合、commit を拒否して `guard doctor` / `guard setup --uninstall` を案内する。
 - **冪等**: `setup` の再実行は同じ状態に収束する。`setup --uninstall` は global `core.hooksPath` が guard の directory を指す場合に限り unset し、hook file を除去する。他者の値は触らない。
 
+### repo 固有 hooksPath を持つ管理対象 repo との統合
+
+repo 固有の `core.hooksPath` (Husky / Lefthook 等) は global より優先されるため、global shim はその repo では発火しない。`guard doctor` はこの状態を warn で報告するが、警告だけでは統合完了ではない。統合は repo 側の既存 hook 構成に `guard check` を組み込む形で行う — `guard check` は index を検査する独立した CLI であり、新しい mechanism は不要である。
+
+- **Husky**: `.husky/pre-commit` 等の既存 hook に `guard check` を追加する (guard binary が PATH にあることが前提。fail closed は global shim と同じく binary 欠落時に非0終了する)
+- **Lefthook**: `lefthook.yml` の `pre-commit` commands に `guard check` を追加する
+- **独自 hooksPath**: その directory の `pre-commit` から `guard check` を呼ぶ。`guard check` は global hook と同じ index 検査を行うため、判定は global 適用時と同一である
+- CI では同じ `guard check` を実行し、local hook を持たない経路 (API commit・`--no-verify`) も同等に検査する
+
+この統合の実施は repo/dotfiles 側の adoption 責務であり、guard は機構 (`guard check`・`guard doctor` の warn) を提供する。
+
 ### 防げないもの (明示)
 
 client-side hook は次を単独では防止できない。これらは同じ `guard check` を CI で実行して補う (ADR-0006):
