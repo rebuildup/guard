@@ -16,6 +16,8 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - "23-candidate-artifacts"
   workflow_dispatch:
 
 permissions:
@@ -113,7 +115,7 @@ jobs:
           find dist -mindepth 1 -type d -exec rm -rf {} +
 
       - name: Upload candidate artifact
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/23-candidate-artifacts'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: guard-${{ matrix.target }}
