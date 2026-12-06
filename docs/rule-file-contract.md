@@ -43,6 +43,8 @@
 
 built-in checker は path・Git index metadata・最小限の file content marker のみを扱い、言語解析や lint rule を再実装しない。`granularity` は `file-local` / `directory-local` / `project-global` のいずれかで、その check の結果を完全に決定する最小 scope を宣言する。証明できない場合は `project-global` とする。
 
+両 engine 共通の optional field `requires` は check の適用条件を宣言する。index path への glob の配列で、少なくとも 1 件が index 上の path に一致する場合にのみ check が適用される (any-of)。空・省略時は常に適用される。stack 固有の check (例: JS package を必要とする knip、Cargo project を必要とする clippy) は対応する manifest や package 境界を `requires` で明示し、非対象 repository では tool を起動せず diagnostic も出さない。適用可否の変化 (manifest の追加・削除) は cache の再評価条件に含まれる。
+
 | checker | 責務 | config (v1) |
 | --- | --- | --- |
 | `path.token` | path の token (basename・directory 名を区切り文字と camelCase で分割した単位) に対する辞書規則 | `map`: `{ "denied-token": "canonical-token" }` の object。denied token が path に現れたら違反。`match`: `"basename"` (既定) または `"any-segment"`。 |

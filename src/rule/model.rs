@@ -79,6 +79,8 @@ pub enum Check {
         checker: CheckerId,
         granularity: Granularity,
         config: serde_json::Value,
+        #[serde(default)]
+        requires: Vec<String>,
     },
     External {
         adapter: AdapterId,
@@ -86,6 +88,8 @@ pub enum Check {
         adapter_version: Option<String>,
         granularity: Granularity,
         config: serde_json::Value,
+        #[serde(default)]
+        requires: Vec<String>,
     },
 }
 

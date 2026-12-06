@@ -132,6 +132,7 @@ impl ConformanceCache {
                     checker,
                     granularity,
                     params,
+                    requires,
                 } => {
                     h.update(b"builtin\0");
                     h.update(checker.as_str().as_bytes());
@@ -139,6 +140,12 @@ impl ConformanceCache {
                     h.update(format!("{granularity:?}").as_bytes());
                     h.update(b"\0");
                     h.update(format!("{params:?}").as_bytes());
+                    h.update(b"\0");
+                    h.update(
+                        serde_json::to_string(requires)
+                            .unwrap_or_default()
+                            .as_bytes(),
+                    );
                     h.update(b"\n");
                 }
                 crate::rule::loader::ResolvedCheck::External {
@@ -146,6 +153,7 @@ impl ConformanceCache {
                     adapter_version,
                     granularity,
                     config,
+                    requires,
                 } => {
                     h.update(b"external\0");
                     h.update(adapter.as_str().as_bytes());
@@ -155,6 +163,12 @@ impl ConformanceCache {
                     h.update(format!("{granularity:?}").as_bytes());
                     h.update(b"\0");
                     h.update(serde_json::to_string(config).unwrap_or_default().as_bytes());
+                    h.update(b"\0");
+                    h.update(
+                        serde_json::to_string(requires)
+                            .unwrap_or_default()
+                            .as_bytes(),
+                    );
                     h.update(b"\n");
                 }
             }
@@ -188,6 +202,9 @@ impl ConformanceCache {
         };
         if old == current {
             return false; // identical index: nothing can have changed
+        }
+        if requires_applicability_changed(rule, old, current) {
+            return true;
         }
         match rule.granularity() {
             Granularity::ProjectGlobal => true,
@@ -282,6 +299,29 @@ impl ConformanceCache {
         std::fs::rename(&tmp, &self.path).map_err(|e| format!("cache rename failed: {e}"))?;
         self.dirty = false;
         Ok(())
+    }
+}
+
+/// `requires` applicability is an observable input: a manifest appearing or
+/// disappearing flips whether a check applies, regardless of scope
+/// granularity. Compares the per-check applicability vector between the
+/// cached and current index; an uncompilable glob fails closed.
+fn requires_applicability_changed(rule: &LoadedRule, old: &IndexMap, new: &IndexMap) -> bool {
+    let signature = |map: &IndexMap| -> Option<String> {
+        let mut s = String::with_capacity(rule.checks.len());
+        for check in &rule.checks {
+            let applies = crate::rule::loader::requires_applies(
+                check.requires(),
+                map.keys().map(String::as_str),
+            )
+            .ok()?;
+            s.push(if applies { '1' } else { '0' });
+        }
+        Some(s)
+    };
+    match (signature(old), signature(new)) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
     }
 }
 
