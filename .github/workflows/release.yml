@@ -83,7 +83,7 @@ jobs:
         shell: bash
         run: cargo build --locked --release --target ${{ matrix.target }}
 
-      - name: Stage archive
+      - name: Stage payload
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.value }}
@@ -99,11 +99,34 @@ jobs:
             cp "target/${TARGET}/release/guard" "$stage/guard"
             chmod +x "$stage/guard"
           fi
-          if [ "$ARCHIVE" = "zip" ]; then
-            tar -a -cf "dist/guard-${VERSION}-${TARGET}.zip" -C dist "guard-${VERSION}-${TARGET}"
-          else
-            tar -czf "dist/guard-${VERSION}-${TARGET}.tar.gz" -C dist "guard-${VERSION}-${TARGET}"
-          fi
+
+      - name: Create tar.gz archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          tar -czf "dist/guard-${VERSION}-${TARGET}.tar.gz" -C dist "guard-${VERSION}-${TARGET}"
+
+      - name: Create zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          Compress-Archive -Path "dist/guard-${env:VERSION}-${env:TARGET}" -DestinationPath "dist/guard-${env:VERSION}-${env:TARGET}.zip"
+
+      - name: Checksum and clean staging
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
           if [ "$RUNNER_OS" = "macOS" ]; then
             (cd dist && shasum -a 256 "guard-${VERSION}-${TARGET}.${ARCHIVE}" > "guard-${VERSION}-${TARGET}.${ARCHIVE}.sha256")
           else
