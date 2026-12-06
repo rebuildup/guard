@@ -133,6 +133,7 @@ pub fn run_contract(
     cmd.args(&contract.argv[1..])
         .current_dir(materialized)
         .stdin(std::process::Stdio::null());
+    configure_tool_env(&mut cmd, &program, materialized);
     if let Some(p) = path_env {
         cmd.env("PATH", p);
     }
@@ -253,6 +254,30 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Apply the sandbox environment every guard-spawned tool process receives.
+///
+/// `config_root` is the materialized index: version managers resolve
+/// toolchains from index content plus trusted machine-global configuration,
+/// never from the working tree or untracked files. Managers are also barred
+/// from installing or fetching at check time — a missing tool or toolchain
+/// fails closed instead of touching the network.
+pub fn configure_tool_env(cmd: &mut Command, program: &Path, config_root: &Path) {
+    // rustup proxies auto-install missing toolchains and components;
+    // `RUSTUP_AUTO_INSTALL=0` makes them fail closed instead.
+    cmd.env("RUSTUP_AUTO_INSTALL", "0");
+    if crate::adapters::identity::is_mise_shim(program) {
+        // mise discovers project config by walking up from MISE_CD; pointing
+        // it at the materialized index confines discovery to staged content.
+        cmd.env("MISE_CD", config_root);
+        cmd.env("MISE_AUTO_INSTALL", "false");
+        cmd.env("MISE_EXEC_AUTO_INSTALL", "false");
+        cmd.env("MISE_TASK_RUN_AUTO_INSTALL", "false");
+        cmd.env("MISE_NOT_FOUND_AUTO_INSTALL", "false");
+        // An ambient config-file override would bypass index discovery.
+        cmd.env_remove("MISE_CONFIG_FILE");
+    }
 }
 
 /// Resolve an executable name on the given PATH (or the process PATH).

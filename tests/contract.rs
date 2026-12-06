@@ -16,6 +16,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// Tests that mutate process-wide version-manager env vars must not run
+/// concurrently; the guard is held for the whole test body.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Fixture {
     root: PathBuf,
     rules: PathBuf,
@@ -839,7 +847,6 @@ fn tool_works(names: &[&str]) -> bool {
             &p,
             &["--version".to_string()],
             Path::new("/"),
-            Path::new("/"),
             std::time::Duration::from_secs(15),
             None,
         )
@@ -1326,6 +1333,7 @@ fn invalid_requires_glob_fails_catalog_load() {
 #[test]
 #[cfg(unix)]
 fn cache_hit_with_dispatcher_shims_launches_nothing() {
+    let _env = env_lock();
     let f = Fixture::new();
     f.stage("src/a.ts", "x");
     f.stage("src/main.rs", "fn main() {}");
@@ -1439,54 +1447,256 @@ fn cache_hit_with_dispatcher_shims_launches_nothing() {
     }
 }
 
-/// Issue #41: tools execute with cwd = materialized index in the system temp
-/// dir, so a mise shim cannot discover the checked repo's `mise.toml` pin.
-/// Guard must pass `MISE_CD=<repo root>` so project-local pins resolve.
-#[test]
-#[cfg(unix)]
-fn mise_shim_receives_repo_root_via_mise_cd() {
-    let f = Fixture::new();
-    f.stage("src/a.ts", "x");
-    // The repo pins the tool locally; the shim refuses to run without it.
-    fs::write(
-        f.root.join("mise.toml"),
-        "[tools]\n\"npm:oxlint\" = \"9.9.9\"\n",
-    )
-    .unwrap();
+// ---------- index-snapshot toolchain resolution (#41) ----------
+//
+// Tools execute inside the materialized index, so version managers must
+// resolve toolchains from *index content* plus machine-global configuration.
+// Working-tree, unstaged, and untracked config files are never inputs, and
+// managers may not install or fetch at check time.
 
+/// Stub `oxlint` shim that mimics mise resolution against `MISE_CD`: it
+/// fails unless the sandbox env is present, proves the cwd is the
+/// materialized index (no working-tree files visible), and echoes the
+/// version pinned by the config it finds there.
+fn mise_shim_script(counter: &Path, version_key: &str) -> String {
+    let count = counter.display().to_string();
+    format!(
+        r#"COUNT={count}
+mkdir -p "$(dirname "$COUNT")"
+echo x >> "$COUNT"
+[ "${{MISE_AUTO_INSTALL:-}}" = "false" ] || {{ echo "MISE_AUTO_INSTALL not disabled" >&2; exit 97; }}
+[ "${{MISE_EXEC_AUTO_INSTALL:-}}" = "false" ] || {{ echo "MISE_EXEC_AUTO_INSTALL not disabled" >&2; exit 97; }}
+[ "${{RUSTUP_AUTO_INSTALL:-}}" = "0" ] || {{ echo "RUSTUP_AUTO_INSTALL not disabled" >&2; exit 97; }}
+[ -n "${{MISE_CD:-}}" ] || {{ echo "MISE_CD unset" >&2; exit 98; }}
+[ "$(cd "$MISE_CD" && pwd -P)" = "$(pwd -P)" ] || {{ echo "cwd $(pwd -P) != MISE_CD $MISE_CD" >&2; exit 95; }}
+[ ! -e "$PWD/wt-only.txt" ] || {{ echo "cwd exposes working-tree file" >&2; exit 96; }}
+CFG="$MISE_CD/mise.toml"
+[ -f "$CFG" ] || {{ echo "No version is set for shim" >&2; exit 1; }}
+VER=$(sed -n 's/.*{version_key} = "\([^"]*\)".*/\1/p' "$CFG" | head -1)
+[ -n "$VER" ] || {{ echo "no pin for {version_key}" >&2; exit 1; }}
+if [ "$1" = "--version" ]; then echo "Version: $VER"; exit 0; fi
+cat <<'JSON'
+{{"diagnostics":[],"number_of_files":0,"number_of_rules":0,"threads_count":1,"start_time":0}}
+JSON
+exit 0
+"#,
+        count = count,
+        version_key = version_key
+    )
+}
+
+fn oxlint_rule(adapter_version: &str) -> String {
+    format!(
+        r#"{{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {{"include": ["src/**/*.ts"]}},
+  "checks": [{{"engine": "external", "adapter": "oxlint", "adapter_version": "{adapter_version}", "granularity": "project-global", "config": {{"rules": ["eslint/no-debugger"]}}}}],
+  "examples": {{"valid": [], "invalid": []}},
+  "message": "{{path}}: violation"
+}}"#
+    )
+}
+
+fn shim_fixture(f: &Fixture, version_key: &str) -> (PathBuf, OsString) {
     let mise_data = f.root.join("mise-data");
     let shims = mise_data.join("shims");
     fs::create_dir_all(&shims).unwrap();
     let count = f.root.join("launches.txt");
-    let counter = count.display().to_string();
-    // Mimics real mise: version config is discovered from MISE_CD (the
-    // directory mise was "started in"), not the process cwd.
-    let body = format!(
-        "COUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\nif [ ! -f \"$MISE_CD/mise.toml\" ]; then echo \"No version is set for shim\" >&2; exit 1; fi\nif [ \"$1\" = \"--version\" ]; then echo \"Version: 9.9.9\"; exit 0; fi\ncat <<'JSON'\n{{\"diagnostics\":[],\"number_of_files\":0,\"number_of_rules\":0,\"threads_count\":1,\"start_time\":0}}\nJSON\nexit 0\n"
-    );
     let oxlint = shims.join("oxlint");
-    fs::write(&oxlint, format!("#!/bin/sh\n{body}")).unwrap();
+    fs::write(
+        &oxlint,
+        format!("#!/bin/sh\n{}", mise_shim_script(&count, version_key)),
+    )
+    .unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&oxlint, fs::Permissions::from_mode(0o755)).unwrap();
     }
-
     unsafe {
         std::env::set_var("MISE_DATA_DIR", &mise_data);
     }
+    let path = std::env::join_paths([shims].into_iter().chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    (count, path)
+}
+
+fn violation_keys(v: &[checks::Violation]) -> Vec<(String, String, String)> {
+    v.iter()
+        .map(|x| (x.rule_id.clone(), x.path.clone(), x.condition.clone()))
+        .collect()
+}
+
+/// The staged `mise.toml` is the only project config the shim may see:
+/// an unstaged edit and an untracked file must not change the resolved
+/// tool, and the sandbox env must bar installs and pin the config root.
+#[test]
+#[cfg(unix)]
+fn index_snapshot_config_drives_mise_resolution() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    // Staged pin is 9.9.9; the working tree then diverges without staging.
+    f.stage("mise.toml", "[tools]\noxlint = \"9.9.9\"\n");
+    fs::write(f.root.join("mise.toml"), "[tools]\noxlint = \"8.8.8\"\n").unwrap();
+    fs::write(f.root.join("wt-only.txt"), "untracked").unwrap();
+
+    let (count, path) = shim_fixture(&f, "oxlint");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(f.rules.join("lint/js.json"), oxlint_rule("9.9.9")).unwrap();
+
+    // Full run: the staged pin resolves; the unstaged 8.8.8 is invisible.
+    let (v1, d1) = f.check_with_path(Some(path.clone()));
+    assert!(d1.is_empty(), "diagnostics: {d1:?}");
+    assert!(count_lines(&count) > 0, "tool should have executed");
+
+    // Incremental run on the same index: identical tool identity and
+    // violation set as the full run.
+    let (v2, d2) = f.check_cached_with_path(path);
+    assert!(d2.is_empty(), "diagnostics: {d2:?}");
+    assert_eq!(violation_keys(&v1), violation_keys(&v2));
+
+    unsafe {
+        std::env::remove_var("MISE_DATA_DIR");
+    }
+}
+
+/// An untracked `mise.toml` is not part of the index and must not be
+/// adopted; removing a staged config falls back the same way. Both fail
+/// closed rather than silently using whatever the working tree contains.
+#[test]
+#[cfg(unix)]
+fn untracked_and_unstaged_mise_config_fail_closed() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    // mise.toml exists only in the working tree — never staged.
+    fs::write(f.root.join("mise.toml"), "[tools]\noxlint = \"9.9.9\"\n").unwrap();
+
+    let (_count, path) = shim_fixture(&f, "oxlint");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(f.rules.join("lint/js.json"), oxlint_rule("9.9.9")).unwrap();
+
+    let (_v, d) = f.check_with_path(Some(path));
+    assert!(
+        d.iter().any(|x| x.message.contains("external check")),
+        "untracked mise.toml must not be adopted, expected fail-closed diagnostic: {d:?}"
+    );
+
+    // Now stage it, verify resolution works, then unstage: the working
+    // tree file remains but the index no longer carries the pin.
+    f.stage("mise.toml", "[tools]\noxlint = \"9.9.9\"\n");
+    let (_count2, path2) = shim_fixture(&f, "oxlint");
+    let (_v, d) = f.check_with_path(Some(path2.clone()));
+    assert!(d.is_empty(), "staged pin should resolve: {d:?}");
+
+    f.unstage("mise.toml");
+    let (_v, d) = f.check_with_path(Some(path2));
+    assert!(
+        d.iter().any(|x| x.message.contains("external check")),
+        "unstaged config must not be adopted after removal from index: {d:?}"
+    );
+
+    unsafe {
+        std::env::remove_var("MISE_DATA_DIR");
+    }
+}
+
+/// A nested `mise.toml` applies only below its own directory: tool
+/// resolution at the repository root must keep using the root config.
+#[test]
+#[cfg(unix)]
+fn nested_mise_config_does_not_leak_to_root() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    f.stage("mise.toml", "[tools]\noxlint = \"9.9.9\"\n");
+    f.stage("sub/mise.toml", "[tools]\noxlint = \"7.7.7\"\n");
+
+    let (_count, path) = shim_fixture(&f, "oxlint");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(f.rules.join("lint/js.json"), oxlint_rule("9.9.9")).unwrap();
+
+    let (_v, d) = f.check_with_path(Some(path));
+    assert!(
+        d.is_empty(),
+        "nested pin must not override the root resolution: {d:?}"
+    );
+
+    unsafe {
+        std::env::remove_var("MISE_DATA_DIR");
+    }
+}
+
+/// rustup proxies resolve `rust-toolchain.toml` from the process cwd —
+/// the materialized index — so the staged channel drives the probe and
+/// the check, while `RUSTUP_AUTO_INSTALL=0` bars toolchain downloads.
+#[test]
+#[cfg(unix)]
+fn index_snapshot_rust_toolchain_drives_clippy() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    f.stage("src/main.rs", "fn main() {}");
+    f.stage(
+        "Cargo.toml",
+        "[package]\nname = \"t\"\nversion = \"0.0.0\"\n",
+    );
+    f.stage(
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"nightly-test\"\n",
+    );
+    // Working tree diverges without staging; an untracked marker proves
+    // the cwd is the index, not the repository.
+    fs::write(
+        f.root.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"stable\"\n",
+    )
+    .unwrap();
+    fs::write(f.root.join("wt-only.txt"), "untracked").unwrap();
+
+    let cargo_home = f.root.join("cargo-home");
+    let rustup_home = f.root.join("rustup-home");
+    let proxy_bin = cargo_home.join("bin");
+    fs::create_dir_all(&proxy_bin).unwrap();
+    fs::create_dir_all(rustup_home.join("toolchains")).unwrap();
+    fs::write(
+        rustup_home.join("settings.toml"),
+        "default_toolchain = \"test-tc\"\n",
+    )
+    .unwrap();
+    let count = f.root.join("launches.txt");
+    let counter = count.display().to_string();
+    let cargo = proxy_bin.join("cargo");
+    fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\nCOUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\n[ \"${{RUSTUP_AUTO_INSTALL:-}}\" = \"0\" ] || {{ echo \"RUSTUP_AUTO_INSTALL not disabled\" >&2; exit 97; }}\n[ ! -e \"$PWD/wt-only.txt\" ] || {{ echo \"cwd exposes working tree\" >&2; exit 96; }}\n[ -f rust-toolchain.toml ] || {{ echo \"no toolchain file in cwd\" >&2; exit 1; }}\nCH=$(sed -n 's/.*channel = \"\\([^\"]*\\)\".*/\\1/p' rust-toolchain.toml | head -1)\nif [ \"$2\" = \"--version\" ]; then echo \"cargo 1.0.0 ($CH)\"; exit 0; fi\nexit 0\n"
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    unsafe {
+        std::env::set_var("CARGO_HOME", &cargo_home);
+        std::env::set_var("RUSTUP_HOME", &rustup_home);
+    }
+
     fs::create_dir_all(f.rules.join("lint")).unwrap();
     fs::write(
-        f.rules.join("lint/js.json"),
+        f.rules.join("lint/rs.json"),
         r#"{
   "schema_version": 1, "title": "t", "summary": "s",
-  "scope": {"include": ["src/**/*.ts"]},
-  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "scope": {"include": ["src/**/*.rs"]},
+  "checks": [{"engine": "external", "adapter": "clippy", "adapter_version": "nightly-test", "granularity": "project-global", "config": {"lints": ["clippy::all"]}}],
   "examples": {"valid": [], "invalid": []},
   "message": "{path}: violation"
 }"#,
     )
     .unwrap();
-    let path = std::env::join_paths([shims].into_iter().chain(std::env::split_paths(
+    let path = std::env::join_paths([proxy_bin].into_iter().chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
     .unwrap();
@@ -1494,11 +1704,12 @@ fn mise_shim_receives_repo_root_via_mise_cd() {
     let (_v, d) = f.check_with_path(Some(path));
     assert!(
         d.is_empty(),
-        "mise shim must resolve the repo-local pin via MISE_CD: {d:?}"
+        "staged rust-toolchain channel must drive clippy resolution: {d:?}"
     );
     assert!(count_lines(&count) > 0, "tool should have executed");
 
     unsafe {
-        std::env::remove_var("MISE_DATA_DIR");
+        std::env::remove_var("CARGO_HOME");
+        std::env::remove_var("RUSTUP_HOME");
     }
 }
