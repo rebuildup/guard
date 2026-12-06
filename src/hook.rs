@@ -298,10 +298,23 @@ pub fn uninstall() -> Result<Vec<String>, String> {
         None => actions.push("global core.hooksPath was not set".to_string()),
     }
     for hook in hook_files() {
-        if hook.exists() {
+        if !hook.exists() {
+            continue;
+        }
+        // Only remove files that are actually guard shims; a foreign file
+        // that happens to share a hook name is left untouched.
+        let is_ours = std::fs::read_to_string(&hook)
+            .map(|t| t.contains(MARKER))
+            .unwrap_or(false);
+        if is_ours {
             std::fs::remove_file(&hook)
                 .map_err(|e| format!("cannot remove {}: {e}", hook.display()))?;
             actions.push(format!("removed {}", hook.display()));
+        } else {
+            actions.push(format!(
+                "left {} untouched (not a guard shim)",
+                hook.display()
+            ));
         }
     }
     if let Some(dir) = config::hooks_dir()
