@@ -485,32 +485,33 @@ fn probe_version(
 type BatchMember<'r> = (&'r LoadedRule, &'r Value, Option<String>);
 
 /// Group external checks by `(adapter, canonical config, required version)`
-/// so identical checks share one tool invocation. Returns batches in catalog
-/// order.
-pub fn plan_batches<'r>(rules: &[&'r LoadedRule]) -> Vec<(AdapterId, Vec<BatchMember<'r>>)> {
+/// so identical checks share one tool invocation. `checks` yields the
+/// applicable `(rule, check)` pairs; returns batches in catalog order.
+pub fn plan_batches<'r, I>(checks: I) -> Vec<(AdapterId, Vec<BatchMember<'r>>)>
+where
+    I: IntoIterator<Item = (&'r LoadedRule, &'r crate::rule::loader::ResolvedCheck)>,
+{
     type Key = (AdapterId, String, String);
     let mut order: Vec<Key> = Vec::new();
     let mut groups: BTreeMap<Key, Vec<BatchMember<'r>>> = BTreeMap::new();
-    for rule in rules {
-        for check in &rule.checks {
-            if let crate::rule::loader::ResolvedCheck::External {
-                adapter,
-                config,
-                adapter_version,
-                ..
-            } = check
-            {
-                let config_key = serde_json::to_string(config).unwrap_or_default();
-                let version_key = adapter_version.clone().unwrap_or_default();
-                let k = (*adapter, config_key, version_key);
-                if !groups.contains_key(&k) {
-                    order.push(k.clone());
-                }
-                groups
-                    .entry(k)
-                    .or_default()
-                    .push((rule, config, adapter_version.clone()));
+    for (rule, check) in checks {
+        if let crate::rule::loader::ResolvedCheck::External {
+            adapter,
+            config,
+            adapter_version,
+            ..
+        } = check
+        {
+            let config_key = serde_json::to_string(config).unwrap_or_default();
+            let version_key = adapter_version.clone().unwrap_or_default();
+            let k = (*adapter, config_key, version_key);
+            if !groups.contains_key(&k) {
+                order.push(k.clone());
             }
+            groups
+                .entry(k)
+                .or_default()
+                .push((rule, config, adapter_version.clone()));
         }
     }
     // Keep deterministic catalog order rather than BTreeMap order.

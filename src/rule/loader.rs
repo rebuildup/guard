@@ -21,13 +21,57 @@ pub enum ResolvedCheck {
         checker: CheckerId,
         granularity: Granularity,
         params: BuiltinParams,
+        requires: Vec<String>,
     },
     External {
         adapter: AdapterId,
         adapter_version: Option<String>,
         granularity: Granularity,
         config: Value,
+        requires: Vec<String>,
     },
+}
+
+impl ResolvedCheck {
+    /// Index-path globs that must match at least one entry for this check to
+    /// apply. Empty means unconditionally applicable.
+    pub fn requires(&self) -> &[String] {
+        match self {
+            ResolvedCheck::Builtin { requires, .. } | ResolvedCheck::External { requires, .. } => {
+                requires
+            }
+        }
+    }
+}
+
+/// Compile `requires` globs into a single matcher. An empty list produces an
+/// empty matcher that matches nothing; callers treat empty `requires` as
+/// unconditionally applicable before consulting this.
+pub fn requires_matcher(requires: &[String]) -> Result<globset::GlobSet, String> {
+    let mut builder = globset::GlobSetBuilder::new();
+    for pattern in requires {
+        let glob = globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| format!("invalid requires glob `{pattern}`: {e}"))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("invalid requires glob set: {e}"))
+}
+
+/// Does `requires` match at least one of `paths`? Empty `requires` always
+/// applies. An invalid glob is an error so callers fail closed.
+pub fn requires_applies(
+    requires: &[String],
+    paths: impl Iterator<Item = impl AsRef<str>>,
+) -> Result<bool, String> {
+    if requires.is_empty() {
+        return Ok(true);
+    }
+    let set = requires_matcher(requires)?;
+    Ok(paths.into_iter().any(|p| set.is_match(p.as_ref())))
 }
 
 #[derive(Debug)]
@@ -251,12 +295,15 @@ fn resolve_check(
             checker,
             granularity,
             config,
+            requires,
         } => {
             let params = parse_builtin_config(*checker, config)?;
+            requires_matcher(requires)?;
             Ok(ResolvedCheck::Builtin {
                 checker: *checker,
                 granularity: *granularity,
                 params,
+                requires: requires.clone(),
             })
         }
         Check::External {
@@ -264,8 +311,10 @@ fn resolve_check(
             adapter_version,
             granularity,
             config,
+            requires,
         } => {
             validate_external_config(*adapter, config)?;
+            requires_matcher(requires)?;
             if *adapter == AdapterId::Command {
                 validate_command_contracts(config, registry)?;
             }
@@ -274,6 +323,7 @@ fn resolve_check(
                 adapter_version: adapter_version.clone(),
                 granularity: *granularity,
                 config: config.clone(),
+                requires: requires.clone(),
             })
         }
     }

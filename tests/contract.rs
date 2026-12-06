@@ -1231,3 +1231,87 @@ fn cache_tool_replacement_forces_recheck() {
         "tool binary replacement must invalidate the cache"
     );
 }
+// ---------- check applicability (`requires`) ----------
+
+#[test]
+#[cfg(unix)]
+fn requires_gates_external_check_until_manifest_appears() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let count = f.root.join("count.txt");
+    let body = CLEAN_OXLINT_STUB.replace("__COUNT__", &count.display().to_string());
+    let bin = stub_tool(&f, "oxlint", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/req.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "file-local", "requires": ["package.json"], "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let path = path_with(&bin);
+    // No package.json in the index: the check does not apply — the tool is
+    // never launched and no diagnostic is produced.
+    let (v, d) = f.check_cached_with_path(path.clone());
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+    assert_eq!(count_lines(&count), 0, "inapplicable check must not launch");
+    // Manifest appears: applicability flips and the checker runs.
+    f.stage("package.json", "{}");
+    let (v, d) = f.check_cached_with_path(path);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+    assert_eq!(count_lines(&count), 1, "manifest addition must re-evaluate");
+}
+
+#[test]
+fn requires_gates_builtin_check() {
+    let f = Fixture::new();
+    // path.token would flag the `tmp` segment in tmp/a.md, but requires keeps
+    // the check inapplicable until a manifest exists.
+    f.stage("tmp/a.md", "x");
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    fs::write(
+        f.rules.join("naming/tok.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.token", "granularity": "file-local", "requires": ["package.json"], "config": {"map": {"tmp": "temporary marker"}, "match": "any-segment"}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+    f.stage("package.json", "{}");
+    let (v, _) = f.check_with_path(None);
+    assert_eq!(v.len(), 1, "applicable check must flag the token");
+}
+
+#[test]
+fn invalid_requires_glob_fails_catalog_load() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/bad.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "requires": ["[unclosed"], "config": {"rules": []}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let snapshot = index::load_snapshot(&f.root).unwrap();
+    let registry = commands::load_registry(&snapshot, Path::new(&snapshot.root))
+        .unwrap()
+        .unwrap_or_default();
+    let err = loader::load_catalog_with_registry(std::slice::from_ref(&f.rules), Some(&registry))
+        .unwrap_err();
+    assert!(err.to_string().contains("requires"), "{err}");
+}
