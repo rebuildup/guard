@@ -723,3 +723,16 @@ fn explicit_rules_flag_bypasses_required_roots() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+#[test]
+fn uninstall_preserves_foreign_files_in_hooks_dir() {
+    let env = Env::new();
+    assert!(run_guard(&env, &["setup"], &env.root).status.success());
+    // A foreign file that shares a hook name must survive uninstall.
+    let foreign = env.config_dir.join("hooks").join("commit-msg");
+    fs::write(&foreign, "#!/bin/sh\necho foreign\n").unwrap();
+    let out = run_guard(&env, &["setup", "--uninstall"], &env.root);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(foreign.exists(), "foreign hook file was removed");
+    assert_eq!(env.git_config_get("core.hooksPath"), None);
+}
