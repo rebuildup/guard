@@ -436,8 +436,14 @@ fn parse_builtin_config(checker: CheckerId, value: &Value) -> Result<BuiltinPara
         CheckerId::TreeChildCount => {
             let cfg: ChildCountConfig =
                 serde_json::from_value::<ChildCountConfig>(value.clone()).map_err(err)?;
-            if cfg.child_count.is_some() == cfg.max_children.is_some() {
-                return Err("tree.child-count requires exactly one of child_count and max_children".to_string());
+            if cfg.child_count.is_some() == cfg.max_children.is_some()
+                || value.get("child_count").is_some() != cfg.child_count.is_some()
+                || value.get("max_children").is_some() != cfg.max_children.is_some()
+            {
+                return Err(
+                    "tree.child-count requires exactly one of child_count and max_children"
+                        .to_string(),
+                );
             }
             if !cfg.count_files.unwrap_or(true) && !cfg.count_directories.unwrap_or(true) {
                 return Err("tree.child-count must count files or directories".to_string());
