@@ -16,6 +16,11 @@ use std::path::{Path, PathBuf};
 pub struct WrapperStates {
     rustup: Option<String>,
     mise: Option<String>,
+    /// Per-binary payload fingerprints for mise-managed tools, keyed by
+    /// binary path. Version dirs nest executables deep inside `node_modules`
+    /// trees, so each binary gets a recursive fingerprint scoped to the
+    /// plugin that can back it.
+    mise_deep: BTreeMap<String, String>,
 }
 
 impl WrapperStates {
@@ -23,6 +28,7 @@ impl WrapperStates {
         Self {
             rustup: None,
             mise: None,
+            mise_deep: BTreeMap::new(),
         }
     }
 
@@ -30,18 +36,46 @@ impl WrapperStates {
     /// dispatcher artifact and the caller should use a plain fingerprint or
     /// version probe instead.
     pub fn identity(&mut self, binary: &Path) -> Option<String> {
-        if self.is_mise_shim(binary) {
-            return Some(format!("fx:mi:{}", self.mise_fingerprint()));
-        }
-        if self.is_rustup_proxy(binary) {
+        if self.is_rustup_proxy(binary) || self.is_mise_rust_proxy(binary) {
             return Some(format!("fx:ru:{}", self.rustup_fingerprint(binary)));
+        }
+        if self.is_mise_managed(binary) {
+            let key = binary.to_string_lossy().into_owned();
+            let name = binary
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let deep = self
+                .mise_deep
+                .entry(key)
+                .or_insert_with(|| mise_payload_fingerprint(&name, binary).unwrap_or_default())
+                .clone();
+            // mise's rust backend proxies into rustup, whose toolchains live
+            // outside `installs/`; folding the rustup fingerprint into every
+            // mise identity keeps those rewrites visible (safe over-invalidation).
+            let proxy = cargo_home_bin()
+                .map(|d| d.join("cargo"))
+                .unwrap_or_else(|| binary.to_path_buf());
+            let ru = self.rustup_fingerprint(&proxy);
+            return Some(format!("fx:mi:{}:{}:{}", self.mise_fingerprint(), deep, ru));
         }
         None
     }
 
-    fn is_mise_shim(&self, binary: &Path) -> bool {
+    /// `true` when `binary` resolves anywhere inside the mise data dir —
+    /// shims, `installs/<plugin>/<version>/` payloads (activated mise puts
+    /// versioned bin dirs directly on PATH), or `rust-proxies`.
+    fn is_mise_managed(&self, binary: &Path) -> bool {
         mise_data_dir()
-            .map(|d| d.join("shims"))
+            .map(|d| binary.starts_with(&d))
+            .unwrap_or(false)
+    }
+
+    /// mise's rust backend keeps rustup-style proxies under
+    /// `<data>/rust-proxies`; they dispatch into `RUSTUP_HOME` toolchains.
+    fn is_mise_rust_proxy(&self, binary: &Path) -> bool {
+        mise_data_dir()
+            .map(|d| d.join("rust-proxies"))
             .map(|d| binary.starts_with(&d))
             .unwrap_or(false)
     }
@@ -143,7 +177,9 @@ fn feed(hasher: &mut Sha256, label: &str, payload: &[u8]) {
     hasher.update(b"\0");
 }
 
-/// Record one path's type/size/mtime — or `missing` — under `label`.
+/// Record one path's type/size/mtime. `NotFound` records `missing`; any other
+/// error records the error kind so unreadable state can never alias to a
+/// legitimately absent or empty path (fail-closed).
 fn feed_path_stat(hasher: &mut Sha256, label: &str, path: &Path) {
     match std::fs::metadata(path) {
         Ok(m) => {
@@ -159,7 +195,8 @@ fn feed_path_stat(hasher: &mut Sha256, label: &str, path: &Path) {
                 format!("{}:{}:{}", m.len(), mtime, m.is_dir()).as_bytes(),
             );
         }
-        Err(_) => feed(hasher, label, b"missing"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => feed(hasher, label, b"missing"),
+        Err(e) => feed(hasher, label, format!("error:{}", e.kind()).as_bytes()),
     }
 }
 
@@ -169,7 +206,8 @@ fn feed_file_contents(hasher: &mut Sha256, label: &str, path: &Path) {
             let digest = Sha256::digest(&bytes);
             feed(hasher, label, &digest);
         }
-        Err(_) => feed(hasher, label, b"missing"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => feed(hasher, label, b"missing"),
+        Err(e) => feed(hasher, label, format!("error:{}", e.kind()).as_bytes()),
     }
 }
 
@@ -177,13 +215,22 @@ fn feed_file_contents(hasher: &mut Sha256, label: &str, path: &Path) {
 /// level only — callers compose levels explicitly to bound the walk.
 fn feed_dir_map(hasher: &mut Sha256, label: &str, dir: &Path) {
     feed_path_stat(hasher, label, dir);
-    let mut entries: Vec<(String, bool)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            entries.push((name, is_dir));
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            feed(
+                hasher,
+                &format!("{label}/!read"),
+                format!("{}", e.kind()).as_bytes(),
+            );
+            return;
         }
+    };
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push((name, is_dir));
     }
     entries.sort();
     for (name, is_dir) in entries {
@@ -237,9 +284,188 @@ fn mise_state_fingerprint() -> Option<String> {
             "global-config",
             &home.join(".config/mise/config.toml"),
         );
+        feed_file_contents(
+            &mut h,
+            "global-config-local",
+            &home.join(".config/mise/config.local.toml"),
+        );
         feed_file_contents(&mut h, "global-mise-toml", &home.join(".mise.toml"));
     }
     feed_env_vars(&mut h, |k| k.starts_with("MISE_"), &["MISE_DATA_DIR"]);
+    Some(hex(&h.finalize()))
+}
+
+/// Normalize a tool or plugin name for matching: case-folded with `-`, `_`,
+/// and `.` removed, so `ast-grep` matches plugin `npm-ast-grep-cli` and
+/// `cargo-cleaner` matches `cargo-cargo-cleaner`.
+fn normalize_tool_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Recursive stat fingerprint of one version dir: every entry's name, type,
+/// size, and mtime, depth-first with sorted siblings for determinism. Symlink
+/// entries record both the link stat and the resolved target stat; symlinked
+/// directories are never descended (their real dirs are walked directly, and
+/// descending would risk cycles). Read failures feed the error kind so
+/// unreadable state can never alias to an absent or empty tree.
+fn feed_tree(hasher: &mut Sha256, label: &str, dir: &Path) {
+    feed_path_stat(hasher, label, dir);
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            feed(
+                hasher,
+                &format!("{label}/!read"),
+                format!("{}", e.kind()).as_bytes(),
+            );
+            return;
+        }
+    };
+    let mut entries: Vec<(String, Option<std::fs::FileType>)> = Vec::new();
+    let mut iter_errors = 0u32;
+    for e in rd {
+        match e {
+            Ok(e) => entries.push((
+                e.file_name().to_string_lossy().into_owned(),
+                e.file_type().ok(),
+            )),
+            Err(_) => iter_errors += 1,
+        }
+    }
+    if iter_errors > 0 {
+        feed(
+            hasher,
+            &format!("{label}/!iter"),
+            iter_errors.to_string().as_bytes(),
+        );
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, ftype) in entries {
+        let child = dir.join(&name);
+        let clabel = format!("{label}/{name}");
+        let Some(ftype) = ftype else {
+            feed(hasher, &clabel, b"error:FileType");
+            continue;
+        };
+        feed(
+            hasher,
+            &clabel,
+            if ftype.is_dir() {
+                b"d"
+            } else if ftype.is_symlink() {
+                b"l"
+            } else {
+                b"f"
+            },
+        );
+        // lstat the entry itself, then stat the target for symlinks so a
+        // retargeted link changes the fingerprint even when the link text
+        // (which we do not read) stays the same length.
+        match std::fs::symlink_metadata(&child) {
+            Ok(m) => {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                feed(
+                    hasher,
+                    &format!("{clabel}$"),
+                    format!("{}:{}:{}", m.len(), mtime, m.is_dir()).as_bytes(),
+                );
+            }
+            Err(e) => feed(
+                hasher,
+                &format!("{clabel}$"),
+                format!("error:{}", e.kind()).as_bytes(),
+            ),
+        }
+        if ftype.is_symlink() {
+            feed_path_stat(hasher, &format!("{clabel}>"), &child);
+        }
+        if ftype.is_dir() {
+            feed_tree(hasher, &clabel, &child);
+        }
+    }
+}
+
+/// Deep fingerprint of the installed payload behind a mise shim. The shallow
+/// `mise_state_fingerprint` covers the plugin/version map but not file
+/// contents below each version dir, so an in-place rewrite of a nested
+/// executable (e.g. a `.node` binding under `node_modules`) would go
+/// unnoticed. Scoping the recursive walk to plugins that can back `tool`
+/// keeps the cost proportional to the checkers actually in use; when no
+/// plugin name matches, every version dir is walked so the coverage stays
+/// sound for exotic plugin naming.
+fn mise_payload_fingerprint(tool: &str, binary: &Path) -> Option<String> {
+    let data = mise_data_dir()?;
+    let installs = data.join("installs");
+    let mut h = Sha256::new();
+    feed_path_stat(&mut h, "resolved", binary);
+    // Activated mise puts `installs/<plugin>/<version>/` bin dirs directly on
+    // PATH, so the binary's own location authoritatively names the plugin —
+    // no name matching needed and no sibling plugins are walked.
+    if let Ok(rest) = binary.strip_prefix(&installs) {
+        let mut comps = rest.components();
+        if let (Some(plugin), Some(_version), _) = (comps.next(), comps.next(), comps.next_back()) {
+            let plugin = plugin.as_os_str().to_string_lossy().into_owned();
+            feed_tree(&mut h, &format!("plugin:{plugin}"), &installs.join(&plugin));
+            return Some(hex(&h.finalize()));
+        }
+    }
+    let needle = normalize_tool_name(tool.trim_end_matches(".exe"));
+    let mut plugins: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&installs) {
+        for p in rd.flatten() {
+            if p.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                plugins.push(p.path());
+            }
+        }
+    }
+    plugins.sort();
+    // Match on the full tool name and on its first `-`/`_`/`.`-separated
+    // segment, so suffixed shim names (`knip-bun`, `oxlint-darwin-arm64`)
+    // still scope to their plugin (`npm-knip`, `npm-oxlint`).
+    let mut needles: Vec<String> = vec![needle.clone()];
+    if let Some(first) = tool
+        .trim_end_matches(".exe")
+        .split(['-', '_', '.'])
+        .find(|s| !s.is_empty())
+    {
+        let n = normalize_tool_name(first);
+        if n.len() >= 3 && !needles.contains(&n) {
+            needles.push(n);
+        }
+    }
+    let mut matched = false;
+    for plugin in &plugins {
+        let pname = plugin
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let pnorm = normalize_tool_name(&pname);
+        if !needles.iter().any(|n| pnorm.contains(n)) {
+            continue;
+        }
+        matched = true;
+        feed_tree(&mut h, &format!("plugin:{pname}"), plugin);
+    }
+    if !matched {
+        // No plugin name contains the tool name (e.g. a renamed bin such as
+        // `sg` for `npm-ast-grep-cli`): coverage cannot be scoped, so walk
+        // every version dir. Rare and slow, but never silently shallow.
+        for plugin in &plugins {
+            let pname = plugin
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            feed_tree(&mut h, &format!("plugin:{pname}"), plugin);
+        }
+    }
     Some(hex(&h.finalize()))
 }
 
@@ -504,6 +730,43 @@ mod tests {
         let mut states3 = WrapperStates::new();
         let ru2 = states3.identity(&proxy).unwrap();
         assert_ne!(ru1, ru2, "toolchain change must change identity");
+
+        // An in-place rewrite of a nested executable changes the mise
+        // payload fingerprint even though no version dir was added.
+        let nested = installs.join("node_modules").join(".bin").join("oxlint");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"entry-v1").unwrap();
+        let mut states4 = WrapperStates::new();
+        let mi4 = states4.identity(&shim).unwrap();
+        assert_ne!(mi3, mi4, "nested payload add must change identity");
+        std::fs::write(&nested, b"entry-v2-rewritten-in-place").unwrap();
+        let mut states5 = WrapperStates::new();
+        let mi5 = states5.identity(&shim).unwrap();
+        assert_ne!(mi4, mi5, "in-place rewrite must change identity");
+
+        // A binary resolved inside `installs/<plugin>/<version>/` (activated
+        // mise PATH style) is scoped to its own plugin: payload changes
+        // invalidate, unrelated plugin churn does not.
+        let payload_bin = installs.join("node_modules").join(".bin").join("oxlint");
+        let mut states6 = WrapperStates::new();
+        let pi1 = states6.identity(&payload_bin).unwrap();
+        assert!(pi1.starts_with("fx:mi:"));
+        let other = mise_data
+            .join("installs")
+            .join("npm-unrelated")
+            .join("2.0.0");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("bin"), b"x").unwrap();
+        let mut states7 = WrapperStates::new();
+        let pi2 = states7.identity(&payload_bin).unwrap();
+        // The shallow installs-map fingerprint still covers every plugin, so
+        // unrelated churn invalidates too (safe over-invalidation); the deep
+        // payload walk is what adds nested-file coverage.
+        assert_ne!(pi1, pi2, "installs map change must change identity");
+        std::fs::write(&nested, b"entry-v3").unwrap();
+        let mut states8 = WrapperStates::new();
+        let pi3 = states8.identity(&payload_bin).unwrap();
+        assert_ne!(pi2, pi3, "payload rewrite must change installs identity");
 
         unsafe {
             std::env::remove_var("MISE_DATA_DIR");
