@@ -88,15 +88,15 @@ fn resolve_layout(cwd: &Path) -> Result<GitLayout, String> {
     let [root, git_dir, index, common_dir, objects] = lines.as_slice() else {
         return Err("git rev-parse returned an ambiguous repository layout".to_string());
     };
-    if lines.iter().any(|path| !Path::new(path).is_absolute()) {
+    if lines.iter().any(|path| !Path::new(*path).is_absolute()) {
         return Err("git rev-parse returned a non-absolute repository layout".to_string());
     }
     Ok(GitLayout {
         root: (*root).to_string(),
-        git_dir: PathBuf::from(git_dir),
-        index: PathBuf::from(index),
-        common_dir: PathBuf::from(common_dir),
-        objects: PathBuf::from(objects),
+        git_dir: PathBuf::from(*git_dir),
+        index: PathBuf::from(*index),
+        common_dir: PathBuf::from(*common_dir),
+        objects: PathBuf::from(*objects),
     })
 }
 
