@@ -38,6 +38,8 @@ impl Fixture {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         git(&root, &["init", "-q"]);
+        fs::create_dir_all(root.join(".test-hooks")).unwrap();
+        git(&root, &["config", "core.hooksPath", ".test-hooks"]);
         git(&root, &["config", "user.email", "test@example.com"]);
         git(&root, &["config", "user.name", "test"]);
         let rules = root.join("rules-src");

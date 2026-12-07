@@ -20,8 +20,11 @@ use crate::rule::model::AdapterId;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// One normalized finding produced by an external tool.
@@ -499,6 +502,17 @@ pub fn run_process(
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<Output, String> {
+    run_process_with_env(program, args, work_dir, timeout, path_env, &[])
+}
+
+fn run_process_with_env(
+    program: &Path,
+    args: &[String],
+    work_dir: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+    extra_env: &[(&str, &str)],
+) -> Result<Output, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(work_dir)
@@ -509,35 +523,130 @@ pub fn run_process(
     if let Some(p) = path_env {
         cmd.env("PATH", p);
     }
+    cmd.envs(extra_env.iter().copied());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start {}: {e}", program.display()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{} stdout pipe unavailable", program.display()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{} stderr pipe unavailable", program.display()))?;
+    // Drain both pipes while the child runs. Waiting for exit before reading
+    // lets a checker block forever once its JSON report fills the OS pipe.
+    let (sender, receiver) = mpsc::channel();
+    let stdout_sender = sender.clone();
+    thread::spawn(move || {
+        let _ = stdout_sender.send(("stdout", read_pipe(stdout)));
+    });
+    thread::spawn(move || {
+        let _ = sender.send(("stderr", read_pipe(stderr)));
+    });
     let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut stdout = None;
+    let mut stderr = None;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("failed to read {} output: {e}", program.display()));
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(child_status)) => status = Some(child_status),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("wait failed for {}: {e}", program.display()));
+                }
             }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
+        }
+
+        while let Ok((stream, result)) = receiver.try_recv() {
+            let bytes = match output_bytes(result, stream, program) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            };
+            match stream {
+                "stdout" => stdout = Some(bytes),
+                "stderr" => stderr = Some(bytes),
+                _ => unreachable!("output reader sent an unknown stream"),
             }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{} timed out after {}s",
-                    program.display(),
-                    timeout.as_secs()
-                ));
+        }
+
+        if let Some(status) = status.as_ref().cloned() {
+            match (stdout.take(), stderr.take()) {
+                (Some(stdout), Some(stderr)) => {
+                    return Ok(Output {
+                        status,
+                        stdout,
+                        stderr,
+                    });
+                }
+                (stdout_result, stderr_result) => {
+                    stdout = stdout_result;
+                    stderr = stderr_result;
+                }
             }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("wait failed for {}: {e}", program.display()));
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{} timed out after {}s",
+                program.display(),
+                timeout.as_secs()
+            ));
+        }
+        match receiver.recv_timeout((deadline - now).min(Duration::from_millis(50))) {
+            Ok((stream, result)) => {
+                let bytes = match output_bytes(result, stream, program) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(error);
+                    }
+                };
+                match stream {
+                    "stdout" => stdout = Some(bytes),
+                    "stderr" => stderr = Some(bytes),
+                    _ => unreachable!("output reader sent an unknown stream"),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if stdout.is_none() || stderr.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "output streams closed unexpectedly for {}",
+                        program.display()
+                    ));
+                }
             }
         }
     }
+}
+
+fn read_pipe(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    pipe.read_to_end(&mut output)?;
+    Ok(output)
+}
+
+fn output_bytes(
+    result: std::io::Result<Vec<u8>>,
+    stream: &str,
+    program: &Path,
+) -> Result<Vec<u8>, String> {
+    result.map_err(|e| format!("failed to read {} {stream}: {e}", program.display()))
 }
 
 fn probe_version(
@@ -605,5 +714,68 @@ impl Drop for ExternalRunner<'_> {
         if let Some(dir) = self.scratch.take() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_process_with_env;
+    use std::io::Write;
+    use std::process::Output;
+    use std::time::Duration;
+
+    const CHILD_MODE: &str = "GUARD_PROCESS_TEST_MODE";
+    const CHILD_TEST: &str = "adapters::tests::process_output_child";
+
+    #[test]
+    fn process_drains_large_output_without_timing_out() {
+        let output = run_output_child("large", Duration::from_secs(10)).unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.len() >= 256 * 1024);
+        assert!(
+            output
+                .stdout
+                .windows(256 * 1024)
+                .any(|chunk| { chunk.iter().all(|byte| *byte == b'x') })
+        );
+        assert!(
+            output
+                .stderr
+                .windows(256 * 1024)
+                .any(|chunk| { chunk.iter().all(|byte| *byte == b'y') })
+        );
+    }
+
+    #[test]
+    fn process_timeout_still_kills_a_slow_child() {
+        let error = run_output_child("sleep", Duration::from_millis(100)).unwrap_err();
+        assert!(error.contains("timed out"));
+    }
+
+    #[test]
+    fn process_output_child() {
+        match std::env::var(CHILD_MODE).as_deref() {
+            Ok("large") => {
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&vec![b'x'; 256 * 1024]).unwrap();
+                let mut stderr = std::io::stderr().lock();
+                stderr.write_all(&vec![b'y'; 256 * 1024]).unwrap();
+            }
+            Ok("sleep") => std::thread::sleep(Duration::from_secs(10)),
+            _ => {}
+        }
+    }
+
+    fn run_output_child(mode: &str, timeout: Duration) -> Result<Output, String> {
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("failed to locate test executable: {error}"))?;
+        run_process_with_env(
+            &executable,
+            &["--exact".into(), CHILD_TEST.into(), "--nocapture".into()],
+            &std::env::temp_dir(),
+            timeout,
+            None,
+            &[(CHILD_MODE, mode)],
+        )
     }
 }
