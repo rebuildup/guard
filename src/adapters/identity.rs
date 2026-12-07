@@ -278,6 +278,151 @@ fn rustup_state_fingerprint(binary: &Path) -> Option<String> {
     Some(hex(&h.finalize()))
 }
 
+/// Result of scanning the ancestors of the tool-execution scratch dir for
+/// files that tools discover by walking up from their cwd.
+#[derive(Debug, Clone)]
+pub struct AmbientState {
+    /// Fingerprint of every marker found; constant when the environment is
+    /// clean, so it can be folded into engine identities safely.
+    pub fingerprint: String,
+    /// Marker paths found in the scratch dir or any ancestor, nearest first.
+    pub markers: Vec<PathBuf>,
+}
+
+impl AmbientState {
+    pub fn is_clean(&self) -> bool {
+        self.markers.is_empty()
+    }
+}
+
+/// Project markers that version managers, language toolchains, and analyzers
+/// discover by walking *up* from the process cwd. Tool processes run inside a
+/// materialized index under the system temp dir, whose ancestors are shared
+/// and uncontrolled — a stray `mise.toml`, `Cargo.toml`, or `.git` there would
+/// silently merge into tool resolution, violating the index-content-only
+/// contract. The set is deliberately broad: detection fails closed rather than
+/// guessing which of the spawned tools would be affected.
+const ANCESTOR_MARKERS: &[&str] = &[
+    // version managers and toolchain selectors
+    ".tool-versions",
+    "mise.toml",
+    ".mise.toml",
+    ".config/mise/config.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".nvmrc",
+    ".node-version",
+    ".python-version",
+    ".ruby-version",
+    ".go-version",
+    ".java-version",
+    ".perl-version",
+    ".php-version",
+    ".rvmrc",
+    ".sdkmanrc",
+    // rust / cargo
+    "Cargo.toml",
+    ".cargo/config",
+    ".cargo/config.toml",
+    // javascript / typescript ecosystem
+    "package.json",
+    "node_modules",
+    "pnpm-workspace.yaml",
+    ".npmrc",
+    ".yarnrc.yml",
+    "deno.json",
+    "deno.jsonc",
+    "biome.json",
+    "biome.jsonc",
+    ".oxlintrc.json",
+    "oxlint.json",
+    "knip.json",
+    "knip.ts",
+    "sgconfig.yml",
+    "sgconfig.yaml",
+    "eslint.config.js",
+    "eslint.config.mjs",
+    "eslint.config.cjs",
+    "eslint.config.ts",
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.json",
+    ".eslintrc.yml",
+    ".eslintrc.yaml",
+    "tsconfig.json",
+    "jsconfig.json",
+    ".babelrc",
+    "babel.config.js",
+    "babel.config.cjs",
+    "babel.config.mjs",
+    "babel.config.json",
+    ".prettierrc",
+    ".prettierrc.json",
+    "prettier.config.js",
+    "prettier.config.mjs",
+    "prettier.config.cjs",
+    // python
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "Pipfile",
+    // go
+    "go.mod",
+    "go.work",
+    // ruby / php / jvm
+    "Gemfile",
+    "composer.json",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    // nix / direnv
+    "flake.nix",
+    "devenv.nix",
+    "shell.nix",
+    "default.nix",
+    ".envrc",
+    // VCS escape: tools that shell out to git/jj would leave the index and
+    // read an unrelated repository's metadata.
+    ".git",
+    ".jj",
+];
+
+/// Collect every marker found in `dir` itself or any ancestor. `dir` is the
+/// guard-owned scratch root: its own entries are ours, and everything above
+/// it is shared machine state that must not influence tool resolution.
+pub fn ancestor_markers(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for ancestor in dir.ancestors() {
+        for marker in ANCESTOR_MARKERS {
+            let candidate = ancestor.join(marker);
+            // symlink_metadata (not exists) also catches dangling symlinks,
+            // which tools may still attempt to read.
+            if std::fs::symlink_metadata(&candidate).is_ok() {
+                found.push(candidate);
+            }
+        }
+    }
+    found
+}
+
+/// Fingerprint the ambient state above `dir`: marker paths plus a stat of
+/// each, so content edits that bump mtime still invalidate engine identity.
+pub fn ambient_state(dir: &Path) -> AmbientState {
+    let markers = ancestor_markers(dir);
+    let mut h = Sha256::new();
+    for marker in &markers {
+        feed(&mut h, "marker", marker.to_string_lossy().as_bytes());
+        feed_path_stat(&mut h, "stat", marker);
+    }
+    AmbientState {
+        fingerprint: hex(&h.finalize()),
+        markers,
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -365,6 +510,51 @@ mod tests {
             std::env::remove_var("CARGO_HOME");
             std::env::remove_var("RUSTUP_HOME");
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ancestor_markers_find_project_config_above_scratch() {
+        let tmp = std::env::temp_dir().join(format!("guard-amb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // <tmp>/polluted/Cargo.toml, scratch at <tmp>/polluted/scratch/x
+        let polluted = tmp.join("polluted");
+        let scratch = polluted.join("scratch").join("x");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(polluted.join("Cargo.toml"), b"[workspace]\n").unwrap();
+        // Index content inside the scratch dir is not an ancestor marker.
+        std::fs::write(scratch.join("mise.toml"), b"[tools]\n").unwrap();
+
+        let state = ambient_state(&scratch);
+        assert!(!state.is_clean());
+        assert!(
+            state
+                .markers
+                .iter()
+                .any(|p| p.ends_with("Cargo.toml") && p.starts_with(&polluted)),
+            "{:?}",
+            state.markers
+        );
+        // The marker inside `scratch` itself is scanned because `scratch` is
+        // treated as guard-owned root input; callers pass the scratch *root*,
+        // whose direct children are ours. Here `x` plays that role, so
+        // `x/mise.toml` is legitimately reported — what matters is that
+        // `polluted/Cargo.toml` above it is caught.
+        assert!(state.markers.iter().any(|p| p.ends_with("mise.toml")));
+
+        // A clean tree reports no markers and a stable fingerprint.
+        let clean = tmp.join("clean").join("scratch");
+        std::fs::create_dir_all(&clean).unwrap();
+        let c1 = ambient_state(&clean);
+        let c2 = ambient_state(&clean);
+        assert!(c1.is_clean(), "{:?}", c1.markers);
+        assert_eq!(c1.fingerprint, c2.fingerprint);
+
+        // Editing the marker changes the fingerprint (mtime-based invalidation).
+        std::fs::write(polluted.join("Cargo.toml"), b"[workspace]\n# edit\n").unwrap();
+        let state2 = ambient_state(&scratch);
+        assert_ne!(state.fingerprint, state2.fingerprint);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -269,7 +269,10 @@ pub fn configure_tool_env(cmd: &mut Command, program: &Path, config_root: &Path)
     cmd.env("RUSTUP_AUTO_INSTALL", "0");
     if crate::adapters::identity::is_mise_shim(program) {
         // mise discovers project config by walking up from MISE_CD; pointing
-        // it at the materialized index confines discovery to staged content.
+        // it at the materialized index removes the working tree from
+        // discovery. Ancestors of the index itself (shared temp dirs) are
+        // guarded separately: `ExternalRunner` rejects execution when project
+        // markers exist there.
         cmd.env("MISE_CD", config_root);
         cmd.env("MISE_AUTO_INSTALL", "false");
         cmd.env("MISE_EXEC_AUTO_INSTALL", "false");

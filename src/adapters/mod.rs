@@ -90,6 +90,10 @@ pub struct ExternalRunner<'a> {
     /// PATH override for binary resolution and child processes (tests).
     path_env: Option<OsString>,
     scratch: Option<PathBuf>,
+    /// Scratch root override for tests; `None` uses the system temp dir.
+    scratch_root: Option<PathBuf>,
+    /// Ambient markers above the scratch dir, computed once per run.
+    ambient: Option<identity::AmbientState>,
     /// Probed tool versions, keyed by adapter (one probe per tool per run).
     versions: std::collections::HashMap<AdapterId, String>,
     /// Command contract results shared across batches (one run per contract).
@@ -104,6 +108,8 @@ impl<'a> ExternalRunner<'a> {
             registry,
             path_env: None,
             scratch: None,
+            scratch_root: None,
+            ambient: None,
             versions: std::collections::HashMap::new(),
             command_results: std::collections::HashMap::new(),
         }
@@ -115,9 +121,17 @@ impl<'a> ExternalRunner<'a> {
         self
     }
 
+    /// Test hook: place the scratch dir under `root` instead of the system
+    /// temp dir, so ancestor-isolation behavior can be exercised.
+    pub fn with_scratch_root(mut self, root: PathBuf) -> Self {
+        self.scratch_root = Some(root);
+        self
+    }
+
     fn scratch_dir(&mut self) -> Result<&Path, String> {
         if self.scratch.is_none() {
-            let dir = std::env::temp_dir().join(format!(
+            let base = self.scratch_root.clone().unwrap_or_else(std::env::temp_dir);
+            let dir = base.join(format!(
                 "guard-ext-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
@@ -130,8 +144,39 @@ impl<'a> ExternalRunner<'a> {
         Ok(self.scratch.as_ref().unwrap())
     }
 
+    /// Ambient state above the scratch dir, computed once per run. Tool
+    /// processes discover project config by walking up from the materialized
+    /// index; markers in shared ancestors (system temp and above) would merge
+    /// into that discovery, so they are detected, fingerprinted into engine
+    /// identity, and rejected at execution time.
+    fn ambient(&mut self) -> identity::AmbientState {
+        if self.ambient.is_none() {
+            let scratch = self
+                .scratch_dir()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|_| PathBuf::from("."));
+            self.ambient = Some(identity::ambient_state(&scratch));
+        }
+        self.ambient.clone().unwrap()
+    }
+
     /// Materialize the index once per run; returns `<scratch>/index`.
     fn materialized(&mut self) -> Result<PathBuf, String> {
+        let ambient = self.ambient();
+        if !ambient.is_clean() {
+            let shown = ambient
+                .markers
+                .iter()
+                .take(3)
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "tool execution is not isolated: project config `{shown}` exists \
+                 in a shared ancestor of the materialized index and would alter \
+                 tool resolution; remove it or point TMPDIR at a private directory"
+            ));
+        }
         let scratch = self.scratch_dir()?.to_path_buf();
         let index_dir = scratch.join("index");
         if !index_dir.exists() {
@@ -323,8 +368,14 @@ impl<'a> ExternalRunner<'a> {
     ) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         let mut wrappers = identity::WrapperStates::new();
+        // Ambient markers above the scratch dir change tool resolution without
+        // touching index content or manager state; folding their fingerprint
+        // into every identity keeps the conformance cache honest. `command`
+        // contracts get the ambient identity alone — they have no tool probe.
+        let ambient_fp = self.ambient().fingerprint;
         for &adapter in adapters {
             if adapter == AdapterId::Command {
+                out.insert(adapter.as_str().to_string(), format!("amb:{ambient_fp}"));
                 continue;
             }
             let tool = spec(adapter);
@@ -360,7 +411,10 @@ impl<'a> ExternalRunner<'a> {
                     }
                 }
             };
-            out.insert(adapter.as_str().to_string(), identity);
+            out.insert(
+                adapter.as_str().to_string(),
+                format!("{identity}|amb:{ambient_fp}"),
+            );
         }
         out
     }

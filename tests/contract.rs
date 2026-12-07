@@ -104,6 +104,15 @@ impl Fixture {
         path: Option<OsString>,
         use_cache: bool,
     ) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+        self.run_inner(path, use_cache, None)
+    }
+
+    fn run_inner(
+        &self,
+        path: Option<OsString>,
+        use_cache: bool,
+        scratch_root: Option<PathBuf>,
+    ) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
         let snapshot = index::load_snapshot(&self.root).unwrap();
         let repo_root = snapshot.root.clone();
         let registry = commands::load_registry(&snapshot, Path::new(&repo_root))
@@ -115,6 +124,9 @@ impl Fixture {
         let mut runner = ExternalRunner::new(&snapshot, Some(registry));
         if let Some(p) = path {
             runner = runner.with_path_env(p);
+        }
+        if let Some(r) = scratch_root {
+            runner = runner.with_scratch_root(r);
         }
         if use_cache {
             let git_dir = index::git_dir(&self.root).unwrap();
@@ -833,6 +845,42 @@ fn command_contracts_empty_is_valid_without_registry() {
     write_ext_rule(&f, "hygiene", "gen.json", "command", r#"{"contracts":[]}"#);
     let (v, d) = f.check();
     assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+}
+
+#[test]
+fn external_check_fails_closed_when_scratch_ancestor_has_project_marker() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg = registry_json(r#"{"id":"noop","argv":["git","--version"],"outputs":[]}"#);
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["noop"]}"#,
+    );
+    // A clean cached run establishes a conforming entry.
+    let (v, d) = f.run_inner(None, true, None);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+
+    // A project marker in a shared ancestor of the scratch dir would leak
+    // into upward config discovery; execution must fail closed even though
+    // the index and engine state are unchanged (cache must not mask it).
+    let polluted = std::env::temp_dir().join(format!(
+        "guard-polluted-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&polluted);
+    fs::create_dir_all(&polluted).unwrap();
+    fs::write(polluted.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let (v, d) = f.run_inner(None, true, Some(polluted.clone()));
+    let _ = fs::remove_dir_all(&polluted);
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("not isolated"), "{}", d[0].message);
+    assert!(d[0].message.contains("Cargo.toml"), "{}", d[0].message);
 }
 
 // ---------- real tool integration (skipped when the tool is absent) ----------
