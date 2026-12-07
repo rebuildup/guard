@@ -1832,3 +1832,122 @@ fn core_worktree_with_matching_gitdir_is_supported() {
     );
     assert_eq!(snapshot.paths(), vec!["a.txt"]);
 }
+
+fn child_limit_rule(config: &str, include: &str) -> String {
+    format!(
+        r#"{{
+  "schema_version": 1, "title": "Child limit", "summary": "Reject excess direct children",
+  "scope": {{"include": [{include}]}},
+  "checks": [{{"engine": "builtin", "checker": "tree.child-count", "granularity": "project-global", "config": {config}}}],
+  "examples": {{"valid": [], "invalid": []}},
+  "message": "{{path}}: too many files", "required": true
+}}"#
+    )
+}
+
+#[test]
+fn child_limit_counts_only_immediate_staged_files() {
+    let f = Fixture::new();
+    f.write_rule(
+        "structure/file-limit.json",
+        &child_limit_rule(
+            r#"{"max_children":2,"count_files":true,"count_directories":false}"#,
+            r#""**""#,
+        ),
+    );
+    f.stage("src/a.ts", "a");
+    f.stage("src/b.ts", "b");
+    f.stage("src/nested/a.ts", "a");
+    f.stage("src/nested/b.ts", "b");
+    fs::write(f.root.join("src/untracked.ts"), "untracked").unwrap();
+    assert!(f.check_cached().0.is_empty());
+    f.stage("src/c.ts", "c");
+    let (violations, diagnostics) = f.check_cached();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].path, "src/");
+    assert_eq!(
+        violations[0].condition,
+        "directory has 3 direct files; maximum is 2"
+    );
+    let (full, _) = f.check();
+    assert_eq!(full[0].condition, violations[0].condition);
+    f.unstage("src/c.ts");
+    assert!(f.check_cached().0.is_empty());
+}
+
+#[test]
+fn child_limit_root_is_opt_in_and_rule_edits_invalidate_cache() {
+    let f = Fixture::new();
+    f.stage("a.txt", "a");
+    f.stage("b.txt", "b");
+    let path = "structure/root-limit.json";
+    f.write_rule(
+        path,
+        &child_limit_rule(
+            r#"{"max_children":1,"count_files":true,"count_directories":false}"#,
+            r#""**""#,
+        ),
+    );
+    assert!(f.check_cached().0.is_empty());
+    f.write_rule(
+        path,
+        &child_limit_rule(
+            r#"{"max_children":1,"count_files":true,"count_directories":false,"include_root":true}"#,
+            r#"".""#,
+        ),
+    );
+    let (v, d) = f.check_cached();
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "./");
+    f.write_rule(
+        path,
+        &child_limit_rule(
+            r#"{"max_children":2,"count_files":true,"count_directories":false,"include_root":true}"#,
+            r#"".""#,
+        ),
+    );
+    assert!(f.check_cached().0.is_empty());
+}
+
+#[test]
+fn child_limit_move_rechecks_both_directories() {
+    let f = Fixture::new();
+    f.write_rule(
+        "structure/file-limit.json",
+        &child_limit_rule(
+            r#"{"max_children":2,"count_files":true,"count_directories":false}"#,
+            r#""**""#,
+        ),
+    );
+    f.stage("src/a.ts", "a");
+    f.stage("src/b.ts", "b");
+    f.stage("other/c.ts", "c");
+    assert!(f.check_cached().0.is_empty());
+    f.rename_index("other/c.ts", "src/c.ts");
+    assert_eq!(f.check_cached().0.len(), 1);
+    f.rename_index("src/c.ts", "other/c.ts");
+    assert!(f.check_cached().0.is_empty());
+}
+
+#[test]
+fn invalid_child_limit_config_fails_loading() {
+    let f = Fixture::new();
+    for config in [
+        r#"{}"#,
+        r#"{"child_count":1,"max_children":10}"#,
+        r#"{"max_children":-1}"#,
+        r#"{"max_children":null}"#,
+        r#"{"max_children":10,"count_files":false,"count_directories":false}"#,
+    ] {
+        f.write_rule(
+            "structure/invalid.json",
+            &child_limit_rule(config, r#""**""#),
+        );
+        assert!(
+            loader::load_catalog(std::slice::from_ref(&f.rules)).is_err(),
+            "{config}"
+        );
+    }
+}

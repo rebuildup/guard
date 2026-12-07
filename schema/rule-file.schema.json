@@ -147,6 +147,37 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["engine", "checker", "granularity", "config"],
+      "allOf": [
+        {
+          "if": { "properties": { "checker": { "const": "tree.child-count" } } },
+          "then": {
+            "properties": {
+              "config": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "child_count": { "type": "integer", "minimum": 0 },
+                  "max_children": { "type": "integer", "minimum": 0 },
+                  "count_files": { "type": "boolean", "default": true },
+                  "count_directories": { "type": "boolean", "default": true },
+                  "include_root": { "type": "boolean", "default": false }
+                },
+                "oneOf": [
+                  { "required": ["child_count"] },
+                  { "required": ["max_children"] }
+                ],
+                "not": {
+                  "required": ["count_files", "count_directories"],
+                  "properties": {
+                    "count_files": { "const": false },
+                    "count_directories": { "const": false }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "engine": { "const": "builtin" },
         "checker": {

@@ -160,7 +160,21 @@ fn git_config_set(key: &str, value: &Path, global: bool) -> Result<(), String> {
     if global {
         cmd.arg("--global");
     }
-    cmd.args([key, &value.to_string_lossy()]);
+    // Git for Windows cannot spawn hooks via Rust's canonicalized verbatim
+    // paths (\\\\?\\C:\\...). Persist a normal Git-compatible path instead.
+    let path = value.to_string_lossy();
+    #[cfg(windows)]
+    let path = {
+        let path = path.as_ref();
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            format!("//{}", unc.replace('\\', "/"))
+        } else {
+            path.strip_prefix(r"\\?\")
+                .unwrap_or(path)
+                .replace('\\', "/")
+        }
+    };
+    cmd.args([key, path.as_ref()]);
     let out = cmd
         .output()
         .map_err(|e| format!("failed to run git config: {e}"))?;
