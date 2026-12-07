@@ -737,7 +737,6 @@ fn uninstall_preserves_foreign_files_in_hooks_dir() {
     assert_eq!(env.git_config_get("core.hooksPath"), None);
 }
 
-
 #[test]
 fn git_commit_rejects_excess_sibling_files_until_rule_is_updated() {
     let env = Env::new();
@@ -765,7 +764,12 @@ fn git_commit_rejects_excess_sibling_files_until_rule_is_updated() {
     repo.stage("src/a.ts", "a");
     repo.stage("src/b.ts", "b");
     let first = commit("at limit");
-    assert!(first.status.success(), "{} {}", stdout(&first), stderr(&first));
+    assert!(
+        first.status.success(),
+        "{} {}",
+        stdout(&first),
+        stderr(&first)
+    );
     repo.stage("src/c.ts", "c");
     let blocked = commit("over limit");
     assert!(!blocked.status.success());
