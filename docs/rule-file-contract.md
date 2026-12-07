@@ -52,7 +52,7 @@ built-in checker は path・Git index metadata・最小限の file content marke
 | `path.hierarchy` | 親子 directory・leaf の token 関係 | `relation`: `"parent-child-shared-token"` (親 directory 名の token が子 entry の token と 1 つ以上一致する階層を拒否)。token 分割は既定規則 (区切り文字と camelCase) を使う。framework 規定名の除外は `exceptions` で行う。 |
 | `path.sibling` | 同一 directory 内の正規化名衝突 | `aliases`: `{ "variant": "canonical" }` の object (省略時は大小文字・区切り文字の正規化のみ)。同一 directory で正規化後に同名となる entry を拒否。 |
 | `path.placement` | 配置規則 | `rules`: `[{ "paths": [glob], "require_prefix": "..." または "forbid_tracked": true }]` の配列。`forbid_tracked` は index に存在すること自体を違反とする。 |
-| `tree.child-count` | directory の子数 | `child_count`: 整数。ある directory の子 entry 数がこの値と等しい場合に違反。`count_files` / `count_directories`: 既定 `true`。repository root 自体は評価対象外とする。単一 child directory の拒否は `child_count: 1`。 |
+| `tree.child-count` | directory の直下の子数 | `child_count`: 非負整数（等値で拒否）または `max_children`: 非負整数（上限超過で拒否）のどちらか一方。`count_files` / `count_directories`: 既定 `true`、両方 `false` は不可。`include_root`: 既定 `false`、`true` のとき root の scope path は `.`、違反 path は `./`。tracked leaf（symlink / gitlink を含む）は file として一度だけ数える。単一 child 拒否は `child_count: 1`、直下 file 10 件超過の拒否は `max_children: 10, count_files: true, count_directories: false`。上限判定または root 評価は cache の正当性のため `project-global` として実行する。 |
 | `tree.evidence` | 機械可読な証跡の要求 | `evidence`: 証跡を示す glob (例: 同一 directory の `*.status.json`)。`/` を含まない glob は同一 directory 内の basename に、含む glob は repo 相対 path に適用する。対象 path と同じ directory に証跡が存在しない場合を違反とする。frontmatter key 形式は v1 未対応。 |
 
 ### external check
