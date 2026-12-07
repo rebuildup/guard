@@ -207,7 +207,7 @@ fn run_check_inner(
         }
     };
     let repo_root = std::path::PathBuf::from(&snapshot.root);
-    operation.repository_root(&repo_root);
+    operation.repo_root(&repo_root);
     let registry = match commands::load_registry(&snapshot, &repo_root) {
         Ok(r) => r,
         Err(e) => {

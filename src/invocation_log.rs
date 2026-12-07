@@ -78,7 +78,7 @@ impl InvocationLog {
         }
     }
 
-    pub fn repository_root(&mut self, root: &Path) {
+    pub fn repo_root(&mut self, root: &Path) {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         self.record.repo_root = root.display().to_string();
         self.record.worktree_root = root.display().to_string();
