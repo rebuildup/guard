@@ -1833,7 +1833,6 @@ fn core_worktree_with_matching_gitdir_is_supported() {
     assert_eq!(snapshot.paths(), vec!["a.txt"]);
 }
 
-
 fn child_limit_rule(config: &str, include: &str) -> String {
     format!(
         r#"{{
