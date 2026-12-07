@@ -333,7 +333,9 @@ fn resolve_check(
             let params = parse_builtin_config(*checker, config)?;
             requires_matcher(requires)?;
             let effective_granularity = match &params {
-                BuiltinParams::ChildCount(cfg) if cfg.max_children.is_some() || cfg.include_root => {
+                BuiltinParams::ChildCount(cfg)
+                    if cfg.max_children.is_some() || cfg.include_root =>
+                {
                     Granularity::ProjectGlobal
                 }
                 _ => *granularity,
