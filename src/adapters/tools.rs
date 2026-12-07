@@ -6,7 +6,7 @@
 //! several tools exit non-zero on findings and others do not. A report that
 //! cannot be parsed is an error, which the caller turns into a diagnostic.
 
-use super::{Finding, run_process};
+use super::{Finding, run_process, run_process_with_env};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -378,12 +378,20 @@ pub fn run_ast_grep(
 /// Runs only when the batch's scopes match index paths (checked by the
 /// caller). `--offline` guarantees no network access; repositories whose
 /// dependencies are not already cached fail closed with a diagnostic.
+///
+/// `target_dir`, when resolved, is exported as `CARGO_TARGET_DIR` so the
+/// materialized index — whose path changes every run — reuses dependency
+/// build artifacts instead of recompiling the registry on every check
+/// (issue #59). The caller guarantees the dir is machine-local and
+/// worktree-scoped; cargo fingerprints keep toolchain/manifest changes
+/// correct inside it.
 pub fn run_clippy(
     binary: &Path,
     config: &Value,
     index_dir: &Path,
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
+    target_dir: Option<&Path>,
 ) -> Result<Vec<Finding>, String> {
     let lints = string_list(config, "lints")?;
     let mut args: Vec<String> = vec![
@@ -397,7 +405,11 @@ pub fn run_clippy(
         args.push("-D".into());
         args.push(l.clone());
     }
-    let out = run_process(binary, &args, index_dir, timeout, path_env)?;
+    let target_env: Vec<(&str, &str)> = target_dir
+        .and_then(|dir| dir.to_str().map(|dir| ("CARGO_TARGET_DIR", dir)))
+        .into_iter()
+        .collect();
+    let out = run_process_with_env(binary, &args, index_dir, timeout, path_env, &target_env)?;
     let text = stdout_string(&out)?;
     let mut findings = Vec::new();
     for line in text.lines() {

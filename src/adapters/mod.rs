@@ -92,6 +92,9 @@ pub struct ExternalRunner<'a> {
     registry: Option<CommandRegistry>,
     /// PATH override for binary resolution and child processes (tests).
     path_env: Option<OsString>,
+    /// Cargo target dir override for clippy (tests); `None` resolves
+    /// `GUARD_CLIPPY_TARGET_DIR`, then `<git-dir>/guard/clippy-target`.
+    clippy_target_dir: Option<PathBuf>,
     scratch: Option<PathBuf>,
     /// Scratch root override for tests; `None` uses the system temp dir.
     scratch_root: Option<PathBuf>,
@@ -110,6 +113,7 @@ impl<'a> ExternalRunner<'a> {
             repo_root: PathBuf::from(&snapshot.root),
             registry,
             path_env: None,
+            clippy_target_dir: None,
             scratch: None,
             scratch_root: None,
             ambient: None,
@@ -121,6 +125,13 @@ impl<'a> ExternalRunner<'a> {
     /// Test hook: resolve tools and spawn children with a fixed PATH.
     pub fn with_path_env(mut self, path: OsString) -> Self {
         self.path_env = Some(path);
+        self
+    }
+
+    /// Test hook: pin the clippy cargo target dir instead of resolving
+    /// `GUARD_CLIPPY_TARGET_DIR` / `<git-dir>/guard/clippy-target`.
+    pub fn with_clippy_target_dir(mut self, dir: PathBuf) -> Self {
+        self.clippy_target_dir = Some(dir);
         self
     }
 
@@ -193,6 +204,27 @@ impl<'a> ExternalRunner<'a> {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create tool config dir: {e}"))?;
         Ok(dir)
+    }
+
+    /// Cargo target dir handed to `cargo clippy` via `CARGO_TARGET_DIR`.
+    ///
+    /// The materialized index path changes every run, so without a stable
+    /// target dir cargo rebuilds every registry dependency on every check
+    /// and large workspaces exceed the tool timeout (issue #59). The cache
+    /// lives under the worktree's own git dir — machine-local, never
+    /// committed, and distinct per worktree so parallel worktrees cannot
+    /// share or corrupt each other's artifacts. It is deliberately not
+    /// the worktree's `target/`: check artifacts must not mix with the
+    /// user's own build output. Cargo's own fingerprints key artifacts by
+    /// rustc version, features, and dependency identity, so toolchain or
+    /// manifest changes simply rebuild inside the same directory; deleting
+    /// the directory is always safe (it is a pure cache).
+    fn clippy_target_dir(&self) -> Option<PathBuf> {
+        resolve_clippy_target_dir(
+            self.clippy_target_dir.as_deref(),
+            std::env::var_os("GUARD_CLIPPY_TARGET_DIR").as_deref(),
+            &self.repo_root,
+        )
     }
 
     /// Run one batch of identical external checks. `members` are the
@@ -294,6 +326,7 @@ impl<'a> ExternalRunner<'a> {
                 &index_dir,
                 spec.timeout,
                 self.path_env.as_deref(),
+                self.clippy_target_dir().as_deref(),
             ),
             AdapterId::Command => unreachable!(),
         }
@@ -458,6 +491,26 @@ impl<'a> ExternalRunner<'a> {
         }
         out
     }
+}
+
+/// Resolution order for the clippy cargo target dir: explicit override
+/// (tests), `GUARD_CLIPPY_TARGET_DIR`, then `<git-dir>/guard/clippy-target`.
+/// `None` means no isolated cache could be resolved; clippy then runs
+/// without `CARGO_TARGET_DIR` and inherits ambient behavior.
+fn resolve_clippy_target_dir(
+    override_dir: Option<&Path>,
+    env_dir: Option<&std::ffi::OsStr>,
+    repo_root: &Path,
+) -> Option<PathBuf> {
+    if let Some(dir) = override_dir {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(dir) = env_dir.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    crate::index::git_dir(repo_root)
+        .ok()
+        .map(|git_dir| git_dir.join("guard").join("clippy-target"))
 }
 
 /// Filesystem fingerprint of a resolved tool binary: canonical path, length,
@@ -719,8 +772,9 @@ impl Drop for ExternalRunner<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::run_process_with_env;
+    use super::{resolve_clippy_target_dir, run_process_with_env};
     use std::io::Write;
+    use std::path::Path;
     use std::process::Output;
     use std::time::Duration;
 
@@ -764,6 +818,50 @@ mod tests {
             Ok("sleep") => std::thread::sleep(Duration::from_secs(10)),
             _ => {}
         }
+    }
+
+    #[test]
+    fn clippy_target_dir_prefers_override_over_env_and_git() {
+        let override_dir = Path::new("/tmp/guard-override");
+        let resolved = resolve_clippy_target_dir(
+            Some(override_dir),
+            Some(std::ffi::OsStr::new("/tmp/guard-env")),
+            Path::new("/nonexistent-repo"),
+        )
+        .unwrap();
+        assert_eq!(resolved, override_dir);
+    }
+
+    #[test]
+    fn clippy_target_dir_env_beats_git_dir() {
+        let resolved = resolve_clippy_target_dir(
+            None,
+            Some(std::ffi::OsStr::new("/tmp/guard-env")),
+            Path::new("/nonexistent-repo"),
+        )
+        .unwrap();
+        assert_eq!(resolved, Path::new("/tmp/guard-env"));
+    }
+
+    #[test]
+    fn clippy_target_dir_defaults_under_git_dir() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let resolved = resolve_clippy_target_dir(None, None, repo_root).unwrap();
+        assert!(resolved.ends_with(Path::new("guard").join("clippy-target")));
+        assert!(resolved.is_absolute());
+    }
+
+    #[test]
+    fn clippy_target_dir_unresolvable_without_git_dir() {
+        assert!(resolve_clippy_target_dir(None, None, Path::new("/nonexistent-repo")).is_none());
+        assert!(
+            resolve_clippy_target_dir(
+                None,
+                Some(std::ffi::OsStr::new("")),
+                Path::new("/nonexistent-repo"),
+            )
+            .is_none()
+        );
     }
 
     fn run_output_child(mode: &str, timeout: Duration) -> Result<Output, String> {
