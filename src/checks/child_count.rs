@@ -24,6 +24,9 @@ pub fn run(
     let count_dirs = config.count_directories.unwrap_or(true);
 
     let mut children: BTreeMap<String, Children> = BTreeMap::new();
+    if config.include_root {
+        children.entry(String::new()).or_default();
+    }
     for entry in &snapshot.entries {
         let segs = names::segments(&entry.path);
         for k in 0..segs.len() {
