@@ -245,10 +245,10 @@ fn log_directory() -> Option<PathBuf> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
-            if !state.is_empty() {
-                return Some(PathBuf::from(state).join("guard").join("invocations"));
-            }
+        if let Some(state) = std::env::var_os("XDG_STATE_HOME")
+            && !state.is_empty()
+        {
+            return Some(PathBuf::from(state).join("guard").join("invocations"));
         }
         return std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
