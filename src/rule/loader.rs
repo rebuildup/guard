@@ -332,9 +332,15 @@ fn resolve_check(
         } => {
             let params = parse_builtin_config(*checker, config)?;
             requires_matcher(requires)?;
+            let effective_granularity = match &params {
+                BuiltinParams::ChildCount(cfg) if cfg.max_children.is_some() || cfg.include_root => {
+                    Granularity::ProjectGlobal
+                }
+                _ => *granularity,
+            };
             Ok(ResolvedCheck::Builtin {
                 checker: *checker,
-                granularity: *granularity,
+                granularity: effective_granularity,
                 params,
                 requires: requires.clone(),
             })
@@ -427,9 +433,17 @@ fn parse_builtin_config(checker: CheckerId, value: &Value) -> Result<BuiltinPara
             }
             BuiltinParams::Placement(cfg)
         }
-        CheckerId::TreeChildCount => BuiltinParams::ChildCount(
-            serde_json::from_value::<ChildCountConfig>(value.clone()).map_err(err)?,
-        ),
+        CheckerId::TreeChildCount => {
+            let cfg: ChildCountConfig =
+                serde_json::from_value::<ChildCountConfig>(value.clone()).map_err(err)?;
+            if cfg.child_count.is_some() == cfg.max_children.is_some() {
+                return Err("tree.child-count requires exactly one of child_count and max_children".to_string());
+            }
+            if !cfg.count_files.unwrap_or(true) && !cfg.count_directories.unwrap_or(true) {
+                return Err("tree.child-count must count files or directories".to_string());
+            }
+            BuiltinParams::ChildCount(cfg)
+        }
         CheckerId::TreeEvidence => {
             let cfg: EvidenceConfig =
                 serde_json::from_value::<EvidenceConfig>(value.clone()).map_err(err)?;
