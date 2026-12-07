@@ -6,6 +6,7 @@ use guard::config;
 use guard::doctor;
 use guard::hook;
 use guard::index;
+use guard::invocation_log::InvocationLog;
 use guard::report::Report;
 use guard::rule::loader;
 use std::env;
@@ -174,10 +175,26 @@ fn run_setup(uninstall: bool) -> ExitCode {
 }
 
 fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitCode {
+    let mut operation = InvocationLog::new(root, VERSION);
+    let code = run_check_inner(rules, root, no_cache, all, &mut operation);
+    if let Err(error) = operation.write() {
+        eprintln!("guard: warning: operation log could not be written: {error}");
+    }
+    code
+}
+
+fn run_check_inner(
+    rules: &[PathBuf],
+    root: &Path,
+    no_cache: bool,
+    all: bool,
+    operation: &mut InvocationLog,
+) -> ExitCode {
     let roots = match config::rule_roots(rules) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("guard: {e}");
+            operation.diagnostic("rule_roots_unavailable");
             return ExitCode::from(1);
         }
     };
@@ -185,14 +202,17 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitC
         Ok(v) => v,
         Err(e) => {
             eprintln!("guard: index snapshot failed: {e}");
+            operation.diagnostic("index_snapshot_failed");
             return ExitCode::from(1);
         }
     };
     let repo_root = std::path::PathBuf::from(&snapshot.root);
+    operation.repository_root(&repo_root);
     let registry = match commands::load_registry(&snapshot, &repo_root) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("guard: command registry load failed: {e}");
+            operation.diagnostic("command_registry_load_failed");
             return ExitCode::from(1);
         }
     };
@@ -203,6 +223,7 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitC
         Ok(r) => r,
         Err(e) => {
             eprintln!("guard: {e}");
+            operation.diagnostic("required_roots_invalid");
             return ExitCode::from(1);
         }
     };
@@ -210,15 +231,18 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitC
         && let Err(e) = loader::verify_required_roots(&required, registry.as_ref())
     {
         eprintln!("guard: required catalog check failed\n{e}");
+        operation.diagnostic("required_catalog_check_failed");
         return ExitCode::from(1);
     }
     let catalog = match loader::load_catalog_with_registry(&roots, registry.as_ref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("guard: rule catalog load failed\n{e}");
+            operation.diagnostic("rule_catalog_load_failed");
             return ExitCode::from(1);
         }
     };
+    operation.catalog(&catalog.rules);
     let mut runner = adapters::ExternalRunner::new(&snapshot, registry);
     // Machine-local conformance cache under the worktree's git dir. A load
     // failure degrades to a full check, never to a wrong result.
@@ -241,6 +265,7 @@ fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitC
     if all {
         report.escalate_all();
     }
+    operation.report(&report);
     print!("{}", report.render());
     ExitCode::from(report.exit_code())
 }
