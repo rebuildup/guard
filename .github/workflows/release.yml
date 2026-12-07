@@ -86,6 +86,25 @@ jobs:
         shell: bash
         run: cargo build --locked --release --target ${{ matrix.target }}
 
+      - name: Verify release binary version
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          binary="target/${TARGET}/release/guard"
+          if [[ "$TARGET" == *windows* ]]; then
+            binary+=".exe"
+          fi
+          actual=$("$binary" --version)
+          expected="guard ${VERSION}"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "release binary reported '${actual}', expected '${expected}'" >&2
+            exit 1
+          fi
+          printf 'verified %s for %s\n' "$actual" "$TARGET"
+
       - name: Stage payload
         shell: bash
         env:
