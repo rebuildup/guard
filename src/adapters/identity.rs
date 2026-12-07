@@ -218,7 +218,11 @@ fn feed_dir_map(hasher: &mut Sha256, label: &str, dir: &Path) {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
-            feed(hasher, &format!("{label}/!read"), format!("{}", e.kind()).as_bytes());
+            feed(
+                hasher,
+                &format!("{label}/!read"),
+                format!("{}", e.kind()).as_bytes(),
+            );
             return;
         }
     };
