@@ -1767,3 +1767,68 @@ fn index_snapshot_rust_toolchain_drives_clippy() {
         std::env::remove_var("RUSTUP_HOME");
     }
 }
+
+#[test]
+fn snapshot_from_subdirectory_contains_the_entire_index() {
+    let f = Fixture::new();
+    f.stage("top.txt", "top");
+    f.stage("sub/a.txt", "nested");
+    let root = index::load_snapshot(&f.root).unwrap();
+    let sub = index::load_snapshot(&f.root.join("sub")).unwrap();
+    assert_eq!(root.root, sub.root);
+    assert_eq!(root.entries, sub.entries);
+    assert_eq!(sub.paths(), vec!["sub/a.txt", "top.txt"]);
+}
+
+#[test]
+fn snapshot_inside_git_metadata_is_rejected() {
+    let f = Fixture::new();
+    assert!(index::load_snapshot(&f.root.join(".git")).is_err());
+}
+
+#[test]
+fn core_worktree_is_resolved_by_git_and_foreign_root_is_rejected() {
+    let f = Fixture::new();
+    let other = Fixture::new();
+    f.stage("a.txt", "from original index");
+    other.stage("b.txt", "from foreign index");
+    git(
+        &f.root,
+        &["config", "core.worktree", other.root.to_str().unwrap()],
+    );
+    let (root, git_dir) = index::repo_layout(&f.root).unwrap();
+    assert_eq!(
+        Path::new(&root).canonicalize().unwrap(),
+        other.root.canonicalize().unwrap()
+    );
+    assert_eq!(
+        git_dir.canonicalize().unwrap(),
+        f.root.join(".git").canonicalize().unwrap()
+    );
+    // Subsequent blob access from the reported root would otherwise read
+    // the foreign repository. Reject rather than certify the wrong index.
+    assert!(index::load_snapshot(&f.root).is_err());
+}
+
+#[test]
+fn core_worktree_with_matching_gitdir_is_supported() {
+    let f = Fixture::new();
+    f.stage("a.txt", "indexed");
+    let actual = f.root.join("actual");
+    fs::create_dir_all(&actual).unwrap();
+    fs::write(actual.join(".git"), "gitdir: ../.git\n").unwrap();
+    git(
+        &f.root,
+        &["config", "core.worktree", actual.to_str().unwrap()],
+    );
+    let (snapshot, git_dir) = index::load_snapshot_and_git_dir(&f.root).unwrap();
+    assert_eq!(
+        Path::new(&snapshot.root).canonicalize().unwrap(),
+        actual.canonicalize().unwrap()
+    );
+    assert_eq!(
+        git_dir.canonicalize().unwrap(),
+        f.root.join(".git").canonicalize().unwrap()
+    );
+    assert_eq!(snapshot.paths(), vec!["a.txt"]);
+}
