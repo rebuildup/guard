@@ -274,6 +274,19 @@ pub fn configure_tool_env(cmd: &mut Command, program: &Path, config_root: &Path)
         // guarded separately: `ExternalRunner` rejects execution when project
         // markers exist there.
         cmd.env("MISE_CD", config_root);
+        // The materialized index is the sanctioned config root: its content is
+        // exactly the staged Git index, so tool entries that require trust
+        // (e.g. non-scalar tool specs with backend options) must resolve.
+        // Trust is per config root path and the index path changes every
+        // run, so it is granted per-process rather than recorded globally.
+        // The ambient value is preserved by appending, not replacing.
+        let mut trusted = std::env::var_os("MISE_TRUSTED_CONFIG_PATHS")
+            .map(|v| std::env::split_paths(&v).collect::<Vec<_>>())
+            .unwrap_or_default();
+        trusted.push(config_root.to_path_buf());
+        if let Ok(joined) = std::env::join_paths(trusted) {
+            cmd.env("MISE_TRUSTED_CONFIG_PATHS", joined);
+        }
         cmd.env("MISE_AUTO_INSTALL", "false");
         cmd.env("MISE_EXEC_AUTO_INSTALL", "false");
         cmd.env("MISE_TASK_RUN_AUTO_INSTALL", "false");

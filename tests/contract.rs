@@ -1521,6 +1521,9 @@ echo x >> "$COUNT"
 [ -n "${{MISE_CD:-}}" ] || {{ echo "MISE_CD unset" >&2; exit 98; }}
 [ "$(cd "$MISE_CD" && pwd -P)" = "$(pwd -P)" ] || {{ echo "cwd $(pwd -P) != MISE_CD $MISE_CD" >&2; exit 95; }}
 [ ! -e "$PWD/wt-only.txt" ] || {{ echo "cwd exposes working-tree file" >&2; exit 96; }}
+# The materialized index is the sanctioned config root: guard must mark it
+# trusted per-process so index tool entries that require trust resolve.
+case ":${{MISE_TRUSTED_CONFIG_PATHS:-}}:" in *":$MISE_CD:"*) ;; *) echo "MISE_CD missing from MISE_TRUSTED_CONFIG_PATHS" >&2; exit 94;; esac
 CFG="$MISE_CD/mise.toml"
 [ -f "$CFG" ] || {{ echo "No version is set for shim" >&2; exit 1; }}
 VER=$(sed -n 's/.*{version_key} = "\([^"]*\)".*/\1/p' "$CFG" | head -1)
