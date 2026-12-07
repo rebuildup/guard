@@ -97,7 +97,7 @@ if [ "$hook_name" = "pre-commit" ]; then
         echo "guard: fix PATH, run 'guard doctor', or remove it with 'guard setup --uninstall'." >&2
         exit 1
     }
-    "$GUARD_BIN" check || guard_status=$?
+    GUARD_INVOCATION_SOURCE=pre-commit-hook "$GUARD_BIN" check || guard_status=$?
 fi
 
 if [ "$local_status" -ne 0 ]; then

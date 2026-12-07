@@ -6,5 +6,6 @@ pub mod config;
 pub mod doctor;
 pub mod hook;
 pub mod index;
+pub mod invocation_log;
 pub mod report;
 pub mod rule;
