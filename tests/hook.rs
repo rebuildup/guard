@@ -148,19 +148,19 @@ fn setup_is_idempotent_and_points_hooks_path() {
     assert!(first.status.success(), "{}", stderr(&first));
     let hooks = env.config_dir.join("hooks");
     let expected = std::fs::canonicalize(&hooks).unwrap();
-    assert_eq!(
-        env.git_config_get("core.hooksPath").as_deref(),
-        Some(expected.to_string_lossy().as_ref())
-    );
+    let configured = env.git_config_get("core.hooksPath").unwrap();
+    assert_eq!(fs::canonicalize(&configured).unwrap(), expected);
+    #[cfg(windows)]
+    assert!(!configured.starts_with(r"\\?\"));
     assert!(hooks.join("pre-commit").exists());
 
     // Second run changes nothing and still succeeds.
     let second = run_guard(&env, &["setup"], &env.root);
     assert!(second.status.success(), "{}", stderr(&second));
-    assert_eq!(
-        env.git_config_get("core.hooksPath").as_deref(),
-        Some(expected.to_string_lossy().as_ref())
-    );
+    let configured = env.git_config_get("core.hooksPath").unwrap();
+    assert_eq!(fs::canonicalize(&configured).unwrap(), expected);
+    #[cfg(windows)]
+    assert!(!configured.starts_with(r"\\?\"));
 }
 
 #[test]
