@@ -736,3 +736,51 @@ fn uninstall_preserves_foreign_files_in_hooks_dir() {
     assert!(foreign.exists(), "foreign hook file was removed");
     assert_eq!(env.git_config_get("core.hooksPath"), None);
 }
+
+
+#[test]
+fn git_commit_rejects_excess_sibling_files_until_rule_is_updated() {
+    let env = Env::new();
+    let repo = Repo::new(&env);
+    assert!(run_guard(&env, &["setup"], &repo.root).status.success());
+    let rule = r#"{
+  "schema_version": 1, "title": "Direct file limit", "summary": "Reject excess direct files",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "tree.child-count", "granularity": "project-global", "config": {"max_children":2,"count_files":true,"count_directories":false}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: too many files", "required": true
+}"#;
+    write_rule(&env, "structure/file-limit.json", rule);
+    let commit = |msg: &str| {
+        Command::new("git")
+            .current_dir(&repo.root)
+            .env("GUARD_CONFIG_DIR", &env.config_dir)
+            .env("GIT_CONFIG_GLOBAL", &env.git_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GUARD_BIN", guard_bin().replace('\\', "/"))
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", msg])
+            .output()
+            .unwrap()
+    };
+    repo.stage("src/a.ts", "a");
+    repo.stage("src/b.ts", "b");
+    let first = commit("at limit");
+    assert!(first.status.success(), "{} {}", stdout(&first), stderr(&first));
+    repo.stage("src/c.ts", "c");
+    let blocked = commit("over limit");
+    assert!(!blocked.status.success());
+    let output = format!("{} {}", stdout(&blocked), stderr(&blocked));
+    assert!(output.contains("maximum is 2"), "{output}");
+    write_rule(
+        &env,
+        "structure/file-limit.json",
+        &rule.replace("\"max_children\":2", "\"max_children\":3"),
+    );
+    let allowed = commit("updated rule permits third file");
+    assert!(
+        allowed.status.success(),
+        "{} {}",
+        stdout(&allowed),
+        stderr(&allowed)
+    );
+}
