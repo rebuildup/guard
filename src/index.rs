@@ -126,7 +126,10 @@ pub fn load_snapshot_and_git_dir(cwd: &Path) -> Result<(IndexSnapshot, PathBuf),
             );
         }
     }
-    let raw = git_bytes(root, &["ls-files", "--stage", "-z", "--full-name", "--", ":/"])?;
+    let raw = git_bytes(
+        root,
+        &["ls-files", "--stage", "-z", "--full-name", "--", ":/"],
+    )?;
     let snapshot = parse_ls_files(&raw, layout.root)?;
     Ok((snapshot, layout.git_dir))
 }

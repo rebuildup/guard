@@ -1768,7 +1768,6 @@ fn index_snapshot_rust_toolchain_drives_clippy() {
     }
 }
 
-
 #[test]
 fn snapshot_from_subdirectory_contains_the_entire_index() {
     let f = Fixture::new();
