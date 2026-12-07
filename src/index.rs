@@ -54,90 +54,81 @@ pub fn git_dir(cwd: &Path) -> Result<PathBuf, String> {
 
 /// Load the index snapshot for the repository containing `cwd`.
 pub fn load_snapshot(cwd: &Path) -> Result<IndexSnapshot, String> {
-    let (root, _) = repo_layout(cwd)?;
-    let raw = git_bytes(cwd, &["ls-files", "--stage", "-z"])?;
-    parse_ls_files(&raw, root)
+    load_snapshot_and_git_dir(cwd).map(|(snapshot, _)| snapshot)
 }
 
-/// Worktree root and absolute git dir. The common case — a `.git` directory
-/// or `gitdir:` pointer file found by walking parents — is resolved without
-/// spawning git; anything ambiguous falls back to `git rev-parse`. On the
-/// pre-commit path every spawned process counts.
+/// Git, not a filesystem heuristic, defines the effective repository layout.
+/// Include the index and object-store paths in the same invocation so moving
+/// subsequent Git operations to the worktree root cannot change their inputs.
+#[derive(Debug, PartialEq, Eq)]
+struct GitLayout {
+    root: String,
+    git_dir: PathBuf,
+    index: PathBuf,
+    common_dir: PathBuf,
+    objects: PathBuf,
+}
+
+fn resolve_layout(cwd: &Path) -> Result<GitLayout, String> {
+    let out = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-path",
+            "index",
+            "--git-common-dir",
+            "--git-path",
+            "objects",
+        ],
+    )?;
+    let lines: Vec<_> = out.lines().collect();
+    let [root, git_dir, index, common_dir, objects] = lines.as_slice() else {
+        return Err("git rev-parse returned an ambiguous repository layout".to_string());
+    };
+    if lines.iter().any(|path| !Path::new(path).is_absolute()) {
+        return Err("git rev-parse returned a non-absolute repository layout".to_string());
+    }
+    Ok(GitLayout {
+        root: (*root).to_string(),
+        git_dir: PathBuf::from(git_dir),
+        index: PathBuf::from(index),
+        common_dir: PathBuf::from(common_dir),
+        objects: PathBuf::from(objects),
+    })
+}
+
+/// Worktree root and absolute git dir as reported by Git.
 pub fn repo_layout(cwd: &Path) -> Result<(String, PathBuf), String> {
-    if let Some(layout) = discover_layout(cwd) {
-        return Ok(layout);
-    }
-    let out = git(cwd, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
-    let mut lines = out.lines();
-    let root = lines.next().unwrap_or_default().trim_end().to_string();
-    let git_dir = lines.next().unwrap_or_default().trim();
-    if root.is_empty() || git_dir.is_empty() {
-        return Err("git rev-parse returned incomplete repository layout".to_string());
-    }
-    Ok((root, PathBuf::from(git_dir)))
+    let layout = resolve_layout(cwd)?;
+    Ok((layout.root, layout.git_dir))
 }
 
-/// Locate the enclosing worktree's `.git` without git. Returns
-/// `(worktree_root, git_dir)` matching `git rev-parse --show-toplevel
-/// --absolute-git-dir`, or `None` when the layout needs git to resolve
-/// (bare repos, `GIT_DIR` overrides, malformed pointers).
-fn discover_layout(cwd: &Path) -> Option<(String, PathBuf)> {
-    // Explicit git environment overrides change resolution semantics;
-    // defer to git rather than second-guess them.
-    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
-        return None;
-    }
-    let mut dir = canon_path(cwd)?;
-    loop {
-        let dotgit = dir.join(".git");
-        if dotgit.is_dir() {
-            let git_dir = canon_path(&dotgit)?;
-            return Some((dir.to_string_lossy().into_owned(), git_dir));
-        }
-        if dotgit.is_file() {
-            // Linked worktree or submodule: `.git` is a file containing
-            // `gitdir: <path>` relative to the worktree root.
-            let text = std::fs::read_to_string(&dotgit).ok()?;
-            let target = text.trim().strip_prefix("gitdir:")?.trim();
-            if target.is_empty() {
-                return None;
-            }
-            let raw = Path::new(target);
-            let git_dir = if raw.is_absolute() {
-                raw.to_path_buf()
-            } else {
-                dir.join(raw)
-            };
-            let git_dir = canon_path(&git_dir)?;
-            return Some((dir.to_string_lossy().into_owned(), git_dir));
-        }
-        dir = dir.parent()?.to_path_buf();
-    }
-}
-
-/// `canonicalize` without the Windows `\\?\` verbatim prefix, matching the
-/// plain paths `git rev-parse` reports. UNC paths keep the prefix.
-fn canon_path(path: &Path) -> Option<PathBuf> {
-    let p = path.canonicalize().ok()?;
-    #[cfg(windows)]
-    {
-        if let Some(s) = p.to_str()
-            && let Some(rest) = s.strip_prefix(r"\\?\")
-            && !rest.starts_with(r"UNC\")
-        {
-            return Some(PathBuf::from(rest));
-        }
-    }
-    Some(p)
-}
-
-/// Snapshot plus git dir — the pair `check` always needs. The layout comes
-/// from `repo_layout` (usually spawn-free); only `ls-files` requires git.
+/// Snapshot plus git dir. Later blob reads and materialization use the
+/// reported worktree root. Refuse an unusual layout if that root cannot
+/// reopen the same effective index and object store.
 pub fn load_snapshot_and_git_dir(cwd: &Path) -> Result<(IndexSnapshot, PathBuf), String> {
-    let (root, git_dir) = repo_layout(cwd)?;
-    let raw = git_bytes(cwd, &["ls-files", "--stage", "-z"])?;
-    let snapshot = parse_ls_files(&raw, root)?;
-    Ok((snapshot, git_dir))
+    let layout = resolve_layout(cwd)?;
+    let root = Path::new(&layout.root);
+    let canonical = |path: &Path| {
+        path.canonicalize()
+            .map_err(|e| format!("cannot resolve {}: {e}", path.display()))
+    };
+    if canonical(cwd)? != canonical(root)? {
+        let reopened = resolve_layout(root)
+            .map_err(|e| format!("cannot reopen the resolved worktree root: {e}"))?;
+        if reopened != layout {
+            return Err(
+                "resolved worktree root changes the effective Git index or object store"
+                    .to_string(),
+            );
+        }
+    }
+    let raw = git_bytes(root, &["ls-files", "--stage", "-z", "--full-name", "--", ":/"])?;
+    let snapshot = parse_ls_files(&raw, layout.root)?;
+    Ok((snapshot, layout.git_dir))
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
