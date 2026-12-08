@@ -322,7 +322,10 @@ pub fn run_ast_grep(
         }
         docs.push(serde_yml::to_string(&doc).map_err(|e| format!("ast-grep rule yaml: {e}"))?);
     }
-    let inline = docs.join("---\n");
+    // serde_yml output has no trailing newline; without the separator
+    // newline the last scalar of one document fuses with `---` and the
+    // whole inline-rules payload fails YAML parsing (ast-grep exit 8).
+    let inline = docs.join("\n---\n");
     let args = vec![
         "scan".to_string(),
         "--inline-rules".to_string(),
