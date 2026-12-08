@@ -96,8 +96,19 @@ pub struct ExternalRunner<'a> {
     /// `GUARD_CLIPPY_TARGET_DIR`, then `<git-dir>/guard/clippy-target`.
     clippy_target_dir: Option<PathBuf>,
     scratch: Option<PathBuf>,
-    /// Scratch root override for tests; `None` uses the system temp dir.
+    /// Scratch root override for tests; `None` uses a stable per-worktree
+    /// directory under the temp dir (or `GUARD_STATE_DIR`) so tool caches
+    /// (cargo fingerprints key workspace members by manifest path) survive
+    /// between runs (issue #67). An explicit root keeps the legacy
+    /// unique-tempdir behavior used by isolation tests.
     scratch_root: Option<PathBuf>,
+    /// `true` when `scratch` is the stable shared dir: it must survive
+    /// this runner and is instead serialized by a lock file.
+    scratch_is_stable: bool,
+    /// Lock file held while a stable scratch dir is in use.
+    scratch_lock: Option<PathBuf>,
+    /// `true` once the index has been materialized into `scratch` this run.
+    index_ready: bool,
     /// Ambient markers above the scratch dir, computed once per run.
     ambient: Option<identity::AmbientState>,
     /// Probed tool versions, keyed by adapter (one probe per tool per run).
@@ -116,6 +127,9 @@ impl<'a> ExternalRunner<'a> {
             clippy_target_dir: None,
             scratch: None,
             scratch_root: None,
+            scratch_is_stable: false,
+            scratch_lock: None,
+            index_ready: false,
             ambient: None,
             versions: std::collections::HashMap::new(),
             command_results: std::collections::HashMap::new(),
@@ -144,15 +158,22 @@ impl<'a> ExternalRunner<'a> {
 
     fn scratch_dir(&mut self) -> Result<&Path, String> {
         if self.scratch.is_none() {
-            let base = self.scratch_root.clone().unwrap_or_else(std::env::temp_dir);
-            let dir = base.join(format!(
-                "guard-ext-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
+            let dir = match &self.scratch_root {
+                Some(root) => unique_scratch_dir(root),
+                None => match stable_scratch_dir(&self.repo_root) {
+                    Ok(dir) => match acquire_scratch_lock(&dir) {
+                        Ok(()) => {
+                            self.scratch_is_stable = true;
+                            self.scratch_lock = Some(dir.join(".guard-lock"));
+                            dir
+                        }
+                        // Another run holds the stable dir: fall back to a
+                        // unique scratch. Correct but cold — cargo rebuilds.
+                        Err(()) => unique_scratch_dir(&std::env::temp_dir()),
+                    },
+                    Err(_) => unique_scratch_dir(&std::env::temp_dir()),
+                },
+            };
             self.scratch = Some(dir);
         }
         Ok(self.scratch.as_ref().unwrap())
@@ -188,14 +209,26 @@ impl<'a> ExternalRunner<'a> {
             return Err(format!(
                 "tool execution is not isolated: project config `{shown}` exists \
                  in a shared ancestor of the materialized index and would alter \
-                 tool resolution; remove it or point TMPDIR at a private directory"
+                 tool resolution; remove it or point GUARD_STATE_DIR/TMPDIR at a private directory"
             ));
         }
         let scratch = self.scratch_dir()?.to_path_buf();
         let index_dir = scratch.join("index");
-        if !index_dir.exists() {
-            materialize_index_into(&self.repo_root, &index_dir)?;
+        if self.index_ready {
+            return Ok(index_dir);
         }
+        // The stable scratch dir persists between runs, so a leftover index
+        // from a previous snapshot must be replaced wholesale: checkout-index
+        // overwrites but never deletes files removed from the index.
+        if index_dir.exists() {
+            std::fs::remove_dir_all(&index_dir)
+                .map_err(|e| format!("failed to clear materialized index: {e}"))?;
+        }
+        // Generated per-run tool configs under cfg/ must not survive from a
+        // previous (possibly crashed) run either.
+        let _ = std::fs::remove_dir_all(scratch.join("cfg"));
+        materialize_index_into(&self.repo_root, &index_dir)?;
+        self.index_ready = true;
         Ok(index_dir)
     }
 
@@ -761,18 +794,109 @@ where
         .collect()
 }
 
-/// Drop the scratch directory when the runner is done.
+/// Drop releases the stable-scratch lock; the stable directory itself is
+/// kept so the next run reuses tool caches, while unique tempdirs are
+/// removed as before.
 impl Drop for ExternalRunner<'_> {
     fn drop(&mut self) {
-        if let Some(dir) = self.scratch.take() {
+        if let Some(lock) = self.scratch_lock.take() {
+            let _ = std::fs::remove_file(lock);
+        }
+        if let Some(dir) = self.scratch.take()
+            && !self.scratch_is_stable
+        {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// A unique scratch dir under `base`, used for test roots and as the
+/// contention/unresolvable fallback.
+fn unique_scratch_dir(base: &Path) -> PathBuf {
+    base.join(format!(
+        "guard-ext-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ))
+}
+
+/// Stable per-worktree scratch dir: `<base>/guard-stable-<key>` where
+/// `key` hashes the worktree's absolute git dir, so every run of `guard
+/// check` in the same worktree sees the same materialization path and
+/// cargo's path-keyed fingerprints hit the existing target dir (issue
+/// #67). `base` is `GUARD_STATE_DIR` when set, else the system temp dir —
+/// keeping the scratch under temp preserves the ancestor-isolation
+/// guarantee the unique-tempdir layout provided. Distinct worktrees get
+/// distinct keys and cannot corrupt each other's materialized index.
+fn stable_scratch_dir(repo_root: &Path) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    let git_dir = crate::index::git_dir(repo_root)?;
+    let key = sha2::Sha256::digest(git_dir.to_string_lossy().as_bytes());
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let base = std::env::var_os("GUARD_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    Ok(base.join(format!("guard-stable-{}", &hex[..16])))
+}
+
+/// Serialize access to a stable scratch dir. The lock file is created
+/// exclusively; a contender retries briefly, then reports `Err` so the
+/// caller falls back to a unique scratch rather than blocking a commit
+/// behind another run's clippy invocation.
+fn acquire_scratch_lock(dir: &Path) -> Result<(), ()> {
+    acquire_scratch_lock_with_timeout(dir, Duration::from_secs(30))
+}
+
+fn acquire_scratch_lock_with_timeout(dir: &Path, wait: Duration) -> Result<(), ()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::time::Instant;
+    std::fs::create_dir_all(dir).map_err(|_| ())?;
+    // The stable dir persists between runs and holds a full index
+    // materialization; keep it owner-only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let lock = dir.join(".guard-lock");
+    let deadline = Instant::now() + wait;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A lock older than an hour is stale (crashed run): break it.
+                let stale = std::fs::metadata(&lock)
+                    .and_then(|m| m.modified())
+                    .map(|t| {
+                        t.elapsed()
+                            .map(|d| d > Duration::from_secs(3600))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(&lock);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return Err(()),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_clippy_target_dir, run_process_with_env};
+    use super::{resolve_clippy_target_dir, run_process_with_env, unique_scratch_dir};
     use std::io::Write;
     use std::path::Path;
     use std::process::Output;
@@ -875,5 +999,31 @@ mod tests {
             None,
             &[(CHILD_MODE, mode)],
         )
+    }
+
+    #[test]
+    fn unique_scratch_dirs_are_distinct() {
+        let base = std::env::temp_dir();
+        assert_ne!(unique_scratch_dir(&base), unique_scratch_dir(&base));
+    }
+
+    #[test]
+    fn scratch_lock_serializes_contenders() {
+        let dir = std::env::temp_dir().join(format!(
+            "guard-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        super::acquire_scratch_lock_with_timeout(&dir, Duration::from_secs(5)).unwrap();
+        // A second contender cannot take the lock while it is held.
+        assert!(super::acquire_scratch_lock_with_timeout(&dir, Duration::from_millis(50)).is_err());
+        let _ = std::fs::remove_file(dir.join(".guard-lock"));
+        // After release the lock is acquirable again.
+        super::acquire_scratch_lock_with_timeout(&dir, Duration::from_secs(5)).unwrap();
+        let _ = std::fs::remove_file(dir.join(".guard-lock"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
