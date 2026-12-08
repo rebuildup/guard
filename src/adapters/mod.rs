@@ -165,6 +165,12 @@ impl<'a> ExternalRunner<'a> {
                         Ok(()) => {
                             self.scratch_is_stable = true;
                             self.scratch_lock = Some(dir.join(".guard-lock"));
+                            // Stamp last use for the stable-scratch sweep
+                            // (issue #73), then reclaim dirs idle past the
+                            // max age. Our own dir is protected by the fresh
+                            // lock the sweep probes.
+                            let _ = std::fs::write(dir.join(".guard-last-use"), "");
+                            sweep_stable_scratch(&stable_scratch_base(), STABLE_SCRATCH_MAX_AGE);
                             dir
                         }
                         // Another run holds the stable dir: fall back to a
@@ -836,10 +842,55 @@ fn stable_scratch_dir(repo_root: &Path) -> Result<PathBuf, String> {
     let git_dir = crate::index::git_dir(repo_root)?;
     let key = sha2::Sha256::digest(git_dir.to_string_lossy().as_bytes());
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    let base = std::env::var_os("GUARD_STATE_DIR")
+    Ok(stable_scratch_base().join(format!("guard-stable-{}", &hex[..16])))
+}
+
+/// Root holding `guard-stable-*` scratch dirs: `GUARD_STATE_DIR` when set,
+/// else the system temp dir.
+fn stable_scratch_base() -> PathBuf {
+    std::env::var_os("GUARD_STATE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    Ok(base.join(format!("guard-stable-{}", &hex[..16])))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Stable scratch dirs idle longer than this are reclaimed (issue #73).
+/// A week keeps cargo fingerprints useful across normal work cycles while
+/// bounding growth under parallel agent verification.
+const STABLE_SCRATCH_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Reclaim `guard-stable-*` dirs under `base` unused for `max_age`.
+/// Last use is the `.guard-last-use` stamp written when a run acquires the
+/// stable lock, falling back to the dir mtime for dirs created before the
+/// stamp existed. A dir is only removed after winning its lock with a
+/// zero-wait probe, so dirs held by a live run (or inside the stale-lock
+/// window) are skipped. Best-effort: any error leaves the dir in place.
+fn sweep_stable_scratch(base: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("guard-stable-") || !entry.path().is_dir() {
+            continue;
+        }
+        let dir = entry.path();
+        let last_use = std::fs::metadata(dir.join(".guard-last-use"))
+            .and_then(|m| m.modified())
+            .or_else(|_| entry.metadata().and_then(|m| m.modified()))
+            .unwrap_or(now);
+        if now.duration_since(last_use).unwrap_or(Duration::ZERO) < max_age {
+            continue;
+        }
+        // Zero wait: `Ok` means this process now holds the dir's lock
+        // exclusively, making removal safe; `Err` means a live run holds it.
+        if acquire_scratch_lock_with_timeout(&dir, Duration::ZERO).is_ok() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 /// Serialize access to a stable scratch dir. The lock file is created
@@ -1025,5 +1076,56 @@ mod tests {
         super::acquire_scratch_lock_with_timeout(&dir, Duration::from_secs(5)).unwrap();
         let _ = std::fs::remove_file(dir.join(".guard-lock"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn backdate_modified(path: &Path, age: Duration) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        let when = std::time::SystemTime::now() - age;
+        file.set_times(std::fs::FileTimes::new().set_modified(when))
+            .unwrap();
+    }
+
+    #[test]
+    fn sweep_reclaims_only_stale_unlocked_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "guard-sweep-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let stale = base.join("guard-stable-stale");
+        let fresh = base.join("guard-stable-fresh");
+        let locked = base.join("guard-stable-locked");
+        let unrelated = base.join("guard-ext-keep");
+        for dir in [&stale, &fresh, &locked, &unrelated] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Stale dirs carry an old last-use stamp; pre-stamp dirs fall back
+        // to dir mtime, so `unrelated` also gets an old stamp to prove the
+        // name filter, not the age check, is what spares it.
+        for dir in [&stale, &unrelated] {
+            let stamp = dir.join(".guard-last-use");
+            std::fs::write(&stamp, "").unwrap();
+            backdate_modified(&stamp, Duration::from_secs(8 * 24 * 3600));
+        }
+        std::fs::write(fresh.join(".guard-last-use"), "").unwrap();
+        // A fresh lock means a live run holds the dir: sweep must skip it
+        // even though its stamp is old.
+        std::fs::write(locked.join(".guard-last-use"), "").unwrap();
+        backdate_modified(
+            &locked.join(".guard-last-use"),
+            Duration::from_secs(8 * 24 * 3600),
+        );
+        std::fs::write(locked.join(".guard-lock"), "").unwrap();
+
+        super::sweep_stable_scratch(&base, Duration::from_secs(7 * 24 * 3600));
+
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(locked.exists());
+        assert!(unrelated.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
