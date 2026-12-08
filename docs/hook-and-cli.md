@@ -6,7 +6,7 @@
 
 ```
 guard setup [--uninstall]   # global git hook shims の導入/撤去
-guard check [--rules <dir>...] [--root <path>] [--no-cache] [--all]
+guard check [--rules <dir>...] [--root <path>] [--no-cache] [--all] [--emit-baseline <path>]
 guard status                # 設定・catalog・cache の状態表示
 guard doctor                # hook/規約/tool/cache の診断
 ```
@@ -15,6 +15,11 @@ guard doctor                # hook/規約/tool/cache の診断
 - `--rules` を省略した場合、信頼された規約 root を設定から解決する (下記)。明示 `--rules` はテスト・一時検証用であり、hook からは使わない。この場合 `config.json` の `required` 契約も適用されない。
 - `--all` は advisory (`required: false`) 規約の違反・診断を failure に昇格する。通常の `check` では warning として報告され exit code に影響しない (rule-file-contract の `required` 契約)。
 - `--no-cache` は conformance cache (ADR-0001 の derived cache) を使わず全件評価する。
+- `--emit-baseline <path>` は今回観測した全 external finding (baseline 抑制分を含む) を `.guard/baseline.json` 形式で書き出す。cache を使わず全件評価するため、採用時の負債固定と負債解消後の台帳縮小の両方に使う。書き出し先を commit すれば次回以降その finding は accepted debt として報告されなくなる (ADR-0008)。
+
+### `.guard/baseline.json` (accepted-debt 台帳)
+
+external adapter (oxlint / biome / knip / ast-grep / clippy / command) の finding のうち、guard 導入前から存在する負債を repo が commit する台帳で抑制する。形式と semantics は [ADR-0008](adr/ADR-0008-lint-baseline.md) を正本とする。builtin structural check の violation は baseline 化できない。file が malformed または未対応 version の場合は `guard/baseline` diagnostic で fail closed する。
 
 ### clippy の cargo target cache
 

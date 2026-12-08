@@ -471,6 +471,14 @@ fn adapter_configs_changed(rule: &LoadedRule, old: &IndexMap, new: &IndexMap) ->
         return false;
     }
     let changed = changed_paths(old, new);
+    // `.guard/baseline.json` suppresses external findings, so it is an input
+    // to every external check regardless of the rule's file scope.
+    if changed
+        .iter()
+        .any(|p| p == crate::checks::baseline::BASELINE_PATH)
+    {
+        return true;
+    }
     let any_match = |pats: &[&str]| {
         pats.iter().any(|pat| {
             let glob = globset::GlobBuilder::new(pat)
