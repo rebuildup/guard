@@ -1432,6 +1432,74 @@ exit 1"#,
     );
 }
 
+/// Repositories whose Cargo workspace lives below the index root
+/// (`rust/`, `tools/` …) must still be linted: the adapter discovers
+/// workspace roots via `cargo metadata` and re-anchors workspace-relative
+/// finding paths to index-relative ones (issue #69).
+#[test]
+#[cfg(unix)]
+fn clippy_lints_nested_workspace_and_anchors_paths() {
+    let f = Fixture::new();
+    f.stage("rust/Cargo.toml", "[workspace]\nmembers = [\"member\"]\n");
+    f.stage(
+        "rust/member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
+    );
+    f.stage("rust/member/src/lib.rs", "pub fn f() {}\n");
+
+    let log = f.root.join("cargo.log");
+    // `metadata` resolves the workspace root as the manifest dir's parent
+    // when the dir is a member, else the dir itself; `clippy` reports one
+    // lint on a workspace-relative path.
+    let body = format!(
+        r#"echo "$*" >> "{log}"
+if [ "$1" = "metadata" ]; then
+  case "$PWD" in
+    */member) ROOT=$(dirname "$PWD") ;;
+    *) ROOT="$PWD" ;;
+  esac
+  printf '{{"packages":[{{"name":"member"}}],"workspace_root":"%s"}}\n' "$ROOT"
+  exit 0
+fi
+if [ "$1" = "clippy" ]; then
+  printf '%s\n' '{{"reason":"compiler-message","message":{{"code":{{"code":"clippy::all"}},"level":"warning","message":"lint hit","spans":[{{"file_name":"member/src/lib.rs"}}]}}}}'
+  exit 0
+fi
+if [ "$2" = "--version" ]; then echo "cargo 1.0.0"; exit 0; fi
+exit 1"#,
+        log = log.display()
+    );
+    let bin = stub_tool(&f, "cargo", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/rs.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["rust/**/*.rs"]},
+  "checks": [{"engine": "external", "adapter": "clippy", "granularity": "project-global", "requires": ["**/Cargo.toml"], "config": {"lints": ["clippy::all"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+
+    let (v, d) = f.check_cached_with_path(path_with(&bin));
+    assert!(d.is_empty(), "diagnostics: {d:?}");
+    assert_eq!(v.len(), 1, "violations: {v:?}");
+    assert!(
+        v[0].path.contains("rust/member/src/lib.rs")
+            || v[0].message.contains("rust/member/src/lib.rs"),
+        "finding must be re-anchored to the index-relative path: {v:?}"
+    );
+    let log_text = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        log_text
+            .lines()
+            .any(|l| l.starts_with("clippy --offline") && l.contains("--manifest-path")),
+        "clippy must run per discovered workspace: {log_text}"
+    );
+}
+
 // ---------- dispatcher-managed engine identity (#24) ----------
 
 /// A full cache hit must launch zero external processes even when tools are
@@ -1483,7 +1551,7 @@ fn cache_hit_with_dispatcher_shims_launches_nothing() {
     fs::write(tc_bin.join("cargo"), "fake-cargo").unwrap();
     fs::write(tc_bin.join("clippy-driver"), "fake-clippy").unwrap();
     let cargo_body = format!(
-        "COUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\nif [ \"$2\" = \"--version\" ] || [ \"$3\" = \"--version\" ]; then echo \"cargo 1.0.0\"; exit 0; fi\nexit 0\n"
+        "COUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\nif [ \"$1\" = \"metadata\" ]; then printf '{{\"packages\":[{{\"name\":\"t\"}}],\"workspace_root\":\"%s\"}}\\n' \"$PWD\"; exit 0; fi\nif [ \"$2\" = \"--version\" ] || [ \"$3\" = \"--version\" ]; then echo \"cargo 1.0.0\"; exit 0; fi\nexit 0\n"
     );
     let cargo = proxy_bin.join("cargo");
     fs::write(&cargo, format!("#!/bin/sh\n{cargo_body}")).unwrap();
@@ -1786,7 +1854,7 @@ fn index_snapshot_rust_toolchain_drives_clippy() {
     fs::write(
         &cargo,
         format!(
-            "#!/bin/sh\nCOUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\n[ \"${{RUSTUP_AUTO_INSTALL:-}}\" = \"0\" ] || {{ echo \"RUSTUP_AUTO_INSTALL not disabled\" >&2; exit 97; }}\n[ ! -e \"$PWD/wt-only.txt\" ] || {{ echo \"cwd exposes working tree\" >&2; exit 96; }}\n[ -f rust-toolchain.toml ] || {{ echo \"no toolchain file in cwd\" >&2; exit 1; }}\nCH=$(sed -n 's/.*channel = \"\\([^\"]*\\)\".*/\\1/p' rust-toolchain.toml | head -1)\nif [ \"$2\" = \"--version\" ]; then echo \"cargo 1.0.0 ($CH)\"; exit 0; fi\nexit 0\n"
+            "#!/bin/sh\nCOUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\n[ \"${{RUSTUP_AUTO_INSTALL:-}}\" = \"0\" ] || {{ echo \"RUSTUP_AUTO_INSTALL not disabled\" >&2; exit 97; }}\n[ ! -e \"$PWD/wt-only.txt\" ] || {{ echo \"cwd exposes working tree\" >&2; exit 96; }}\nif [ \"$1\" = \"metadata\" ]; then printf '{{\"packages\":[{{\"name\":\"t\"}}],\"workspace_root\":\"%s\"}}\\n' \"$PWD\"; exit 0; fi\n[ -f rust-toolchain.toml ] || {{ echo \"no toolchain file in cwd\" >&2; exit 1; }}\nCH=$(sed -n 's/.*channel = \"\\([^\"]*\\)\".*/\\1/p' rust-toolchain.toml | head -1)\nif [ \"$2\" = \"--version\" ]; then echo \"cargo 1.0.0 ($CH)\"; exit 0; fi\nexit 0\n"
         ),
     )
     .unwrap();
