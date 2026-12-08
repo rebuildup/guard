@@ -476,10 +476,7 @@ fn scan_cargo_workspaces(
         // dependencies (e.g. patched upstream crates). They are not the
         // repository's own lint debt and frequently cannot build
         // standalone under `--all-targets`, so they are never linted.
-        if dir
-            .components()
-            .any(|c| c.as_os_str() == "vendor")
-        {
+        if dir.components().any(|c| c.as_os_str() == "vendor") {
             continue;
         }
         let out = match run_process(
