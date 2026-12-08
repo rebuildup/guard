@@ -376,10 +376,18 @@ pub fn run_ast_grep(
 
 // ---------- clippy ----------
 
-/// `cargo clippy --offline --all-targets --message-format=json -- -D <lint>...`
+/// `cargo clippy --offline --all-targets --message-format=json --manifest-path
+/// <workspace>/Cargo.toml -- -D <lint>...`
 ///
-/// Runs only when the batch's scopes match index paths (checked by the
-/// caller). `--offline` guarantees no network access; repositories whose
+/// Runs once per Cargo workspace discovered in the index, not only at the
+/// index root: repositories whose Rust code lives in subdirectories
+/// (`rust/`, `tools/` etc.) previously failed closed on "could not find
+/// `Cargo.toml`" because the probe and the lint both assumed a root
+/// manifest (issue #69). Each run keeps the index root as cwd so tool
+/// env resolution (`MISE_CD`, trusted config paths, ancestor markers)
+/// is unchanged; `--manifest-path` selects the workspace instead.
+///
+/// `--offline` guarantees no network access; repositories whose
 /// dependencies are not already cached fail closed with a diagnostic.
 ///
 /// `target_dir`, when resolved, is exported as `CARGO_TARGET_DIR` so the
@@ -390,10 +398,11 @@ pub fn run_ast_grep(
 /// correct inside it.
 ///
 /// A workspace manifest with zero members has no Rust targets to lint;
-/// `cargo metadata --no-deps` reports `packages: []` and the check skips
-/// instead of surfacing cargo's "contains no package" failure as a
-/// diagnostic (issue #61). A probe that cannot run falls through to clippy
-/// so genuine execution failures stay fail-closed.
+/// `cargo metadata --no-deps` reports `packages: []` and that workspace
+/// is skipped (issue #61). Probe failures are ignored once at least one
+/// workspace resolves, so a deliberately broken fixture manifest cannot
+/// turn into a new diagnostic; when manifests exist but *no* probe
+/// succeeds the check fails closed as before.
 pub fn run_clippy(
     binary: &Path,
     config: &Value,
@@ -403,17 +412,169 @@ pub fn run_clippy(
     target_dir: Option<&Path>,
 ) -> Result<Vec<Finding>, String> {
     let lints = string_list(config, "lints")?;
-    if cargo_workspace_has_no_packages(binary, index_dir, timeout, path_env) {
+    let scan = scan_cargo_workspaces(binary, index_dir, timeout, path_env);
+    if scan.workspaces.is_empty() {
+        if scan.saw_manifest && !scan.saw_success {
+            return Err("cargo metadata failed for every Cargo.toml in the index".to_string());
+        }
         return Ok(Vec::new());
     }
+    let index_canon = canonicalize(index_dir);
+    let mut findings = Vec::new();
+    for workspace in &scan.workspaces {
+        findings.extend(run_clippy_workspace(
+            binary,
+            &lints,
+            index_dir,
+            &index_canon,
+            workspace,
+            timeout,
+            path_env,
+            target_dir,
+        )?);
+    }
+    Ok(findings)
+}
+
+/// One linted workspace: canonical root dir plus its path relative to the
+/// canonical index root (empty when the workspace sits at the index root).
+struct CargoWorkspace {
+    root: PathBuf,
+    root_rel: PathBuf,
+}
+
+struct WorkspaceScan {
+    workspaces: Vec<CargoWorkspace>,
+    saw_manifest: bool,
+    saw_success: bool,
+}
+
+/// Enumerate every `Cargo.toml` in the materialized index and resolve each
+/// manifest's workspace via `cargo metadata --no-deps --offline`. Probes
+/// that fail are skipped; dedup happens on the canonical `workspace_root`
+/// so member manifests collapse into their workspace root.
+fn scan_cargo_workspaces(
+    binary: &Path,
+    index_dir: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+) -> WorkspaceScan {
+    let index_canon = canonicalize(index_dir);
+    let mut manifest_dirs = Vec::new();
+    collect_manifest_dirs(index_dir, &mut manifest_dirs);
+    manifest_dirs.sort();
+    manifest_dirs.dedup();
+
+    let mut scan = WorkspaceScan {
+        workspaces: Vec::new(),
+        saw_manifest: !manifest_dirs.is_empty(),
+        saw_success: false,
+    };
+    let mut seen = std::collections::HashSet::new();
+    for dir in manifest_dirs {
+        let out = match run_process(
+            binary,
+            &[
+                "metadata".into(),
+                "--no-deps".into(),
+                "--offline".into(),
+                "--format-version".into(),
+                "1".into(),
+            ],
+            &dir,
+            timeout,
+            path_env,
+        ) {
+            Ok(out) if out.status.success() => out,
+            _ => continue,
+        };
+        let Ok(text) = stdout_string(&out) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(text.trim()) else {
+            continue;
+        };
+        scan.saw_success = true;
+        let Some(workspace_root) = v
+            .get("workspace_root")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+        else {
+            continue;
+        };
+        let root = canonicalize(&workspace_root);
+        if !root.starts_with(&index_canon) || !seen.insert(root.clone()) {
+            continue;
+        }
+        let memberless = v
+            .get("packages")
+            .and_then(Value::as_array)
+            .is_some_and(|packages| packages.is_empty());
+        if memberless {
+            continue;
+        }
+        let root_rel = root
+            .strip_prefix(&index_canon)
+            .unwrap_or(&root)
+            .to_path_buf();
+        scan.workspaces.push(CargoWorkspace { root, root_rel });
+    }
+    scan.workspaces.sort_by(|a, b| a.root_rel.cmp(&b.root_rel));
+    scan
+}
+
+/// Filesystem walk for `Cargo.toml` manifests; the materialized index is a
+/// plain tree (no `.git`, no build output) so a full walk is bounded.
+fn collect_manifest_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_manifest_dirs(&path, out);
+        } else if path.file_name().is_some_and(|n| n == "Cargo.toml")
+            && let Some(parent) = path.parent()
+        {
+            out.push(parent.to_path_buf());
+        }
+    }
+}
+
+fn canonicalize(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `cargo clippy` for a single resolved workspace. `work_dir` stays the
+/// index root so version-manager env and ancestor checks see the same
+/// config root as every other adapter; `--manifest-path` points cargo at
+/// the workspace. Findings are re-anchored from workspace-root-relative
+/// `file_name`s to index-relative paths.
+#[allow(clippy::too_many_arguments)]
+fn run_clippy_workspace(
+    binary: &Path,
+    lints: &[String],
+    index_dir: &Path,
+    index_canon: &Path,
+    workspace: &CargoWorkspace,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+    target_dir: Option<&Path>,
+) -> Result<Vec<Finding>, String> {
     let mut args: Vec<String> = vec![
         "clippy".into(),
         "--offline".into(),
         "--all-targets".into(),
         "--message-format=json".into(),
+        "--manifest-path".into(),
+        workspace
+            .root
+            .join("Cargo.toml")
+            .to_string_lossy()
+            .into_owned(),
     ];
     args.push("--".into());
-    for l in &lints {
+    for l in lints {
         args.push("-D".into());
         args.push(l.clone());
     }
@@ -455,9 +616,16 @@ pub fn run_clippy(
             .and_then(|s| s.get("file_name"))
             .and_then(Value::as_str)
             .map(|f| {
-                f.trim_start_matches("./")
-                    .trim_start_matches(&format!("{}/", index_dir.display()))
-                    .to_string()
+                let f = f.trim_start_matches("./");
+                let p = Path::new(f);
+                if p.is_absolute() {
+                    return p
+                        .strip_prefix(index_canon)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .into_owned();
+                }
+                workspace.root_rel.join(p).to_string_lossy().into_owned()
             });
         findings.push(Finding {
             path,
@@ -469,8 +637,9 @@ pub fn run_clippy(
                 .to_string(),
         });
     }
-    // cargo/clippy hard failures (no Cargo.toml, offline resolution failure)
-    // surface as diagnostics: nonzero exit with no parseable lint output.
+    // cargo/clippy hard failures (offline resolution failure, broken
+    // manifest) surface as diagnostics: nonzero exit with no parseable
+    // lint output.
     if !out.status.success() && findings.is_empty() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let meaningful: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -479,43 +648,6 @@ pub fn run_clippy(
         }
     }
     Ok(findings)
-}
-
-/// `cargo metadata --no-deps` probe: `true` only when cargo successfully
-/// reports a workspace with zero packages. Any probe failure returns
-/// `false` so the caller still runs clippy and preserves fail-closed
-/// diagnostics for genuinely uninspectable repositories.
-fn cargo_workspace_has_no_packages(
-    binary: &Path,
-    index_dir: &Path,
-    timeout: Duration,
-    path_env: Option<&std::ffi::OsStr>,
-) -> bool {
-    let out = match run_process(
-        binary,
-        &[
-            "metadata".into(),
-            "--no-deps".into(),
-            "--offline".into(),
-            "--format-version".into(),
-            "1".into(),
-        ],
-        index_dir,
-        timeout,
-        path_env,
-    ) {
-        Ok(out) if out.status.success() => out,
-        _ => return false,
-    };
-    let Ok(text) = stdout_string(&out) else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<Value>(text.trim()) else {
-        return false;
-    };
-    v.get("packages")
-        .and_then(Value::as_array)
-        .is_some_and(|packages| packages.is_empty())
 }
 
 fn lint_matches(requested: &str, code: &str) -> bool {
