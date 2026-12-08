@@ -10,6 +10,7 @@
 //! and `clippy` additionally passes `--offline` so dependency resolution never
 //! reaches the network.
 
+pub(crate) mod identity;
 mod tools;
 
 use crate::commands::{self, CommandRegistry};
@@ -19,8 +20,11 @@ use crate::rule::model::AdapterId;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// One normalized finding produced by an external tool.
@@ -88,7 +92,25 @@ pub struct ExternalRunner<'a> {
     registry: Option<CommandRegistry>,
     /// PATH override for binary resolution and child processes (tests).
     path_env: Option<OsString>,
+    /// Cargo target dir override for clippy (tests); `None` resolves
+    /// `GUARD_CLIPPY_TARGET_DIR`, then `<git-dir>/guard/clippy-target`.
+    clippy_target_dir: Option<PathBuf>,
     scratch: Option<PathBuf>,
+    /// Scratch root override for tests; `None` uses a stable per-worktree
+    /// directory under the temp dir (or `GUARD_STATE_DIR`) so tool caches
+    /// (cargo fingerprints key workspace members by manifest path) survive
+    /// between runs (issue #67). An explicit root keeps the legacy
+    /// unique-tempdir behavior used by isolation tests.
+    scratch_root: Option<PathBuf>,
+    /// `true` when `scratch` is the stable shared dir: it must survive
+    /// this runner and is instead serialized by a lock file.
+    scratch_is_stable: bool,
+    /// Lock file held while a stable scratch dir is in use.
+    scratch_lock: Option<PathBuf>,
+    /// `true` once the index has been materialized into `scratch` this run.
+    index_ready: bool,
+    /// Ambient markers above the scratch dir, computed once per run.
+    ambient: Option<identity::AmbientState>,
     /// Probed tool versions, keyed by adapter (one probe per tool per run).
     versions: std::collections::HashMap<AdapterId, String>,
     /// Command contract results shared across batches (one run per contract).
@@ -102,7 +124,13 @@ impl<'a> ExternalRunner<'a> {
             repo_root: PathBuf::from(&snapshot.root),
             registry,
             path_env: None,
+            clippy_target_dir: None,
             scratch: None,
+            scratch_root: None,
+            scratch_is_stable: false,
+            scratch_lock: None,
+            index_ready: false,
+            ambient: None,
             versions: std::collections::HashMap::new(),
             command_results: std::collections::HashMap::new(),
         }
@@ -114,28 +142,93 @@ impl<'a> ExternalRunner<'a> {
         self
     }
 
+    /// Test hook: pin the clippy cargo target dir instead of resolving
+    /// `GUARD_CLIPPY_TARGET_DIR` / `<git-dir>/guard/clippy-target`.
+    pub fn with_clippy_target_dir(mut self, dir: PathBuf) -> Self {
+        self.clippy_target_dir = Some(dir);
+        self
+    }
+
+    /// Test hook: place the scratch dir under `root` instead of the system
+    /// temp dir, so ancestor-isolation behavior can be exercised.
+    pub fn with_scratch_root(mut self, root: PathBuf) -> Self {
+        self.scratch_root = Some(root);
+        self
+    }
+
     fn scratch_dir(&mut self) -> Result<&Path, String> {
         if self.scratch.is_none() {
-            let dir = std::env::temp_dir().join(format!(
-                "guard-ext-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
+            let dir = match &self.scratch_root {
+                Some(root) => unique_scratch_dir(root),
+                None => match stable_scratch_dir(&self.repo_root) {
+                    Ok(dir) => match acquire_scratch_lock(&dir) {
+                        Ok(()) => {
+                            self.scratch_is_stable = true;
+                            self.scratch_lock = Some(dir.join(".guard-lock"));
+                            dir
+                        }
+                        // Another run holds the stable dir: fall back to a
+                        // unique scratch. Correct but cold — cargo rebuilds.
+                        Err(()) => unique_scratch_dir(&std::env::temp_dir()),
+                    },
+                    Err(_) => unique_scratch_dir(&std::env::temp_dir()),
+                },
+            };
             self.scratch = Some(dir);
         }
         Ok(self.scratch.as_ref().unwrap())
     }
 
+    /// Ambient state above the scratch dir, computed once per run. Tool
+    /// processes discover project config by walking up from the materialized
+    /// index; markers in shared ancestors (system temp and above) would merge
+    /// into that discovery, so they are detected, fingerprinted into engine
+    /// identity, and rejected at execution time.
+    fn ambient(&mut self) -> identity::AmbientState {
+        if self.ambient.is_none() {
+            let scratch = self
+                .scratch_dir()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|_| PathBuf::from("."));
+            self.ambient = Some(identity::ambient_state(&scratch));
+        }
+        self.ambient.clone().unwrap()
+    }
+
     /// Materialize the index once per run; returns `<scratch>/index`.
     fn materialized(&mut self) -> Result<PathBuf, String> {
+        let ambient = self.ambient();
+        if !ambient.is_clean() {
+            let shown = ambient
+                .markers
+                .iter()
+                .take(3)
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "tool execution is not isolated: project config `{shown}` exists \
+                 in a shared ancestor of the materialized index and would alter \
+                 tool resolution; remove it or point GUARD_STATE_DIR/TMPDIR at a private directory"
+            ));
+        }
         let scratch = self.scratch_dir()?.to_path_buf();
         let index_dir = scratch.join("index");
-        if !index_dir.exists() {
-            materialize_index_into(&self.repo_root, &index_dir)?;
+        if self.index_ready {
+            return Ok(index_dir);
         }
+        // The stable scratch dir persists between runs, so a leftover index
+        // from a previous snapshot must be replaced wholesale: checkout-index
+        // overwrites but never deletes files removed from the index.
+        if index_dir.exists() {
+            std::fs::remove_dir_all(&index_dir)
+                .map_err(|e| format!("failed to clear materialized index: {e}"))?;
+        }
+        // Generated per-run tool configs under cfg/ must not survive from a
+        // previous (possibly crashed) run either.
+        let _ = std::fs::remove_dir_all(scratch.join("cfg"));
+        materialize_index_into(&self.repo_root, &index_dir)?;
+        self.index_ready = true;
         Ok(index_dir)
     }
 
@@ -144,6 +237,27 @@ impl<'a> ExternalRunner<'a> {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create tool config dir: {e}"))?;
         Ok(dir)
+    }
+
+    /// Cargo target dir handed to `cargo clippy` via `CARGO_TARGET_DIR`.
+    ///
+    /// The materialized index path changes every run, so without a stable
+    /// target dir cargo rebuilds every registry dependency on every check
+    /// and large workspaces exceed the tool timeout (issue #59). The cache
+    /// lives under the worktree's own git dir — machine-local, never
+    /// committed, and distinct per worktree so parallel worktrees cannot
+    /// share or corrupt each other's artifacts. It is deliberately not
+    /// the worktree's `target/`: check artifacts must not mix with the
+    /// user's own build output. Cargo's own fingerprints key artifacts by
+    /// rustc version, features, and dependency identity, so toolchain or
+    /// manifest changes simply rebuild inside the same directory; deleting
+    /// the directory is always safe (it is a pure cache).
+    fn clippy_target_dir(&self) -> Option<PathBuf> {
+        resolve_clippy_target_dir(
+            self.clippy_target_dir.as_deref(),
+            std::env::var_os("GUARD_CLIPPY_TARGET_DIR").as_deref(),
+            &self.repo_root,
+        )
     }
 
     /// Run one batch of identical external checks. `members` are the
@@ -172,10 +286,20 @@ impl<'a> ExternalRunner<'a> {
                     spec.binaries.join("/")
                 )
             })?;
+        // Materialize before probing: the probe must resolve the same
+        // toolchain the check will use, which is discovered from the
+        // index snapshot, not the working tree.
+        let index_dir = self.materialized()?;
         let version = match self.versions.get(&adapter) {
             Some(v) => v.clone(),
             None => {
-                let v = probe_version(&binary, spec.version_args, self.path_env.as_deref())?;
+                let v = probe_version(
+                    &binary,
+                    spec.version_args,
+                    &index_dir,
+                    spec.timeout,
+                    self.path_env.as_deref(),
+                )?;
                 self.versions.insert(adapter, v.clone());
                 v
             }
@@ -188,7 +312,6 @@ impl<'a> ExternalRunner<'a> {
                 binary.display()
             ));
         }
-        let index_dir = self.materialized()?;
         match adapter {
             AdapterId::Oxlint => {
                 let cfg = self.config_dir()?;
@@ -236,6 +359,7 @@ impl<'a> ExternalRunner<'a> {
                 &index_dir,
                 spec.timeout,
                 self.path_env.as_deref(),
+                self.clippy_target_dir().as_deref(),
             ),
             AdapterId::Command => unreachable!(),
         }
@@ -295,11 +419,78 @@ impl<'a> ExternalRunner<'a> {
         Ok(findings)
     }
 
-    /// Probe `--version` for each adapter once per run, reusing the same
-    /// cache `run_batch` uses. Returns adapter id -> version for probes that
-    /// succeeded; a missing tool or failed probe is simply absent. Used by
-    /// the conformance cache to detect engine upgrades without running
-    /// checks.
+    /// Engine identity for each adapter, once per run. Returns adapter id ->
+    /// identity string used by the conformance cache to detect engine changes
+    /// without running checks.
+    ///
+    /// Identity is a filesystem fingerprint (`fp:`) when the resolved binary
+    /// is a real versioned artifact — no process is launched. Dispatcher
+    /// shims and proxies get a composite manager-state fingerprint (`fx:`)
+    /// covering installs, toolchains, configs, and selection env, so steady-
+    /// state cache hits still launch nothing. It falls back to a `--version`
+    /// probe (`ver:`) only for unrecognized dispatchers. A missing tool or
+    /// failed probe yields no entry, so the cache treats the engine as
+    /// changed and re-checks.
+    pub fn engine_identities(
+        &mut self,
+        adapters: &std::collections::BTreeSet<AdapterId>,
+    ) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut wrappers = identity::WrapperStates::new();
+        // Ambient markers above the scratch dir change tool resolution without
+        // touching index content or manager state; folding their fingerprint
+        // into every identity keeps the conformance cache honest. `command`
+        // contracts get the ambient identity alone — they have no tool probe.
+        let ambient_fp = self.ambient().fingerprint;
+        for &adapter in adapters {
+            if adapter == AdapterId::Command {
+                out.insert(adapter.as_str().to_string(), format!("amb:{ambient_fp}"));
+                continue;
+            }
+            let tool = spec(adapter);
+            let Some(binary) = tool
+                .binaries
+                .iter()
+                .find_map(|b| commands::resolve_on_path(b, self.path_env.as_deref()))
+            else {
+                continue;
+            };
+            let identity = wrappers.identity(&binary).or_else(|| fingerprint(&binary));
+            let identity = match identity {
+                Some(fp) => fp,
+                None => {
+                    // The probe must resolve toolchains from the index
+                    // snapshot; a materialization failure skips the adapter
+                    // so the cache treats the engine as changed.
+                    let Ok(index_dir) = self.materialized() else {
+                        continue;
+                    };
+                    match probe_version(
+                        &binary,
+                        tool.version_args,
+                        &index_dir,
+                        Duration::from_secs(15),
+                        self.path_env.as_deref(),
+                    ) {
+                        Ok(v) => {
+                            self.versions.insert(adapter, v.clone());
+                            format!("ver:{v}")
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            };
+            out.insert(
+                adapter.as_str().to_string(),
+                format!("{identity}|amb:{ambient_fp}"),
+            );
+        }
+        out
+    }
+
+    /// Probe `--version` for each adapter once per run. Used by `doctor`
+    /// where a human-readable version is required; the conformance cache
+    /// uses `engine_identities` instead so cache hits launch no processes.
     pub fn probe_versions(
         &mut self,
         adapters: &std::collections::BTreeSet<AdapterId>,
@@ -317,7 +508,16 @@ impl<'a> ExternalRunner<'a> {
             else {
                 continue;
             };
-            if let Ok(v) = probe_version(&binary, tool.version_args, self.path_env.as_deref()) {
+            let Ok(index_dir) = self.materialized() else {
+                continue;
+            };
+            if let Ok(v) = probe_version(
+                &binary,
+                tool.version_args,
+                &index_dir,
+                Duration::from_secs(15),
+                self.path_env.as_deref(),
+            ) {
                 self.versions.insert(adapter, v.clone());
                 out.insert(adapter.as_str().to_string(), v);
             }
@@ -326,67 +526,224 @@ impl<'a> ExternalRunner<'a> {
     }
 }
 
+/// Resolution order for the clippy cargo target dir: explicit override
+/// (tests), `GUARD_CLIPPY_TARGET_DIR`, then `<git-dir>/guard/clippy-target`.
+/// `None` means no isolated cache could be resolved; clippy then runs
+/// without `CARGO_TARGET_DIR` and inherits ambient behavior.
+fn resolve_clippy_target_dir(
+    override_dir: Option<&Path>,
+    env_dir: Option<&std::ffi::OsStr>,
+    repo_root: &Path,
+) -> Option<PathBuf> {
+    if let Some(dir) = override_dir {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(dir) = env_dir.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    crate::index::git_dir(repo_root)
+        .ok()
+        .map(|git_dir| git_dir.join("guard").join("clippy-target"))
+}
+
+/// Filesystem fingerprint of a resolved tool binary: canonical path, length,
+/// and mtime. Returns `None` when the path is a dispatcher shim — a symlink
+/// whose canonical target's file name does not contain the invoked binary
+/// name (e.g. `~/.local/share/mise/shims/oxlint` -> `mise`). In that case the
+/// metadata describes the shared runtime, not the tool, so identity must come
+/// from a version probe instead.
+fn fingerprint(binary: &Path) -> Option<String> {
+    let name = binary.file_name()?.to_str()?;
+    let meta = std::fs::metadata(binary).ok()?;
+    let canonical = std::fs::canonicalize(binary).ok()?;
+    if canonical != binary {
+        let target_name = canonical.file_name()?.to_str()?;
+        if !target_name.contains(name) {
+            return None;
+        }
+    }
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!(
+        "fp:{}:{}:{}",
+        canonical.display(),
+        meta.len(),
+        mtime.as_nanos()
+    ))
+}
+
 /// Spawn a process with a timeout; kills and errors on expiry.
+///
+/// `work_dir` is both the process cwd and the version-manager config root:
+/// it is the materialized index, so dispatcher shims and proxies resolve
+/// toolchains exclusively from index content plus trusted machine-global
+/// configuration. Working-tree and untracked config files are never visible.
 pub fn run_process(
     program: &Path,
     args: &[String],
-    cwd: &Path,
+    work_dir: &Path,
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<Output, String> {
+    run_process_with_env(program, args, work_dir, timeout, path_env, &[])
+}
+
+fn run_process_with_env(
+    program: &Path,
+    args: &[String],
+    work_dir: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+    extra_env: &[(&str, &str)],
+) -> Result<Output, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .current_dir(cwd)
+        .current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    commands::configure_tool_env(&mut cmd, program, work_dir);
     if let Some(p) = path_env {
         cmd.env("PATH", p);
     }
+    cmd.envs(extra_env.iter().copied());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start {}: {e}", program.display()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{} stdout pipe unavailable", program.display()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{} stderr pipe unavailable", program.display()))?;
+    // Drain both pipes while the child runs. Waiting for exit before reading
+    // lets a checker block forever once its JSON report fills the OS pipe.
+    let (sender, receiver) = mpsc::channel();
+    let stdout_sender = sender.clone();
+    thread::spawn(move || {
+        let _ = stdout_sender.send(("stdout", read_pipe(stdout)));
+    });
+    thread::spawn(move || {
+        let _ = sender.send(("stderr", read_pipe(stderr)));
+    });
     let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut stdout = None;
+    let mut stderr = None;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("failed to read {} output: {e}", program.display()));
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(child_status)) => status = Some(child_status),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("wait failed for {}: {e}", program.display()));
+                }
             }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
+        }
+
+        while let Ok((stream, result)) = receiver.try_recv() {
+            let bytes = match output_bytes(result, stream, program) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            };
+            match stream {
+                "stdout" => stdout = Some(bytes),
+                "stderr" => stderr = Some(bytes),
+                _ => unreachable!("output reader sent an unknown stream"),
             }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{} timed out after {}s",
-                    program.display(),
-                    timeout.as_secs()
-                ));
+        }
+
+        if let Some(status) = status.as_ref().cloned() {
+            match (stdout.take(), stderr.take()) {
+                (Some(stdout), Some(stderr)) => {
+                    return Ok(Output {
+                        status,
+                        stdout,
+                        stderr,
+                    });
+                }
+                (stdout_result, stderr_result) => {
+                    stdout = stdout_result;
+                    stderr = stderr_result;
+                }
             }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("wait failed for {}: {e}", program.display()));
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{} timed out after {}s",
+                program.display(),
+                timeout.as_secs()
+            ));
+        }
+        match receiver.recv_timeout((deadline - now).min(Duration::from_millis(50))) {
+            Ok((stream, result)) => {
+                let bytes = match output_bytes(result, stream, program) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(error);
+                    }
+                };
+                match stream {
+                    "stdout" => stdout = Some(bytes),
+                    "stderr" => stderr = Some(bytes),
+                    _ => unreachable!("output reader sent an unknown stream"),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if stdout.is_none() || stderr.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "output streams closed unexpectedly for {}",
+                        program.display()
+                    ));
+                }
             }
         }
     }
 }
 
+fn read_pipe(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    pipe.read_to_end(&mut output)?;
+    Ok(output)
+}
+
+fn output_bytes(
+    result: std::io::Result<Vec<u8>>,
+    stream: &str,
+    program: &Path,
+) -> Result<Vec<u8>, String> {
+    result.map_err(|e| format!("failed to read {} {stream}: {e}", program.display()))
+}
+
 fn probe_version(
     binary: &Path,
     args: &[&str],
+    work_dir: &Path,
+    timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<String, String> {
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let out = run_process(
-        binary,
-        &argv,
-        Path::new("/"),
-        Duration::from_secs(15),
-        path_env,
-    )?;
+    let out = run_process(binary, &argv, work_dir, timeout, path_env)?;
     if !out.status.success() {
         return Err(format!(
             "`{}` --version failed: {}",
@@ -401,32 +758,33 @@ fn probe_version(
 type BatchMember<'r> = (&'r LoadedRule, &'r Value, Option<String>);
 
 /// Group external checks by `(adapter, canonical config, required version)`
-/// so identical checks share one tool invocation. Returns batches in catalog
-/// order.
-pub fn plan_batches<'r>(rules: &[&'r LoadedRule]) -> Vec<(AdapterId, Vec<BatchMember<'r>>)> {
+/// so identical checks share one tool invocation. `checks` yields the
+/// applicable `(rule, check)` pairs; returns batches in catalog order.
+pub fn plan_batches<'r, I>(checks: I) -> Vec<(AdapterId, Vec<BatchMember<'r>>)>
+where
+    I: IntoIterator<Item = (&'r LoadedRule, &'r crate::rule::loader::ResolvedCheck)>,
+{
     type Key = (AdapterId, String, String);
     let mut order: Vec<Key> = Vec::new();
     let mut groups: BTreeMap<Key, Vec<BatchMember<'r>>> = BTreeMap::new();
-    for rule in rules {
-        for check in &rule.checks {
-            if let crate::rule::loader::ResolvedCheck::External {
-                adapter,
-                config,
-                adapter_version,
-                ..
-            } = check
-            {
-                let config_key = serde_json::to_string(config).unwrap_or_default();
-                let version_key = adapter_version.clone().unwrap_or_default();
-                let k = (*adapter, config_key, version_key);
-                if !groups.contains_key(&k) {
-                    order.push(k.clone());
-                }
-                groups
-                    .entry(k)
-                    .or_default()
-                    .push((rule, config, adapter_version.clone()));
+    for (rule, check) in checks {
+        if let crate::rule::loader::ResolvedCheck::External {
+            adapter,
+            config,
+            adapter_version,
+            ..
+        } = check
+        {
+            let config_key = serde_json::to_string(config).unwrap_or_default();
+            let version_key = adapter_version.clone().unwrap_or_default();
+            let k = (*adapter, config_key, version_key);
+            if !groups.contains_key(&k) {
+                order.push(k.clone());
             }
+            groups
+                .entry(k)
+                .or_default()
+                .push((rule, config, adapter_version.clone()));
         }
     }
     // Keep deterministic catalog order rather than BTreeMap order.
@@ -436,11 +794,236 @@ pub fn plan_batches<'r>(rules: &[&'r LoadedRule]) -> Vec<(AdapterId, Vec<BatchMe
         .collect()
 }
 
-/// Drop the scratch directory when the runner is done.
+/// Drop releases the stable-scratch lock; the stable directory itself is
+/// kept so the next run reuses tool caches, while unique tempdirs are
+/// removed as before.
 impl Drop for ExternalRunner<'_> {
     fn drop(&mut self) {
-        if let Some(dir) = self.scratch.take() {
+        if let Some(lock) = self.scratch_lock.take() {
+            let _ = std::fs::remove_file(lock);
+        }
+        if let Some(dir) = self.scratch.take()
+            && !self.scratch_is_stable
+        {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+}
+
+/// A unique scratch dir under `base`, used for test roots and as the
+/// contention/unresolvable fallback.
+fn unique_scratch_dir(base: &Path) -> PathBuf {
+    base.join(format!(
+        "guard-ext-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ))
+}
+
+/// Stable per-worktree scratch dir: `<base>/guard-stable-<key>` where
+/// `key` hashes the worktree's absolute git dir, so every run of `guard
+/// check` in the same worktree sees the same materialization path and
+/// cargo's path-keyed fingerprints hit the existing target dir (issue
+/// #67). `base` is `GUARD_STATE_DIR` when set, else the system temp dir —
+/// keeping the scratch under temp preserves the ancestor-isolation
+/// guarantee the unique-tempdir layout provided. Distinct worktrees get
+/// distinct keys and cannot corrupt each other's materialized index.
+fn stable_scratch_dir(repo_root: &Path) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    let git_dir = crate::index::git_dir(repo_root)?;
+    let key = sha2::Sha256::digest(git_dir.to_string_lossy().as_bytes());
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let base = std::env::var_os("GUARD_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    Ok(base.join(format!("guard-stable-{}", &hex[..16])))
+}
+
+/// Serialize access to a stable scratch dir. The lock file is created
+/// exclusively; a contender retries briefly, then reports `Err` so the
+/// caller falls back to a unique scratch rather than blocking a commit
+/// behind another run's clippy invocation.
+fn acquire_scratch_lock(dir: &Path) -> Result<(), ()> {
+    acquire_scratch_lock_with_timeout(dir, Duration::from_secs(30))
+}
+
+fn acquire_scratch_lock_with_timeout(dir: &Path, wait: Duration) -> Result<(), ()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::time::Instant;
+    std::fs::create_dir_all(dir).map_err(|_| ())?;
+    // The stable dir persists between runs and holds a full index
+    // materialization; keep it owner-only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let lock = dir.join(".guard-lock");
+    let deadline = Instant::now() + wait;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A lock older than an hour is stale (crashed run): break it.
+                let stale = std::fs::metadata(&lock)
+                    .and_then(|m| m.modified())
+                    .map(|t| {
+                        t.elapsed()
+                            .map(|d| d > Duration::from_secs(3600))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(&lock);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_clippy_target_dir, run_process_with_env, unique_scratch_dir};
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::Output;
+    use std::time::Duration;
+
+    const CHILD_MODE: &str = "GUARD_PROCESS_TEST_MODE";
+    const CHILD_TEST: &str = "adapters::tests::process_output_child";
+
+    #[test]
+    fn process_drains_large_output_without_timing_out() {
+        let output = run_output_child("large", Duration::from_secs(10)).unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.len() >= 256 * 1024);
+        assert!(
+            output
+                .stdout
+                .windows(256 * 1024)
+                .any(|chunk| { chunk.iter().all(|byte| *byte == b'x') })
+        );
+        assert!(
+            output
+                .stderr
+                .windows(256 * 1024)
+                .any(|chunk| { chunk.iter().all(|byte| *byte == b'y') })
+        );
+    }
+
+    #[test]
+    fn process_timeout_still_kills_a_slow_child() {
+        let error = run_output_child("sleep", Duration::from_millis(100)).unwrap_err();
+        assert!(error.contains("timed out"));
+    }
+
+    #[test]
+    fn process_output_child() {
+        match std::env::var(CHILD_MODE).as_deref() {
+            Ok("large") => {
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&vec![b'x'; 256 * 1024]).unwrap();
+                let mut stderr = std::io::stderr().lock();
+                stderr.write_all(&vec![b'y'; 256 * 1024]).unwrap();
+            }
+            Ok("sleep") => std::thread::sleep(Duration::from_secs(10)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn clippy_target_dir_prefers_override_over_env_and_git() {
+        let override_dir = Path::new("/tmp/guard-override");
+        let resolved = resolve_clippy_target_dir(
+            Some(override_dir),
+            Some(std::ffi::OsStr::new("/tmp/guard-env")),
+            Path::new("/nonexistent-repo"),
+        )
+        .unwrap();
+        assert_eq!(resolved, override_dir);
+    }
+
+    #[test]
+    fn clippy_target_dir_env_beats_git_dir() {
+        let resolved = resolve_clippy_target_dir(
+            None,
+            Some(std::ffi::OsStr::new("/tmp/guard-env")),
+            Path::new("/nonexistent-repo"),
+        )
+        .unwrap();
+        assert_eq!(resolved, Path::new("/tmp/guard-env"));
+    }
+
+    #[test]
+    fn clippy_target_dir_defaults_under_git_dir() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let resolved = resolve_clippy_target_dir(None, None, repo_root).unwrap();
+        assert!(resolved.ends_with(Path::new("guard").join("clippy-target")));
+        assert!(resolved.is_absolute());
+    }
+
+    #[test]
+    fn clippy_target_dir_unresolvable_without_git_dir() {
+        assert!(resolve_clippy_target_dir(None, None, Path::new("/nonexistent-repo")).is_none());
+        assert!(
+            resolve_clippy_target_dir(
+                None,
+                Some(std::ffi::OsStr::new("")),
+                Path::new("/nonexistent-repo"),
+            )
+            .is_none()
+        );
+    }
+
+    fn run_output_child(mode: &str, timeout: Duration) -> Result<Output, String> {
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("failed to locate test executable: {error}"))?;
+        run_process_with_env(
+            &executable,
+            &["--exact".into(), CHILD_TEST.into(), "--nocapture".into()],
+            &std::env::temp_dir(),
+            timeout,
+            None,
+            &[(CHILD_MODE, mode)],
+        )
+    }
+
+    #[test]
+    fn unique_scratch_dirs_are_distinct() {
+        let base = std::env::temp_dir();
+        assert_ne!(unique_scratch_dir(&base), unique_scratch_dir(&base));
+    }
+
+    #[test]
+    fn scratch_lock_serializes_contenders() {
+        let dir = std::env::temp_dir().join(format!(
+            "guard-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        super::acquire_scratch_lock_with_timeout(&dir, Duration::from_secs(5)).unwrap();
+        // A second contender cannot take the lock while it is held.
+        assert!(super::acquire_scratch_lock_with_timeout(&dir, Duration::from_millis(50)).is_err());
+        let _ = std::fs::remove_file(dir.join(".guard-lock"));
+        // After release the lock is acquirable again.
+        super::acquire_scratch_lock_with_timeout(&dir, Duration::from_secs(5)).unwrap();
+        let _ = std::fs::remove_file(dir.join(".guard-lock"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

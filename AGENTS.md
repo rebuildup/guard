@@ -20,7 +20,7 @@ mise run validate:integration
 mise run validate:release
 ```
 
-`validate:fast` は開発中の高速入口、`validate:integration` は ticket integration gate、`validate:release` は release candidate gate である。詳細な適用条件は `quality/profile.yaml` に従う。
+`validate:fast` は開発中の高速入口、`validate:integration` は ticket integration gate、`validate:release` は release candidate gate である。詳細な適用条件は `quality-profile.yaml` に従う。
 
 ## Worktree lifecycle
 
@@ -66,4 +66,5 @@ Rust の `target/` を worktree 間で共有しない。詳細は `.agents/skill
 - 規約違反、規約読み込み失敗、必須検査の未実施を成功として報告しない
 - 実装前の責務・命名・影響範囲は `system-quality` と `code-naming` に従う
 - user へ返す判断は `engineering-decisions` の escalation 条件に限定する
+- PR 作成時は `--base` を明示し、作成後に base ref を read-back 検証する。ticket PR の base は active release branch であり、`main` 宛は release branch のみ許可する (`release-base-guard` required check)
 - v0.1.0 の製品スコープは [ADR-0006](docs/adr/ADR-0006-enforcement-scope.md) と [Issue #7](https://github.com/rebuildup/guard/issues/7) に従う。global Git hook は製品の対象とする。常駐プロセス、コミット時 network 通信、AI モデル依存は非対象とする。

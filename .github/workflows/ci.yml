@@ -36,3 +36,12 @@ jobs:
 
       - name: Run integration validation
         run: mise run validate:integration
+
+      # Dogfood the CI-equivalence path: the same `guard check` that the
+      # pre-commit hook runs, against the pinned common catalog. This is the
+      # check that covers --no-verify / API commits on managed environments.
+      - name: Check repository against the common rule catalog
+        shell: bash
+        run: |
+          curl -sSfL "https://github.com/rebuildup/aude-skills/archive/f3ea00bf562ec0719c3c2ec899666cf11aca1d8d.tar.gz" | tar -xz
+          "$(pwd)/target/debug/guard" check --rules "aude-skills-f3ea00bf562ec0719c3c2ec899666cf11aca1d8d/rules"

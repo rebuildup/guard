@@ -54,10 +54,84 @@ pub fn git_dir(cwd: &Path) -> Result<PathBuf, String> {
 
 /// Load the index snapshot for the repository containing `cwd`.
 pub fn load_snapshot(cwd: &Path) -> Result<IndexSnapshot, String> {
-    let root = git(cwd, &["rev-parse", "--show-toplevel"])?;
-    let root = root.trim_end().to_string();
-    let raw = git_bytes(cwd, &["ls-files", "--stage", "-z"])?;
-    parse_ls_files(&raw, root)
+    load_snapshot_and_git_dir(cwd).map(|(snapshot, _)| snapshot)
+}
+
+/// Git, not a filesystem heuristic, defines the effective repository layout.
+/// Include the index and object-store paths in the same invocation so moving
+/// subsequent Git operations to the worktree root cannot change their inputs.
+#[derive(Debug, PartialEq, Eq)]
+struct GitLayout {
+    root: String,
+    git_dir: PathBuf,
+    index: PathBuf,
+    common_dir: PathBuf,
+    objects: PathBuf,
+}
+
+fn resolve_layout(cwd: &Path) -> Result<GitLayout, String> {
+    let out = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-path",
+            "index",
+            "--git-common-dir",
+            "--git-path",
+            "objects",
+        ],
+    )?;
+    let lines: Vec<_> = out.lines().collect();
+    let [root, git_dir, index, common_dir, objects] = lines.as_slice() else {
+        return Err("git rev-parse returned an ambiguous repository layout".to_string());
+    };
+    if lines.iter().any(|path| !Path::new(*path).is_absolute()) {
+        return Err("git rev-parse returned a non-absolute repository layout".to_string());
+    }
+    Ok(GitLayout {
+        root: (*root).to_string(),
+        git_dir: PathBuf::from(*git_dir),
+        index: PathBuf::from(*index),
+        common_dir: PathBuf::from(*common_dir),
+        objects: PathBuf::from(*objects),
+    })
+}
+
+/// Worktree root and absolute git dir as reported by Git.
+pub fn repo_layout(cwd: &Path) -> Result<(String, PathBuf), String> {
+    let layout = resolve_layout(cwd)?;
+    Ok((layout.root, layout.git_dir))
+}
+
+/// Snapshot plus git dir. Later blob reads and materialization use the
+/// reported worktree root. Refuse an unusual layout if that root cannot
+/// reopen the same effective index and object store.
+pub fn load_snapshot_and_git_dir(cwd: &Path) -> Result<(IndexSnapshot, PathBuf), String> {
+    let layout = resolve_layout(cwd)?;
+    let root = Path::new(&layout.root);
+    let canonical = |path: &Path| {
+        path.canonicalize()
+            .map_err(|e| format!("cannot resolve {}: {e}", path.display()))
+    };
+    if canonical(cwd)? != canonical(root)? {
+        let reopened = resolve_layout(root)
+            .map_err(|e| format!("cannot reopen the resolved worktree root: {e}"))?;
+        if reopened != layout {
+            return Err(
+                "resolved worktree root changes the effective Git index or object store"
+                    .to_string(),
+            );
+        }
+    }
+    let raw = git_bytes(
+        root,
+        &["ls-files", "--stage", "-z", "--full-name", "--", ":/"],
+    )?;
+    let snapshot = parse_ls_files(&raw, layout.root)?;
+    Ok((snapshot, layout.git_dir))
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {

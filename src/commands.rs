@@ -133,6 +133,7 @@ pub fn run_contract(
     cmd.args(&contract.argv[1..])
         .current_dir(materialized)
         .stdin(std::process::Stdio::null());
+    configure_tool_env(&mut cmd, &program, materialized);
     if let Some(p) = path_env {
         cmd.env("PATH", p);
     }
@@ -253,6 +254,46 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Apply the sandbox environment every guard-spawned tool process receives.
+///
+/// `config_root` is the materialized index: version managers resolve
+/// toolchains from index content plus trusted machine-global configuration,
+/// never from the working tree or untracked files. Managers are also barred
+/// from installing or fetching at check time — a missing tool or toolchain
+/// fails closed instead of touching the network.
+pub fn configure_tool_env(cmd: &mut Command, program: &Path, config_root: &Path) {
+    // rustup proxies auto-install missing toolchains and components;
+    // `RUSTUP_AUTO_INSTALL=0` makes them fail closed instead.
+    cmd.env("RUSTUP_AUTO_INSTALL", "0");
+    if crate::adapters::identity::is_mise_shim(program) {
+        // mise discovers project config by walking up from MISE_CD; pointing
+        // it at the materialized index removes the working tree from
+        // discovery. Ancestors of the index itself (shared temp dirs) are
+        // guarded separately: `ExternalRunner` rejects execution when project
+        // markers exist there.
+        cmd.env("MISE_CD", config_root);
+        // The materialized index is the sanctioned config root: its content is
+        // exactly the staged Git index, so tool entries that require trust
+        // (e.g. non-scalar tool specs with backend options) must resolve.
+        // Trust is per config root path and the index path changes every
+        // run, so it is granted per-process rather than recorded globally.
+        // The ambient value is preserved by appending, not replacing.
+        let mut trusted = std::env::var_os("MISE_TRUSTED_CONFIG_PATHS")
+            .map(|v| std::env::split_paths(&v).collect::<Vec<_>>())
+            .unwrap_or_default();
+        trusted.push(config_root.to_path_buf());
+        if let Ok(joined) = std::env::join_paths(trusted) {
+            cmd.env("MISE_TRUSTED_CONFIG_PATHS", joined);
+        }
+        cmd.env("MISE_AUTO_INSTALL", "false");
+        cmd.env("MISE_EXEC_AUTO_INSTALL", "false");
+        cmd.env("MISE_TASK_RUN_AUTO_INSTALL", "false");
+        cmd.env("MISE_NOT_FOUND_AUTO_INSTALL", "false");
+        // An ambient config-file override would bypass index discovery.
+        cmd.env_remove("MISE_CONFIG_FILE");
+    }
 }
 
 /// Resolve an executable name on the given PATH (or the process PATH).

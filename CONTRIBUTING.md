@@ -44,7 +44,7 @@ ticket-class PR は acceptance criteria、current-SHA validation、blocking revi
 
 ## Validation
 
-変更内容に応じて `quality/profile.yaml` の entry point を使う。迷う場合は ticket integration gate を実行する。
+変更内容に応じて `quality-profile.yaml` の entry point を使う。迷う場合は ticket integration gate を実行する。
 
 ```sh
 mise run validate:fast

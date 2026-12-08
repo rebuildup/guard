@@ -43,6 +43,8 @@
 
 built-in checker は path・Git index metadata・最小限の file content marker のみを扱い、言語解析や lint rule を再実装しない。`granularity` は `file-local` / `directory-local` / `project-global` のいずれかで、その check の結果を完全に決定する最小 scope を宣言する。証明できない場合は `project-global` とする。
 
+両 engine 共通の optional field `requires` は check の適用条件を宣言する。index path への glob の配列で、少なくとも 1 件が index 上の path に一致する場合にのみ check が適用される (any-of)。空・省略時は常に適用される。stack 固有の check (例: JS package を必要とする knip、Cargo project を必要とする clippy) は対応する manifest や package 境界を `requires` で明示し、非対象 repository では tool を起動せず diagnostic も出さない。適用可否の変化 (manifest の追加・削除) は cache の再評価条件に含まれる。
+
 | checker | 責務 | config (v1) |
 | --- | --- | --- |
 | `path.token` | path の token (basename・directory 名を区切り文字と camelCase で分割した単位) に対する辞書規則 | `map`: `{ "denied-token": "canonical-token" }` の object。denied token が path に現れたら違反。`match`: `"basename"` (既定) または `"any-segment"`。 |
@@ -50,7 +52,7 @@ built-in checker は path・Git index metadata・最小限の file content marke
 | `path.hierarchy` | 親子 directory・leaf の token 関係 | `relation`: `"parent-child-shared-token"` (親 directory 名の token が子 entry の token と 1 つ以上一致する階層を拒否)。token 分割は既定規則 (区切り文字と camelCase) を使う。framework 規定名の除外は `exceptions` で行う。 |
 | `path.sibling` | 同一 directory 内の正規化名衝突 | `aliases`: `{ "variant": "canonical" }` の object (省略時は大小文字・区切り文字の正規化のみ)。同一 directory で正規化後に同名となる entry を拒否。 |
 | `path.placement` | 配置規則 | `rules`: `[{ "paths": [glob], "require_prefix": "..." または "forbid_tracked": true }]` の配列。`forbid_tracked` は index に存在すること自体を違反とする。 |
-| `tree.child-count` | directory の子数 | `child_count`: 整数。ある directory の子 entry 数がこの値と等しい場合に違反。`count_files` / `count_directories`: 既定 `true`。repository root 自体は評価対象外とする。単一 child directory の拒否は `child_count: 1`。 |
+| `tree.child-count` | directory の直下の子数 | `child_count`: 非負整数（等値で拒否）または `max_children`: 非負整数（上限超過で拒否）のどちらか一方。`count_files` / `count_directories`: 既定 `true`、両方 `false` は不可。`include_root`: 既定 `false`、`true` のとき root の scope path は `.`、違反 path は `./`。tracked leaf（symlink / gitlink を含む）は file として一度だけ数える。単一 child 拒否は `child_count: 1`、直下 file 10 件超過の拒否は `max_children: 10, count_files: true, count_directories: false`。上限判定または root 評価は cache の正当性のため `project-global` として実行する。 |
 | `tree.evidence` | 機械可読な証跡の要求 | `evidence`: 証跡を示す glob (例: 同一 directory の `*.status.json`)。`/` を含まない glob は同一 directory 内の basename に、含む glob は repo 相対 path に適用する。対象 path と同じ directory に証跡が存在しない場合を違反とする。frontmatter key 形式は v1 未対応。 |
 
 ### external check
@@ -70,9 +72,10 @@ external check は既存解析器へ委譲する。adapter は解析規則を実
 
 ### external check の実行契約
 
-- 入力は Git index の materialized snapshot (`git checkout-index`) であり、working tree の未 staging 内容・untracked file・`.git` は含まない。検査用の一時 directory で実行し、index と working tree を変更しない。
+- 入力は Git index の materialized snapshot (`git checkout-index`) であり、working tree の未 staging 内容・untracked file・`.git` は含まない。検査用の一時 directory で実行し、index と working tree を変更しない。materialization path は worktree ごとに安定 (`<temp>/guard-stable-<git-dir hash>`、`GUARD_STATE_DIR` で移動可能) であり、同一 worktree の連続 run で tool の path-keyed cache (cargo fingerprint 等) が再利用される。並行 run は lock file で直列化し、取得できない場合は一意の一時 directory へ fallback する (正しいが cache は cold)。
 - 同一 `adapter`・同一 `config`・同一 `adapter_version` の check は 1 回の process 起動にまとめる。規約ごとに 1 process とはしない。scope が index 上のどの path にも一致しない batch は tool を起動しない。
 - tool の version は run ごとに 1 回だけ probe し、`adapter_version` が指定された場合は報告 version への部分一致で検証する。不一致・tool 不在・timeout・出力 parse 失敗はすべて diagnostic であり、規約違反とは区別される。required 規約の check が実行できない場合は成功としない。
+- tool は materialized index (system temp 配下) を cwd として実行し、その directory が version manager の設定探索 root になる。`mise.toml`・`rust-toolchain.toml` などの project-local toolchain 設定は index content としてのみ解決され、working tree・unstaged・untracked の設定 file は tool から不可視である。machine-global の version manager 設定 (mise global config、rustup home 等) は引き続き有効である。version manager は cwd から filesystem root まで設定 file を遡って探索するため、materialized index の祖先 directory (system temp やその上位) に project 設定 marker (`mise.toml`・`Cargo.toml`・`rust-toolchain.toml`・`.git` 等) が存在する場合は tool 実行を fail closed で拒否する。この ancestor 状態は engine identity にも畳み込まれ、marker の出現・消失・変更時に conformance cache が正しく無効化される。commit 時の検査で version manager が tool の install・download・network fetch を行わないよう、mise 系 shim には auto-install を無効化する env (`MISE_AUTO_INSTALL` 等) を、rustup proxy には `RUSTUP_AUTO_INSTALL=0` を設定する。解決できない toolchain は install を試みず diagnostic となる。
 - `oxlint` は要求 rule を `-D` で強制し、repo 側 config で無効化できないようにする。`config` key は config file 全体の override として扱う。`biome` は要求 rule のみを `error` で有効化した生成 config を使う。`knip` は `issue_types` を `--include` に、`config` を knip config override に渡す。`ast-grep` は rule object 配列を YAML 化して `--inline-rules` に渡す (rule object は ast-grep の rule schema に従い、regex 指定は `regex` key を使う)。`clippy` は `cargo clippy --offline` で実行し、network による依存取得を行わない。依存が cache にない repository では diagnostic になる。
 - `command` adapter の登録は index で追跡される `.guard/commands.json` が正本である。`{"schema_version": 1, "commands": [{"id", "argv": [...], "outputs": [glob...], "timeout_seconds"?}]}`。argv は shell を介さない配列実行であり、規約ファイルは任意 command を指定できない。`outputs` に一致する file は実行後に index blob と byte 比較し、差分・未追跡の生成物は違反となる。contract は batch をまたいで 1 回だけ実行される。
 
@@ -87,6 +90,7 @@ external check は既存解析器へ委譲する。adapter は解析規則を実
 - `scope.include` / `exclude` は Git index 上の path に対する glob で評価する。glob は `*`・`**`・`?`・`[...]`・`{a,b}` の brace 展開をサポートし、OS 依存の path 表記差を吸収するため `/` 区切りに正規化して比較する。`*` と `?` は `/` を跨がず、`**` は任意の深さに一致する。
 - `exceptions` は `scope` 適用後の path に対して評価し、適用された違反を抑制する。例外自体も規約 file の一部として hash に含まれる。
 - 規約の判定入力には rule file の内容 hash、schema version、checker/adapter の identity と version、対象 index blob identity、関連設定 hash が含まれる (#11 の cache key)。
+- adapter の engine identity は次の順で決まる。解決した binary が version manager の shim/proxy (mise shims、rustup proxy) の場合は manager の機械固有状態 (install・toolchain・global config・選択 env) の複合 filesystem fingerprint、実体 binary の場合は binary 自身の fingerprint、判定不能な dispatcher の場合のみ `--version` probe を使う。mise 管理下の binary (shims・`installs/<plugin>/<version>/` 配下・`rust-proxies`) の場合、version dir 直下だけでなく `node_modules` 等に深く nest した実行 payload まで再帰的に stat する payload fingerprint を engine identity に畳み込み、同一 version 内での executable の in-place 書換えも cache を無効化する。payload walk はその binary を供給し得る plugin に scope され、rust backend の proxy は rustup 状態 fingerprint も併記する。読取り不能な状態は error kind として fingerprint に記録し、欠落・空 tree と区別する (fail closed)。project-local の toolchain 設定 (`mise.toml`・`rust-toolchain.toml`・`mise.lock`・`.tool-versions`・`.cargo/config.toml` 等) は index content であり、cache の設定 file 監視 glob で変更を検出する。fingerprint 経路では cache hit 時に外部 process を一切起動しない。manager 状態のいずれかが変化すれば identity が変わり安全に再検査される。すべての external identity には materialized index 祖先の ambient marker fingerprint が付随し、`command` adapter はこの ambient identity のみを持つ。
 - 規約の追加・変更・削除は次回のローカル検査から有効であり、CLI の再ビルドを要求しない。
 
 ## v0.1.0 catalog

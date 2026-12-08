@@ -138,10 +138,46 @@
       "enum": ["file-local", "directory-local", "project-global"],
       "description": "Smallest scope whose inputs fully determine this check's result. project-global is the safe default when independence cannot be proven."
     },
+    "requires": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Optional index-path globs (any-of). The check applies only when at least one listed glob matches at least one index path; use this to scope stack-specific checks to repositories that carry the required manifest or package boundary. Absent or empty means unconditionally applicable."
+    },
     "builtinCheck": {
       "type": "object",
       "additionalProperties": false,
       "required": ["engine", "checker", "granularity", "config"],
+      "allOf": [
+        {
+          "if": { "properties": { "checker": { "const": "tree.child-count" } } },
+          "then": {
+            "properties": {
+              "config": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "child_count": { "type": "integer", "minimum": 0 },
+                  "max_children": { "type": "integer", "minimum": 0 },
+                  "count_files": { "type": "boolean", "default": true },
+                  "count_directories": { "type": "boolean", "default": true },
+                  "include_root": { "type": "boolean", "default": false }
+                },
+                "oneOf": [
+                  { "required": ["child_count"] },
+                  { "required": ["max_children"] }
+                ],
+                "not": {
+                  "required": ["count_files", "count_directories"],
+                  "properties": {
+                    "count_files": { "const": false },
+                    "count_directories": { "const": false }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "engine": { "const": "builtin" },
         "checker": {
@@ -157,6 +193,7 @@
           "description": "Built-in checker identifier. Must be one of the checkers implemented by the running guard; unknown identifiers are load failures."
         },
         "granularity": { "$ref": "#/$defs/granularity" },
+        "requires": { "$ref": "#/$defs/requires" },
         "config": {
           "type": "object",
           "description": "Checker-specific parameters defined in docs/rule-file-contract.md. Unknown keys for the named checker are load failures."
@@ -179,6 +216,7 @@
           "description": "Optional version constraint for the adapter executable. Recorded in conformance evidence."
         },
         "granularity": { "$ref": "#/$defs/granularity" },
+        "requires": { "$ref": "#/$defs/requires" },
         "config": {
           "type": "object",
           "description": "Adapter-specific parameters. The set of supported rules, config keys, and report fields per adapter is defined in docs/rule-file-contract.md and enforced by the adapter."

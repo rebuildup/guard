@@ -14,8 +14,8 @@ description = "Run fast formatting, static analysis, and unit validation"
 run = [
   "cargo fmt --all -- --check",
   "shellcheck scripts/worktree/setup.sh scripts/worktree/teardown.sh",
-  "bun scripts/quality/vendored-skills-contract.mts",
-  "jactionlint .github/workflows/ci.yml",
+  "bun scripts/skills-contract.mts",
+  "jactionlint .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/base-guard.yml",
   "cargo clippy --locked --all-targets --all-features -- -D warnings",
   "cargo test --locked --all-targets --all-features",
 ]
@@ -25,8 +25,8 @@ description = "Run the ticket integration gate"
 run = [
   "cargo fmt --all -- --check",
   "shellcheck scripts/worktree/setup.sh scripts/worktree/teardown.sh",
-  "bun scripts/quality/vendored-skills-contract.mts",
-  "jactionlint .github/workflows/ci.yml",
+  "bun scripts/skills-contract.mts",
+  "jactionlint .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/base-guard.yml",
   "cargo clippy --locked --all-targets --all-features -- -D warnings",
   "cargo test --locked --all-targets --all-features",
   "cargo build --locked --all-targets --all-features",
@@ -37,8 +37,8 @@ description = "Run the release candidate gate"
 run = [
   "cargo fmt --all -- --check",
   "shellcheck scripts/worktree/setup.sh scripts/worktree/teardown.sh",
-  "bun scripts/quality/vendored-skills-contract.mts",
-  "jactionlint .github/workflows/ci.yml",
+  "bun scripts/skills-contract.mts",
+  "jactionlint .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/base-guard.yml",
   "cargo clippy --locked --all-targets --all-features -- -D warnings",
   "cargo test --locked --all-targets --all-features",
   "cargo build --locked --release --all-features",

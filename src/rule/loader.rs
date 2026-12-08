@@ -21,13 +21,57 @@ pub enum ResolvedCheck {
         checker: CheckerId,
         granularity: Granularity,
         params: BuiltinParams,
+        requires: Vec<String>,
     },
     External {
         adapter: AdapterId,
         adapter_version: Option<String>,
         granularity: Granularity,
         config: Value,
+        requires: Vec<String>,
     },
+}
+
+impl ResolvedCheck {
+    /// Index-path globs that must match at least one entry for this check to
+    /// apply. Empty means unconditionally applicable.
+    pub fn requires(&self) -> &[String] {
+        match self {
+            ResolvedCheck::Builtin { requires, .. } | ResolvedCheck::External { requires, .. } => {
+                requires
+            }
+        }
+    }
+}
+
+/// Compile `requires` globs into a single matcher. An empty list produces an
+/// empty matcher that matches nothing; callers treat empty `requires` as
+/// unconditionally applicable before consulting this.
+pub fn requires_matcher(requires: &[String]) -> Result<globset::GlobSet, String> {
+    let mut builder = globset::GlobSetBuilder::new();
+    for pattern in requires {
+        let glob = globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| format!("invalid requires glob `{pattern}`: {e}"))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("invalid requires glob set: {e}"))
+}
+
+/// Does `requires` match at least one of `paths`? Empty `requires` always
+/// applies. An invalid glob is an error so callers fail closed.
+pub fn requires_applies(
+    requires: &[String],
+    paths: impl Iterator<Item = impl AsRef<str>>,
+) -> Result<bool, String> {
+    if requires.is_empty() {
+        return Ok(true);
+    }
+    let set = requires_matcher(requires)?;
+    Ok(paths.into_iter().any(|p| set.is_match(p.as_ref())))
 }
 
 #[derive(Debug)]
@@ -169,6 +213,39 @@ pub fn load_catalog_with_registry(
     }
 }
 
+/// Verify each required root independently contributes at least its declared
+/// minimum number of rules. Uses the same load path as the real catalog, so
+/// unreadable roots, invalid files, and registry violations all fail here too.
+/// A root that exists but yields too few rules — an empty or partially
+/// synced catalog — is a failure even when other roots supply rules.
+pub fn verify_required_roots(
+    required: &[crate::config::RequiredRoot],
+    registry: Option<&CommandRegistry>,
+) -> Result<(), LoadError> {
+    let mut diagnostics = Vec::new();
+    for req in required {
+        match load_catalog_with_registry(std::slice::from_ref(&req.path), registry) {
+            Ok(cat) if cat.rules.len() >= req.min_rules => {}
+            Ok(cat) => diagnostics.push(format!(
+                "required rule root {}: contributed {} rule(s), expected at least {}",
+                req.path.display(),
+                cat.rules.len(),
+                req.min_rules
+            )),
+            Err(e) => diagnostics.extend(
+                e.diagnostics
+                    .iter()
+                    .map(|d| format!("required rule root {}: {d}", req.path.display())),
+            ),
+        }
+    }
+    if diagnostics.is_empty() {
+        Ok(())
+    } else {
+        Err(LoadError { diagnostics })
+    }
+}
+
 fn discover_rule_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -251,12 +328,23 @@ fn resolve_check(
             checker,
             granularity,
             config,
+            requires,
         } => {
             let params = parse_builtin_config(*checker, config)?;
+            requires_matcher(requires)?;
+            let effective_granularity = match &params {
+                BuiltinParams::ChildCount(cfg)
+                    if cfg.max_children.is_some() || cfg.include_root =>
+                {
+                    Granularity::ProjectGlobal
+                }
+                _ => *granularity,
+            };
             Ok(ResolvedCheck::Builtin {
                 checker: *checker,
-                granularity: *granularity,
+                granularity: effective_granularity,
                 params,
+                requires: requires.clone(),
             })
         }
         Check::External {
@@ -264,8 +352,10 @@ fn resolve_check(
             adapter_version,
             granularity,
             config,
+            requires,
         } => {
             validate_external_config(*adapter, config)?;
+            requires_matcher(requires)?;
             if *adapter == AdapterId::Command {
                 validate_command_contracts(config, registry)?;
             }
@@ -274,6 +364,7 @@ fn resolve_check(
                 adapter_version: adapter_version.clone(),
                 granularity: *granularity,
                 config: config.clone(),
+                requires: requires.clone(),
             })
         }
     }
@@ -344,9 +435,23 @@ fn parse_builtin_config(checker: CheckerId, value: &Value) -> Result<BuiltinPara
             }
             BuiltinParams::Placement(cfg)
         }
-        CheckerId::TreeChildCount => BuiltinParams::ChildCount(
-            serde_json::from_value::<ChildCountConfig>(value.clone()).map_err(err)?,
-        ),
+        CheckerId::TreeChildCount => {
+            let cfg: ChildCountConfig =
+                serde_json::from_value::<ChildCountConfig>(value.clone()).map_err(err)?;
+            if cfg.child_count.is_some() == cfg.max_children.is_some()
+                || value.get("child_count").is_some() != cfg.child_count.is_some()
+                || value.get("max_children").is_some() != cfg.max_children.is_some()
+            {
+                return Err(
+                    "tree.child-count requires exactly one of child_count and max_children"
+                        .to_string(),
+                );
+            }
+            if !cfg.count_files.unwrap_or(true) && !cfg.count_directories.unwrap_or(true) {
+                return Err("tree.child-count must count files or directories".to_string());
+            }
+            BuiltinParams::ChildCount(cfg)
+        }
         CheckerId::TreeEvidence => {
             let cfg: EvidenceConfig =
                 serde_json::from_value::<EvidenceConfig>(value.clone()).map_err(err)?;

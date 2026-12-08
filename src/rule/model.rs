@@ -79,6 +79,8 @@ pub enum Check {
         checker: CheckerId,
         granularity: Granularity,
         config: serde_json::Value,
+        #[serde(default)]
+        requires: Vec<String>,
     },
     External {
         adapter: AdapterId,
@@ -86,6 +88,8 @@ pub enum Check {
         adapter_version: Option<String>,
         granularity: Granularity,
         config: serde_json::Value,
+        #[serde(default)]
+        requires: Vec<String>,
     },
 }
 
@@ -226,11 +230,16 @@ pub struct PlacementRule {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChildCountConfig {
-    pub child_count: usize,
+    #[serde(default)]
+    pub child_count: Option<usize>,
+    #[serde(default)]
+    pub max_children: Option<usize>,
     #[serde(default)]
     pub count_files: Option<bool>,
     #[serde(default)]
     pub count_directories: Option<bool>,
+    #[serde(default)]
+    pub include_root: bool,
 }
 
 #[derive(Debug, Deserialize)]

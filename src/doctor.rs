@@ -88,14 +88,14 @@ fn hook_items(items: &mut Vec<Item>) {
         ),
         Err(e) => add(Level::Fail, format!("cannot read git config: {e}")),
     }
-    match hook::hook_file() {
-        Some(path) => {
-            if !path.exists() {
-                add(
-                    Level::Fail,
-                    format!("hook file missing: {}", path.display()),
-                );
-            } else {
+    match config::hooks_dir() {
+        Some(dir) => {
+            let mut missing = 0usize;
+            for path in hook::hook_files() {
+                if !path.exists() {
+                    missing += 1;
+                    continue;
+                }
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 if !text.contains(hook::MARKER) {
                     add(
@@ -105,25 +105,42 @@ fn hook_items(items: &mut Vec<Item>) {
                             path.display()
                         ),
                     );
-                } else {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let exec = std::fs::metadata(&path)
-                            .map(|m| m.permissions().mode() & 0o111 != 0)
-                            .unwrap_or(false);
-                        if !exec {
-                            add(Level::Fail, format!("{} is not executable", path.display()));
-                            return;
-                        }
-                    }
-                    add(Level::Ok, format!("hook file {}", path.display()));
+                    continue;
                 }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let exec = std::fs::metadata(&path)
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false);
+                    if !exec {
+                        add(Level::Fail, format!("{} is not executable", path.display()));
+                        continue;
+                    }
+                }
+            }
+            if missing > 0 {
+                add(
+                    Level::Fail,
+                    format!(
+                        "{missing} hook shim(s) missing under {}; run `guard setup` to repair",
+                        dir.display()
+                    ),
+                );
+            } else {
+                add(
+                    Level::Ok,
+                    format!(
+                        "{} hook shim(s) in {}",
+                        hook::HOOK_NAMES.len(),
+                        dir.display()
+                    ),
+                );
             }
         }
         None => add(
             Level::Fail,
-            "no guard config dir; cannot locate hook file".to_string(),
+            "no guard config dir; cannot locate hook files".to_string(),
         ),
     }
 }
@@ -166,13 +183,18 @@ fn repo_items(items: &mut Vec<Item>) {
                 Ok(None) => {}
                 Err(e) => add(Level::Warn, format!("cannot read repo hooksPath: {e}")),
             }
-            // A repo-local default hook still fires via the shim's chain.
+            // Repo-local default hooks still fire via each shim's chain.
             if let Ok(common) = git_common_dir(&cwd) {
-                let local = common.join("hooks").join(hook::HOOK_NAME);
-                if local.exists() {
+                let hooks = common.join("hooks");
+                let chained: Vec<String> = hook::HOOK_NAMES
+                    .iter()
+                    .filter(|n| hooks.join(n).exists())
+                    .map(|n| n.to_string())
+                    .collect();
+                if !chained.is_empty() {
                     add(
                         Level::Ok,
-                        format!("repo-local hook {} will be chained", local.display()),
+                        format!("repo-local hook(s) will be chained: {}", chained.join(", ")),
                     );
                 }
             }
@@ -234,6 +256,27 @@ fn rules_items(items: &mut Vec<Item>) {
                         format!("catalog: {} rule(s) loaded", cat.rules.len()),
                     ),
                     Err(e) => add(Level::Fail, format!("catalog load failed\n{e}")),
+                }
+                match config::required_rule_roots(&[]) {
+                    Ok(required) => {
+                        for req in &required {
+                            add(
+                                Level::Ok,
+                                format!(
+                                    "required root {} (min {} rule(s))",
+                                    req.path.display(),
+                                    req.min_rules
+                                ),
+                            );
+                        }
+                        if !required.is_empty()
+                            && let Err(e) =
+                                loader::verify_required_roots(&required, registry.as_ref())
+                        {
+                            add(Level::Fail, format!("required catalog check failed\n{e}"));
+                        }
+                    }
+                    Err(e) => add(Level::Fail, e),
                 }
             }
         }

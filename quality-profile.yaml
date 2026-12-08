@@ -49,7 +49,7 @@ verification_taxonomy:
     current_examples:
       - cargo test --locked --all-targets --all-features
       - cargo build --locked --all-targets --all-features
-      - bun scripts/quality/vendored-skills-contract.mts
+      - bun scripts/skills-contract.mts
       - jactionlint .github/workflows/ci.yml
   contract:
     meaning: rule schema, checker adapter inputs, and enforcement results remain compatible
@@ -114,6 +114,6 @@ failure_policy:
     - presenting mock-only checks as integration evidence
 
 current_limits:
-  - The inspection engine, rule schema, hook runner, state store, and external checker adapters are not implemented.
-  - The scaffold has no external Rust dependencies. Dependabot is configured for Cargo and GitHub Actions; Cargo advisory evaluation remains inactive until dependencies are introduced.
-  - Package or installer artifacts do not exist; release validation currently means compile-time release validation only.
+  - The rule catalog content is owned by rebuildup/aude-skills and adopted per repository; this repository does not duplicate it.
+  - Distribution artifacts are produced by .github/workflows/release.yml: workflow_dispatch yields candidate archives, and v* tags yield the GitHub Release consumed by the mise github backend. The formal v0.1.0 release awaits explicit approval.
+  - End-to-end mise install verification against a published release is recorded as a separate post-release stage (Issue #23).

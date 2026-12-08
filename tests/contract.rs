@@ -16,6 +16,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// Tests that mutate process-wide version-manager env vars must not run
+/// concurrently; the guard is held for the whole test body.
+#[cfg(unix)]
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Fixture {
     root: PathBuf,
     rules: PathBuf,
@@ -28,6 +38,8 @@ impl Fixture {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         git(&root, &["init", "-q"]);
+        fs::create_dir_all(root.join(".test-hooks")).unwrap();
+        git(&root, &["config", "core.hooksPath", ".test-hooks"]);
         git(&root, &["config", "user.email", "test@example.com"]);
         git(&root, &["config", "user.name", "test"]);
         let rules = root.join("rules-src");
@@ -94,6 +106,21 @@ impl Fixture {
         path: Option<OsString>,
         use_cache: bool,
     ) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+        let (v, d, _) = self.run_inner(path, use_cache, None);
+        (v, d)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn run_inner(
+        &self,
+        path: Option<OsString>,
+        use_cache: bool,
+        scratch_root: Option<PathBuf>,
+    ) -> (
+        Vec<checks::Violation>,
+        Vec<checks::CheckDiagnostic>,
+        std::collections::BTreeSet<guard::checks::baseline::BaselineEntry>,
+    ) {
         let snapshot = index::load_snapshot(&self.root).unwrap();
         let repo_root = snapshot.root.clone();
         let registry = commands::load_registry(&snapshot, Path::new(&repo_root))
@@ -105,6 +132,9 @@ impl Fixture {
         let mut runner = ExternalRunner::new(&snapshot, Some(registry));
         if let Some(p) = path {
             runner = runner.with_path_env(p);
+        }
+        if let Some(r) = scratch_root {
+            runner = runner.with_scratch_root(r);
         }
         if use_cache {
             let git_dir = index::git_dir(&self.root).unwrap();
@@ -825,6 +855,42 @@ fn command_contracts_empty_is_valid_without_registry() {
     assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
 }
 
+#[test]
+fn external_check_fails_closed_when_scratch_ancestor_has_project_marker() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg = registry_json(r#"{"id":"noop","argv":["git","--version"],"outputs":[]}"#);
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["noop"]}"#,
+    );
+    // A clean cached run establishes a conforming entry.
+    let (v, d, _) = f.run_inner(None, true, None);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+
+    // A project marker in a shared ancestor of the scratch dir would leak
+    // into upward config discovery; execution must fail closed even though
+    // the index and engine state are unchanged (cache must not mask it).
+    let polluted = std::env::temp_dir().join(format!(
+        "guard-polluted-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&polluted);
+    fs::create_dir_all(&polluted).unwrap();
+    fs::write(polluted.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let (v, d, _) = f.run_inner(None, true, Some(polluted.clone()));
+    let _ = fs::remove_dir_all(&polluted);
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("not isolated"), "{}", d[0].message);
+    assert!(d[0].message.contains("Cargo.toml"), "{}", d[0].message);
+}
+
 // ---------- real tool integration (skipped when the tool is absent) ----------
 
 /// A tool counts as available only if it resolves on PATH *and* answers a
@@ -1202,4 +1268,934 @@ fn cache_file_local_external_skips_unrelated_changes() {
         3,
         "adapter config change must relaunch"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn cache_tool_replacement_forces_recheck() {
+    let f = Fixture::new();
+    let (count, path, bin) = setup_clean_oxlint(&f);
+    assert!(f.check_cached_with_path(path.clone()).1.is_empty());
+    assert_eq!(count_lines(&count), 1);
+    // A second identical run is a cache hit: no relaunch.
+    f.check_cached_with_path(path.clone());
+    assert_eq!(count_lines(&count), 1);
+
+    // Replace the tool binary in place: the filesystem fingerprint must
+    // change even though PATH resolution and the version string do not.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let body = CLEAN_OXLINT_STUB.replace("__COUNT__", &count.display().to_string());
+    fs::write(
+        bin.join("oxlint"),
+        format!("#!/bin/sh\n{body}\n// upgraded\n"),
+    )
+    .unwrap();
+    f.check_cached_with_path(path);
+    assert_eq!(
+        count_lines(&count),
+        2,
+        "tool binary replacement must invalidate the cache"
+    );
+}
+// ---------- check applicability (`requires`) ----------
+
+#[test]
+#[cfg(unix)]
+fn requires_gates_external_check_until_manifest_appears() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let count = f.root.join("count.txt");
+    let body = CLEAN_OXLINT_STUB.replace("__COUNT__", &count.display().to_string());
+    let bin = stub_tool(&f, "oxlint", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/req.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "file-local", "requires": ["package.json"], "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let path = path_with(&bin);
+    // No package.json in the index: the check does not apply — the tool is
+    // never launched and no diagnostic is produced.
+    let (v, d) = f.check_cached_with_path(path.clone());
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+    assert_eq!(count_lines(&count), 0, "inapplicable check must not launch");
+    // Manifest appears: applicability flips and the checker runs.
+    f.stage("package.json", "{}");
+    let (v, d) = f.check_cached_with_path(path);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+    assert_eq!(count_lines(&count), 1, "manifest addition must re-evaluate");
+}
+
+#[test]
+fn requires_gates_builtin_check() {
+    let f = Fixture::new();
+    // path.token would flag the `tmp` segment in tmp/a.md, but requires keeps
+    // the check inapplicable until a manifest exists.
+    f.stage("tmp/a.md", "x");
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    fs::write(
+        f.rules.join("naming/tok.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.token", "granularity": "file-local", "requires": ["package.json"], "config": {"map": {"tmp": "temporary marker"}, "match": "any-segment"}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_with_path(None);
+    assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
+    f.stage("package.json", "{}");
+    let (v, _) = f.check_with_path(None);
+    assert_eq!(v.len(), 1, "applicable check must flag the token");
+}
+
+#[test]
+fn invalid_requires_glob_fails_catalog_load() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/bad.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "requires": ["[unclosed"], "config": {"rules": []}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let snapshot = index::load_snapshot(&f.root).unwrap();
+    let registry = commands::load_registry(&snapshot, Path::new(&snapshot.root))
+        .unwrap()
+        .unwrap_or_default();
+    let err = loader::load_catalog_with_registry(std::slice::from_ref(&f.rules), Some(&registry))
+        .unwrap_err();
+    assert!(err.to_string().contains("requires"), "{err}");
+}
+
+// ---------- clippy memberless workspace skip (#61) ----------
+
+/// A `Cargo.toml` declaring a virtual workspace with zero members gives
+/// clippy nothing to lint. `cargo metadata --no-deps` reports
+/// `packages: []`; the adapter must skip instead of reporting cargo's
+/// "contains no package" failure as a required diagnostic.
+#[test]
+#[cfg(unix)]
+fn clippy_skips_memberless_workspace() {
+    let f = Fixture::new();
+    f.stage("Cargo.toml", "[workspace]\n# members = [\"crates/*\"]\n");
+    f.stage("src/main.rs", "fn main() {}\n");
+
+    // Stub cargo: `metadata` reports an empty workspace, `--version`
+    // probes succeed, and any real clippy run is logged and fails.
+    let log = f.root.join("cargo.log");
+    let body = format!(
+        r#"echo "$*" >> "{log}"
+if [ "$1" = "metadata" ]; then
+  echo '{{"packages":[],"workspace_members":[],"workspace_default_members":[],"resolve":null,"target_directory":"/tmp/t","build_directory":"/tmp/t","version":1,"workspace_root":"/x","metadata":null}}'
+  exit 0
+fi
+if [ "$2" = "--version" ]; then echo "cargo 1.0.0"; exit 0; fi
+exit 1"#,
+        log = log.display()
+    );
+    let bin = stub_tool(&f, "cargo", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/rs.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.rs"]},
+  "checks": [{"engine": "external", "adapter": "clippy", "granularity": "project-global", "requires": ["**/Cargo.toml"], "config": {"lints": ["clippy::all"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+
+    let (v, d) = f.check_cached_with_path(path_with(&bin));
+    assert!(v.is_empty(), "violations: {v:?}");
+    assert!(d.is_empty(), "diagnostics: {d:?}");
+    let log_text = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !log_text.lines().any(|l| l.starts_with("clippy --offline")),
+        "clippy must not run on a memberless workspace: {log_text}"
+    );
+}
+
+/// Repositories whose Cargo workspace lives below the index root
+/// (`rust/`, `tools/` …) must still be linted: the adapter discovers
+/// workspace roots via `cargo metadata` and re-anchors workspace-relative
+/// finding paths to index-relative ones (issue #69).
+#[test]
+#[cfg(unix)]
+fn clippy_lints_nested_workspace_and_anchors_paths() {
+    let f = Fixture::new();
+    f.stage("rust/Cargo.toml", "[workspace]\nmembers = [\"member\"]\n");
+    f.stage(
+        "rust/member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
+    );
+    f.stage("rust/member/src/lib.rs", "pub fn f() {}\n");
+
+    let log = f.root.join("cargo.log");
+    // `metadata` resolves the workspace root as the manifest dir's parent
+    // when the dir is a member, else the dir itself; `clippy` reports one
+    // lint on a workspace-relative path.
+    let body = format!(
+        r#"echo "$*" >> "{log}"
+if [ "$1" = "metadata" ]; then
+  case "$PWD" in
+    */member) ROOT=$(dirname "$PWD") ;;
+    *) ROOT="$PWD" ;;
+  esac
+  printf '{{"packages":[{{"name":"member"}}],"workspace_root":"%s"}}\n' "$ROOT"
+  exit 0
+fi
+if [ "$1" = "clippy" ]; then
+  printf '%s\n' '{{"reason":"compiler-message","message":{{"code":{{"code":"clippy::all"}},"level":"warning","message":"lint hit","spans":[{{"file_name":"member/src/lib.rs"}}]}}}}'
+  exit 0
+fi
+if [ "$2" = "--version" ]; then echo "cargo 1.0.0"; exit 0; fi
+exit 1"#,
+        log = log.display()
+    );
+    let bin = stub_tool(&f, "cargo", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/rs.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["rust/**/*.rs"]},
+  "checks": [{"engine": "external", "adapter": "clippy", "granularity": "project-global", "requires": ["**/Cargo.toml"], "config": {"lints": ["clippy::all"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+
+    let (v, d) = f.check_cached_with_path(path_with(&bin));
+    assert!(d.is_empty(), "diagnostics: {d:?}");
+    assert_eq!(v.len(), 1, "violations: {v:?}");
+    assert!(
+        v[0].path.contains("rust/member/src/lib.rs")
+            || v[0].message.contains("rust/member/src/lib.rs"),
+        "finding must be re-anchored to the index-relative path: {v:?}"
+    );
+    let log_text = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        log_text
+            .lines()
+            .any(|l| l.starts_with("clippy --offline") && l.contains("--manifest-path")),
+        "clippy must run per discovered workspace: {log_text}"
+    );
+}
+
+// ---------- dispatcher-managed engine identity (#24) ----------
+
+/// A full cache hit must launch zero external processes even when tools are
+/// resolved through version-manager shims/proxies (mise, rustup). Identity
+/// comes from a composite filesystem fingerprint of the manager state, so a
+/// steady-state run performs no `--version` probes and no check executions.
+#[test]
+#[cfg(unix)]
+fn cache_hit_with_dispatcher_shims_launches_nothing() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    f.stage("src/main.rs", "fn main() {}");
+    f.stage(
+        "Cargo.toml",
+        "[package]\nname = \"t\"\nversion = \"0.0.0\"\n",
+    );
+
+    // Fake mise installation: shims/oxlint + installs/<plugin>/<version>.
+    let mise_data = f.root.join("mise-data");
+    let shims = mise_data.join("shims");
+    let version_dir = mise_data.join("installs").join("npm-oxlint").join("9.9.9");
+    fs::create_dir_all(&shims).unwrap();
+    fs::create_dir_all(&version_dir).unwrap();
+    let count = f.root.join("launches.txt");
+    let counter = count.display().to_string();
+    let shim_body = format!(
+        "COUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\nif [ \"$1\" = \"--version\" ]; then echo \"Version: 9.9.9\"; exit 0; fi\ncat <<'JSON'\n{{\"diagnostics\":[],\"number_of_files\":0,\"number_of_rules\":0,\"threads_count\":1,\"start_time\":0}}\nJSON\nexit 0\n"
+    );
+    let oxlint = shims.join("oxlint");
+    fs::write(&oxlint, format!("#!/bin/sh\n{shim_body}")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&oxlint, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Fake rustup installation: cargo_home/bin/cargo proxy + toolchain bins.
+    let cargo_home = f.root.join("cargo-home");
+    let rustup_home = f.root.join("rustup-home");
+    let proxy_bin = cargo_home.join("bin");
+    let tc_bin = rustup_home.join("toolchains").join("test-tc").join("bin");
+    fs::create_dir_all(&proxy_bin).unwrap();
+    fs::create_dir_all(&tc_bin).unwrap();
+    fs::write(
+        rustup_home.join("settings.toml"),
+        "default_toolchain = \"test-tc\"\n",
+    )
+    .unwrap();
+    fs::write(tc_bin.join("cargo"), "fake-cargo").unwrap();
+    fs::write(tc_bin.join("clippy-driver"), "fake-clippy").unwrap();
+    let cargo_body = format!(
+        "COUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\nif [ \"$1\" = \"metadata\" ]; then printf '{{\"packages\":[{{\"name\":\"t\"}}],\"workspace_root\":\"%s\"}}\\n' \"$PWD\"; exit 0; fi\nif [ \"$2\" = \"--version\" ] || [ \"$3\" = \"--version\" ]; then echo \"cargo 1.0.0\"; exit 0; fi\nexit 0\n"
+    );
+    let cargo = proxy_bin.join("cargo");
+    fs::write(&cargo, format!("#!/bin/sh\n{cargo_body}")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Point the version managers at the fake installations. These variables
+    // are read only by the engine-identity code, and the fake roots are
+    // unique to this fixture, so parallel tests cannot observe a collision.
+    unsafe {
+        std::env::set_var("MISE_DATA_DIR", &mise_data);
+        std::env::set_var("CARGO_HOME", &cargo_home);
+        std::env::set_var("RUSTUP_HOME", &rustup_home);
+    }
+
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/js.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.ts"]},
+  "checks": [{"engine": "external", "adapter": "oxlint", "granularity": "project-global", "config": {"rules": ["eslint/no-debugger"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        f.rules.join("lint/rs.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.rs"]},
+  "checks": [{"engine": "external", "adapter": "clippy", "granularity": "project-global", "config": {"lints": ["clippy::all"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+
+    // PATH resolves oxlint through the mise shim dir and cargo through the
+    // rustup proxy dir; real PATH remains as fallback.
+    let path = std::env::join_paths([shims.clone(), proxy_bin.clone()].into_iter().chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+
+    // Cold run: both dispatcher checks execute once each.
+    let (_v, d) = f.check_cached_with_path(path.clone());
+    assert!(d.is_empty(), "diagnostics: {d:?}");
+    let cold_launches = count_lines(&count);
+    assert!(cold_launches > 0, "cold run should launch the tools");
+
+    // Warm run: composite fingerprints identify the engines without any
+    // process launch — no probes, no check executions.
+    let (_v, d) = f.check_cached_with_path(path);
+    assert!(d.is_empty(), "diagnostics: {d:?}");
+    assert_eq!(
+        count_lines(&count),
+        cold_launches,
+        "cache hit through mise/rustup dispatchers must launch zero processes"
+    );
+
+    unsafe {
+        std::env::remove_var("MISE_DATA_DIR");
+        std::env::remove_var("CARGO_HOME");
+        std::env::remove_var("RUSTUP_HOME");
+    }
+}
+
+// ---------- index-snapshot toolchain resolution (#41) ----------
+//
+// Tools execute inside the materialized index, so version managers must
+// resolve toolchains from *index content* plus machine-global configuration.
+// Working-tree, unstaged, and untracked config files are never inputs, and
+// managers may not install or fetch at check time.
+
+/// Stub `oxlint` shim that mimics mise resolution against `MISE_CD`: it
+/// fails unless the sandbox env is present, proves the cwd is the
+/// materialized index (no working-tree files visible), and echoes the
+/// version pinned by the config it finds there.
+#[cfg(unix)]
+fn mise_shim_script(counter: &Path, version_key: &str) -> String {
+    let count = counter.display().to_string();
+    format!(
+        r#"COUNT={count}
+mkdir -p "$(dirname "$COUNT")"
+echo x >> "$COUNT"
+[ "${{MISE_AUTO_INSTALL:-}}" = "false" ] || {{ echo "MISE_AUTO_INSTALL not disabled" >&2; exit 97; }}
+[ "${{MISE_EXEC_AUTO_INSTALL:-}}" = "false" ] || {{ echo "MISE_EXEC_AUTO_INSTALL not disabled" >&2; exit 97; }}
+[ "${{RUSTUP_AUTO_INSTALL:-}}" = "0" ] || {{ echo "RUSTUP_AUTO_INSTALL not disabled" >&2; exit 97; }}
+[ -n "${{MISE_CD:-}}" ] || {{ echo "MISE_CD unset" >&2; exit 98; }}
+[ "$(cd "$MISE_CD" && pwd -P)" = "$(pwd -P)" ] || {{ echo "cwd $(pwd -P) != MISE_CD $MISE_CD" >&2; exit 95; }}
+[ ! -e "$PWD/wt-only.txt" ] || {{ echo "cwd exposes working-tree file" >&2; exit 96; }}
+# The materialized index is the sanctioned config root: guard must mark it
+# trusted per-process so index tool entries that require trust resolve.
+case ":${{MISE_TRUSTED_CONFIG_PATHS:-}}:" in *":$MISE_CD:"*) ;; *) echo "MISE_CD missing from MISE_TRUSTED_CONFIG_PATHS" >&2; exit 94;; esac
+CFG="$MISE_CD/mise.toml"
+[ -f "$CFG" ] || {{ echo "No version is set for shim" >&2; exit 1; }}
+VER=$(sed -n 's/.*{version_key} = "\([^"]*\)".*/\1/p' "$CFG" | head -1)
+[ -n "$VER" ] || {{ echo "no pin for {version_key}" >&2; exit 1; }}
+if [ "$1" = "--version" ]; then echo "Version: $VER"; exit 0; fi
+cat <<'JSON'
+{{"diagnostics":[],"number_of_files":0,"number_of_rules":0,"threads_count":1,"start_time":0}}
+JSON
+exit 0
+"#,
+        count = count,
+        version_key = version_key
+    )
+}
+
+#[cfg(unix)]
+fn oxlint_rule(adapter_version: &str) -> String {
+    format!(
+        r#"{{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {{"include": ["src/**/*.ts"]}},
+  "checks": [{{"engine": "external", "adapter": "oxlint", "adapter_version": "{adapter_version}", "granularity": "project-global", "config": {{"rules": ["eslint/no-debugger"]}}}}],
+  "examples": {{"valid": [], "invalid": []}},
+  "message": "{{path}}: violation"
+}}"#
+    )
+}
+
+#[cfg(unix)]
+fn shim_fixture(f: &Fixture, version_key: &str) -> (PathBuf, OsString) {
+    let mise_data = f.root.join("mise-data");
+    let shims = mise_data.join("shims");
+    fs::create_dir_all(&shims).unwrap();
+    let count = f.root.join("launches.txt");
+    let oxlint = shims.join("oxlint");
+    fs::write(
+        &oxlint,
+        format!("#!/bin/sh\n{}", mise_shim_script(&count, version_key)),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&oxlint, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    unsafe {
+        std::env::set_var("MISE_DATA_DIR", &mise_data);
+    }
+    let path = std::env::join_paths([shims].into_iter().chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    (count, path)
+}
+
+#[cfg(unix)]
+fn violation_keys(v: &[checks::Violation]) -> Vec<(String, String, String)> {
+    v.iter()
+        .map(|x| (x.rule_id.clone(), x.path.clone(), x.condition.clone()))
+        .collect()
+}
+
+/// The staged `mise.toml` is the only project config the shim may see:
+/// an unstaged edit and an untracked file must not change the resolved
+/// tool, and the sandbox env must bar installs and pin the config root.
+#[test]
+#[cfg(unix)]
+fn index_snapshot_config_drives_mise_resolution() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    // Staged pin is 9.9.9; the working tree then diverges without staging.
+    f.stage("mise.toml", "[tools]\noxlint = \"9.9.9\"\n");
+    fs::write(f.root.join("mise.toml"), "[tools]\noxlint = \"8.8.8\"\n").unwrap();
+    fs::write(f.root.join("wt-only.txt"), "untracked").unwrap();
+
+    let (count, path) = shim_fixture(&f, "oxlint");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(f.rules.join("lint/js.json"), oxlint_rule("9.9.9")).unwrap();
+
+    // Full run: the staged pin resolves; the unstaged 8.8.8 is invisible.
+    let (v1, d1) = f.check_with_path(Some(path.clone()));
+    assert!(d1.is_empty(), "diagnostics: {d1:?}");
+    assert!(count_lines(&count) > 0, "tool should have executed");
+
+    // Incremental run on the same index: identical tool identity and
+    // violation set as the full run.
+    let (v2, d2) = f.check_cached_with_path(path);
+    assert!(d2.is_empty(), "diagnostics: {d2:?}");
+    assert_eq!(violation_keys(&v1), violation_keys(&v2));
+
+    unsafe {
+        std::env::remove_var("MISE_DATA_DIR");
+    }
+}
+
+/// An untracked `mise.toml` is not part of the index and must not be
+/// adopted; removing a staged config falls back the same way. Both fail
+/// closed rather than silently using whatever the working tree contains.
+#[test]
+#[cfg(unix)]
+fn untracked_and_unstaged_mise_config_fail_closed() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    // mise.toml exists only in the working tree — never staged.
+    fs::write(f.root.join("mise.toml"), "[tools]\noxlint = \"9.9.9\"\n").unwrap();
+
+    let (_count, path) = shim_fixture(&f, "oxlint");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(f.rules.join("lint/js.json"), oxlint_rule("9.9.9")).unwrap();
+
+    let (_v, d) = f.check_with_path(Some(path));
+    assert!(
+        d.iter().any(|x| x.message.contains("external check")),
+        "untracked mise.toml must not be adopted, expected fail-closed diagnostic: {d:?}"
+    );
+
+    // Now stage it, verify resolution works, then unstage: the working
+    // tree file remains but the index no longer carries the pin.
+    f.stage("mise.toml", "[tools]\noxlint = \"9.9.9\"\n");
+    let (_count2, path2) = shim_fixture(&f, "oxlint");
+    let (_v, d) = f.check_with_path(Some(path2.clone()));
+    assert!(d.is_empty(), "staged pin should resolve: {d:?}");
+
+    f.unstage("mise.toml");
+    let (_v, d) = f.check_with_path(Some(path2));
+    assert!(
+        d.iter().any(|x| x.message.contains("external check")),
+        "unstaged config must not be adopted after removal from index: {d:?}"
+    );
+
+    unsafe {
+        std::env::remove_var("MISE_DATA_DIR");
+    }
+}
+
+/// A nested `mise.toml` applies only below its own directory: tool
+/// resolution at the repository root must keep using the root config.
+#[test]
+#[cfg(unix)]
+fn nested_mise_config_does_not_leak_to_root() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    f.stage("mise.toml", "[tools]\noxlint = \"9.9.9\"\n");
+    f.stage("sub/mise.toml", "[tools]\noxlint = \"7.7.7\"\n");
+
+    let (_count, path) = shim_fixture(&f, "oxlint");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(f.rules.join("lint/js.json"), oxlint_rule("9.9.9")).unwrap();
+
+    let (_v, d) = f.check_with_path(Some(path));
+    assert!(
+        d.is_empty(),
+        "nested pin must not override the root resolution: {d:?}"
+    );
+
+    unsafe {
+        std::env::remove_var("MISE_DATA_DIR");
+    }
+}
+
+/// rustup proxies resolve `rust-toolchain.toml` from the process cwd —
+/// the materialized index — so the staged channel drives the probe and
+/// the check, while `RUSTUP_AUTO_INSTALL=0` bars toolchain downloads.
+#[test]
+#[cfg(unix)]
+fn index_snapshot_rust_toolchain_drives_clippy() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    f.stage("src/main.rs", "fn main() {}");
+    f.stage(
+        "Cargo.toml",
+        "[package]\nname = \"t\"\nversion = \"0.0.0\"\n",
+    );
+    f.stage(
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"nightly-test\"\n",
+    );
+    // Working tree diverges without staging; an untracked marker proves
+    // the cwd is the index, not the repository.
+    fs::write(
+        f.root.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"stable\"\n",
+    )
+    .unwrap();
+    fs::write(f.root.join("wt-only.txt"), "untracked").unwrap();
+
+    let cargo_home = f.root.join("cargo-home");
+    let rustup_home = f.root.join("rustup-home");
+    let proxy_bin = cargo_home.join("bin");
+    fs::create_dir_all(&proxy_bin).unwrap();
+    fs::create_dir_all(rustup_home.join("toolchains")).unwrap();
+    fs::write(
+        rustup_home.join("settings.toml"),
+        "default_toolchain = \"test-tc\"\n",
+    )
+    .unwrap();
+    let count = f.root.join("launches.txt");
+    let counter = count.display().to_string();
+    let cargo = proxy_bin.join("cargo");
+    fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\nCOUNT={counter}\nmkdir -p \"$(dirname \"$COUNT\")\"\necho x >> \"$COUNT\"\n[ \"${{RUSTUP_AUTO_INSTALL:-}}\" = \"0\" ] || {{ echo \"RUSTUP_AUTO_INSTALL not disabled\" >&2; exit 97; }}\n[ ! -e \"$PWD/wt-only.txt\" ] || {{ echo \"cwd exposes working tree\" >&2; exit 96; }}\nif [ \"$1\" = \"metadata\" ]; then printf '{{\"packages\":[{{\"name\":\"t\"}}],\"workspace_root\":\"%s\"}}\\n' \"$PWD\"; exit 0; fi\n[ -f rust-toolchain.toml ] || {{ echo \"no toolchain file in cwd\" >&2; exit 1; }}\nCH=$(sed -n 's/.*channel = \"\\([^\"]*\\)\".*/\\1/p' rust-toolchain.toml | head -1)\nif [ \"$2\" = \"--version\" ]; then echo \"cargo 1.0.0 ($CH)\"; exit 0; fi\nexit 0\n"
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    unsafe {
+        std::env::set_var("CARGO_HOME", &cargo_home);
+        std::env::set_var("RUSTUP_HOME", &rustup_home);
+    }
+
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/rs.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.rs"]},
+  "checks": [{"engine": "external", "adapter": "clippy", "adapter_version": "nightly-test", "granularity": "project-global", "config": {"lints": ["clippy::all"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let path = std::env::join_paths([proxy_bin].into_iter().chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+
+    let (_v, d) = f.check_with_path(Some(path));
+    assert!(
+        d.is_empty(),
+        "staged rust-toolchain channel must drive clippy resolution: {d:?}"
+    );
+    assert!(count_lines(&count) > 0, "tool should have executed");
+
+    unsafe {
+        std::env::remove_var("CARGO_HOME");
+        std::env::remove_var("RUSTUP_HOME");
+    }
+}
+
+#[test]
+fn snapshot_from_subdirectory_contains_the_entire_index() {
+    let f = Fixture::new();
+    f.stage("top.txt", "top");
+    f.stage("sub/a.txt", "nested");
+    let root = index::load_snapshot(&f.root).unwrap();
+    let sub = index::load_snapshot(&f.root.join("sub")).unwrap();
+    assert_eq!(root.root, sub.root);
+    assert_eq!(root.entries, sub.entries);
+    assert_eq!(sub.paths(), vec!["sub/a.txt", "top.txt"]);
+}
+
+#[test]
+fn snapshot_inside_git_metadata_is_rejected() {
+    let f = Fixture::new();
+    assert!(index::load_snapshot(&f.root.join(".git")).is_err());
+}
+
+#[test]
+fn core_worktree_is_resolved_by_git_and_foreign_root_is_rejected() {
+    let f = Fixture::new();
+    let other = Fixture::new();
+    f.stage("a.txt", "from original index");
+    other.stage("b.txt", "from foreign index");
+    git(
+        &f.root,
+        &["config", "core.worktree", other.root.to_str().unwrap()],
+    );
+    let (root, git_dir) = index::repo_layout(&f.root).unwrap();
+    assert_eq!(
+        Path::new(&root).canonicalize().unwrap(),
+        other.root.canonicalize().unwrap()
+    );
+    assert_eq!(
+        git_dir.canonicalize().unwrap(),
+        f.root.join(".git").canonicalize().unwrap()
+    );
+    // Subsequent blob access from the reported root would otherwise read
+    // the foreign repository. Reject rather than certify the wrong index.
+    assert!(index::load_snapshot(&f.root).is_err());
+}
+
+#[test]
+fn core_worktree_with_matching_gitdir_is_supported() {
+    let f = Fixture::new();
+    f.stage("a.txt", "indexed");
+    let actual = f.root.join("actual");
+    fs::create_dir_all(&actual).unwrap();
+    fs::write(actual.join(".git"), "gitdir: ../.git\n").unwrap();
+    git(
+        &f.root,
+        &["config", "core.worktree", actual.to_str().unwrap()],
+    );
+    let (snapshot, git_dir) = index::load_snapshot_and_git_dir(&f.root).unwrap();
+    assert_eq!(
+        Path::new(&snapshot.root).canonicalize().unwrap(),
+        actual.canonicalize().unwrap()
+    );
+    assert_eq!(
+        git_dir.canonicalize().unwrap(),
+        f.root.join(".git").canonicalize().unwrap()
+    );
+    assert_eq!(snapshot.paths(), vec!["a.txt"]);
+}
+
+fn child_limit_rule(config: &str, include: &str) -> String {
+    format!(
+        r#"{{
+  "schema_version": 1, "title": "Child limit", "summary": "Reject excess direct children",
+  "scope": {{"include": [{include}]}},
+  "checks": [{{"engine": "builtin", "checker": "tree.child-count", "granularity": "project-global", "config": {config}}}],
+  "examples": {{"valid": [], "invalid": []}},
+  "message": "{{path}}: too many files", "required": true
+}}"#
+    )
+}
+
+#[test]
+fn child_limit_counts_only_immediate_staged_files() {
+    let f = Fixture::new();
+    f.write_rule(
+        "structure/file-limit.json",
+        &child_limit_rule(
+            r#"{"max_children":2,"count_files":true,"count_directories":false}"#,
+            r#""**""#,
+        ),
+    );
+    f.stage("src/a.ts", "a");
+    f.stage("src/b.ts", "b");
+    f.stage("src/nested/a.ts", "a");
+    f.stage("src/nested/b.ts", "b");
+    fs::write(f.root.join("src/untracked.ts"), "untracked").unwrap();
+    assert!(f.check_cached().0.is_empty());
+    f.stage("src/c.ts", "c");
+    let (violations, diagnostics) = f.check_cached();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].path, "src/");
+    assert_eq!(
+        violations[0].condition,
+        "directory has 3 direct files; maximum is 2"
+    );
+    let (full, _) = f.check();
+    assert_eq!(full[0].condition, violations[0].condition);
+    f.unstage("src/c.ts");
+    assert!(f.check_cached().0.is_empty());
+}
+
+#[test]
+fn child_limit_root_is_opt_in_and_rule_edits_invalidate_cache() {
+    let f = Fixture::new();
+    f.stage("a.txt", "a");
+    f.stage("b.txt", "b");
+    let path = "structure/root-limit.json";
+    f.write_rule(
+        path,
+        &child_limit_rule(
+            r#"{"max_children":1,"count_files":true,"count_directories":false}"#,
+            r#""**""#,
+        ),
+    );
+    assert!(f.check_cached().0.is_empty());
+    f.write_rule(
+        path,
+        &child_limit_rule(
+            r#"{"max_children":1,"count_files":true,"count_directories":false,"include_root":true}"#,
+            r#"".""#,
+        ),
+    );
+    let (v, d) = f.check_cached();
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "./");
+    f.write_rule(
+        path,
+        &child_limit_rule(
+            r#"{"max_children":2,"count_files":true,"count_directories":false,"include_root":true}"#,
+            r#"".""#,
+        ),
+    );
+    assert!(f.check_cached().0.is_empty());
+}
+
+#[test]
+fn child_limit_move_rechecks_both_directories() {
+    let f = Fixture::new();
+    f.write_rule(
+        "structure/file-limit.json",
+        &child_limit_rule(
+            r#"{"max_children":2,"count_files":true,"count_directories":false}"#,
+            r#""**""#,
+        ),
+    );
+    f.stage("src/a.ts", "a");
+    f.stage("src/b.ts", "b");
+    f.stage("other/c.ts", "c");
+    assert!(f.check_cached().0.is_empty());
+    f.rename_index("other/c.ts", "src/c.ts");
+    assert_eq!(f.check_cached().0.len(), 1);
+    f.rename_index("src/c.ts", "other/c.ts");
+    assert!(f.check_cached().0.is_empty());
+}
+
+#[test]
+fn invalid_child_limit_config_fails_loading() {
+    let f = Fixture::new();
+    for config in [
+        r#"{}"#,
+        r#"{"child_count":1,"max_children":10}"#,
+        r#"{"max_children":-1}"#,
+        r#"{"max_children":null}"#,
+        r#"{"max_children":10,"count_files":false,"count_directories":false}"#,
+    ] {
+        f.write_rule(
+            "structure/invalid.json",
+            &child_limit_rule(config, r#""**""#),
+        );
+        assert!(
+            loader::load_catalog(std::slice::from_ref(&f.rules)).is_err(),
+            "{config}"
+        );
+    }
+}
+
+// ---------- Issue #63: .guard/baseline.json accepted-findings baseline ----------
+
+/// Stage a `.guard/baseline.json` suppressing the OXLINT_STUB finding
+/// (`src/a.ts`, `eslint/no-debugger`, "no debugger") under `lint/one`.
+#[cfg(unix)]
+fn stage_stub_baseline(f: &Fixture) {
+    f.stage(
+        ".guard/baseline.json",
+        r#"{"version":1,"findings":[{"rule":"lint/one","path":"src/a.ts","code":"eslint/no-debugger","message":"no debugger"}]}"#,
+    );
+}
+
+#[cfg(unix)]
+fn oxlint_fixture() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    write_ext_rule(
+        &f,
+        "lint",
+        "one.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    let bin = stub_tool(&f, "oxlint", OXLINT_STUB);
+    (f, bin)
+}
+
+#[test]
+#[cfg(unix)]
+fn baseline_suppresses_matching_finding() {
+    let (f, bin) = oxlint_fixture();
+    let (v, _) = f.check_with_path(Some(path_with(&bin)));
+    assert_eq!(v.len(), 1, "{v:?}");
+    stage_stub_baseline(&f);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+#[cfg(unix)]
+fn baseline_does_not_suppress_different_finding() {
+    let (f, bin) = oxlint_fixture();
+    // Same path and code but a different message: not the accepted finding.
+    f.stage(
+        ".guard/baseline.json",
+        r#"{"version":1,"findings":[{"rule":"lint/one","path":"src/a.ts","code":"eslint/no-debugger","message":"something else"}]}"#,
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+#[cfg(unix)]
+fn baseline_is_per_rule() {
+    let (f, bin) = oxlint_fixture();
+    // A second rule with identical adapter+config shares the batch; the
+    // baseline only names lint/one, so lint/two still violates.
+    write_ext_rule(
+        &f,
+        "lint",
+        "two.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    stage_stub_baseline(&f);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].rule_id, "lint/two");
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+#[cfg(unix)]
+fn malformed_baseline_fails_closed() {
+    let (f, bin) = oxlint_fixture();
+    f.stage(".guard/baseline.json", "{not json");
+    let (v, d, _) = f.run_inner(Some(path_with(&bin)), false, None);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(
+        d.iter()
+            .any(|x| x.rule_id == "guard/baseline" && x.required),
+        "{d:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn baseline_candidates_include_suppressed_findings() {
+    let (f, bin) = oxlint_fixture();
+    stage_stub_baseline(&f);
+    let (_, _, candidates) = f.run_inner(Some(path_with(&bin)), false, None);
+    assert!(
+        candidates.iter().any(|e| e.rule == "lint/one"
+            && e.path.as_deref() == Some("src/a.ts")
+            && e.code == "eslint/no-debugger"
+            && e.message == "no debugger"),
+        "{candidates:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn shrinking_baseline_resurfaces_findings_through_cache() {
+    let (f, bin) = oxlint_fixture();
+    stage_stub_baseline(&f);
+    let path = path_with(&bin);
+    let (v, d) = f.check_cached_with_path(path.clone());
+    assert!(v.is_empty(), "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
+    // Remove the baseline entry: the still-present finding must violate
+    // again, proving the baseline file invalidated the conformance cache.
+    f.stage(".guard/baseline.json", r#"{"version":1,"findings":[]}"#);
+    let (v, d) = f.check_cached_with_path(path);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
 }

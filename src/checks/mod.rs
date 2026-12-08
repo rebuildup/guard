@@ -4,6 +4,7 @@
 //! only the index snapshot (paths, modes, blob ids) — never working-tree
 //! content — and never reimplement language analysis.
 
+pub mod baseline;
 mod child_count;
 mod evidence;
 mod hierarchy;
@@ -91,14 +92,23 @@ impl<'a> RuleContext<'a> {
 /// When `cache` is provided, rules whose observable inputs are unchanged
 /// since their last clean verification are skipped entirely; only rules that
 /// ran clean this run (or were reused) keep a conforming cache entry.
+/// Returns `(violations, diagnostics, baseline_candidates)`. The third
+/// element lists every external finding that mapped to a rule — including
+/// ones suppressed by `.guard/baseline.json` — so `check --emit-baseline`
+/// can (re)generate the baseline without losing still-present entries.
 pub fn run_catalog(
     catalog: &[LoadedRule],
     snapshot: &IndexSnapshot,
     runner: &mut crate::adapters::ExternalRunner,
     cache: Option<&mut crate::cache::ConformanceCache>,
-) -> (Vec<Violation>, Vec<CheckDiagnostic>) {
+) -> (
+    Vec<Violation>,
+    Vec<CheckDiagnostic>,
+    std::collections::BTreeSet<baseline::BaselineEntry>,
+) {
     let mut violations = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut baseline_candidates = std::collections::BTreeSet::new();
     let mut contexts: Vec<RuleContext> = Vec::new();
 
     for rule in catalog {
@@ -112,6 +122,48 @@ pub fn run_catalog(
         }
     }
 
+    // Per-check applicability: a check whose `requires` globs match no index
+    // path does not apply to this repository (e.g. knip without a JS package
+    // manifest). Inapplicable checks never launch tools and never produce
+    // diagnostics; the cache re-evaluates a rule when applicability flips.
+    let index_paths: Vec<&str> = snapshot.entries.iter().map(|e| e.path.as_str()).collect();
+    let mut applicability: Vec<Vec<bool>> = Vec::with_capacity(contexts.len());
+    for ctx in &contexts {
+        let mut row = Vec::with_capacity(ctx.rule.checks.len());
+        for check in &ctx.rule.checks {
+            match crate::rule::loader::requires_applies(
+                check.requires(),
+                index_paths.iter().copied(),
+            ) {
+                Ok(applies) => row.push(applies),
+                Err(e) => {
+                    diagnostics.push(CheckDiagnostic {
+                        rule_id: ctx.rule.id.clone(),
+                        message: format!("rule setup failed: {e}"),
+                        required: ctx.rule.file.required,
+                    });
+                    row.push(false);
+                }
+            }
+        }
+        applicability.push(row);
+    }
+
+    // Repo baseline (`.guard/baseline.json`): accepted external findings.
+    // A malformed file fails closed — diagnostic plus an empty baseline, so
+    // nothing is silently accepted.
+    let baseline = match baseline::Baseline::load(snapshot) {
+        Ok(b) => b,
+        Err(e) => {
+            diagnostics.push(CheckDiagnostic {
+                rule_id: "guard/baseline".to_string(),
+                message: e,
+                required: true,
+            });
+            baseline::Baseline::default()
+        }
+    };
+
     // Conformance cache: fingerprint the index, probe engine versions once,
     // and decide per rule whether anything it can observe has changed.
     let signature = cache
@@ -120,23 +172,30 @@ pub fn run_catalog(
     let (current_hash, current_map) = signature.unwrap_or_default();
     let mut probed_versions = std::collections::BTreeMap::new();
     if cache.is_some() {
-        // Probe only adapters used by rules whose scope matches at least one
-        // index path — the same predicate that gates batch execution. A rule
-        // with no targets cannot run, and when its scope later matches the
-        // version-map mismatch forces re-evaluation.
-        let adapters: std::collections::BTreeSet<crate::rule::model::AdapterId> = contexts
-            .iter()
-            .filter(|ctx| snapshot.entries.iter().any(|e| ctx.scope.matches(&e.path)))
-            .flat_map(|ctx| ctx.rule.checks.iter())
-            .filter_map(|c| match c {
-                crate::rule::loader::ResolvedCheck::External { adapter, .. } => Some(*adapter),
-                _ => None,
-            })
-            .collect();
-        probed_versions = runner.probe_versions(&adapters);
+        // Probe only adapters used by applicable checks of rules whose scope
+        // matches at least one index path — the same predicates that gate
+        // batch execution.
+        let mut adapters = std::collections::BTreeSet::new();
+        for (i, ctx) in contexts.iter().enumerate() {
+            if !snapshot.entries.iter().any(|e| ctx.scope.matches(&e.path))
+                || !applicability[i].iter().any(|a| *a)
+            {
+                continue;
+            }
+            for (ki, c) in ctx.rule.checks.iter().enumerate() {
+                if !applicability[i][ki] {
+                    continue;
+                }
+                if let crate::rule::loader::ResolvedCheck::External { adapter, .. } = c {
+                    adapters.insert(*adapter);
+                }
+            }
+        }
+        probed_versions = runner.engine_identities(&adapters);
     }
     let rule_versions = |rule: &LoadedRule| -> std::collections::BTreeMap<String, String> {
-        rule.checks
+        let mut versions: std::collections::BTreeMap<String, String> = rule
+            .checks
             .iter()
             .filter_map(|c| match c {
                 crate::rule::loader::ResolvedCheck::External { adapter, .. } => probed_versions
@@ -144,7 +203,22 @@ pub fn run_catalog(
                     .map(|v| (adapter.as_str().to_string(), v.clone())),
                 _ => None,
             })
-            .collect()
+            .collect();
+        // The baseline suppresses external findings, so its blob identity is
+        // an observable input: editing it must re-evaluate external rules
+        // even when no scope-matching path changed.
+        if versions.values().next().is_some()
+            || rule
+                .checks
+                .iter()
+                .any(|c| matches!(c, crate::rule::loader::ResolvedCheck::External { .. }))
+        {
+            versions.insert(
+                "__baseline__".to_string(),
+                baseline.revision.clone().unwrap_or_else(|| "none".into()),
+            );
+        }
+        versions
     };
     let needed: std::collections::BTreeSet<&str> = match cache.as_deref() {
         Some(c) => contexts
@@ -163,12 +237,16 @@ pub fn run_catalog(
         None => contexts.iter().map(|ctx| ctx.rule.id.as_str()).collect(),
     };
 
-    // Builtin checks run per rule, skipping rules the cache proved clean.
-    for ctx in &contexts {
+    // Builtin checks run per rule, skipping rules the cache proved clean and
+    // checks whose `requires` do not match the index.
+    for (i, ctx) in contexts.iter().enumerate() {
         if !needed.contains(ctx.rule.id.as_str()) {
             continue;
         }
-        for check in &ctx.rule.checks {
+        for (ki, check) in ctx.rule.checks.iter().enumerate() {
+            if !applicability[i][ki] {
+                continue;
+            }
             if let crate::rule::loader::ResolvedCheck::Builtin {
                 checker, params, ..
             } = check
@@ -181,12 +259,20 @@ pub fn run_catalog(
     }
 
     // Batch identical external checks and run each batch once. Only rules
-    // that need evaluation contribute checks to the batches.
-    let needed_rules: Vec<&LoadedRule> = catalog
-        .iter()
-        .filter(|r| needed.contains(r.id.as_str()))
-        .collect();
-    let batches = crate::adapters::plan_batches(&needed_rules);
+    // that need evaluation contribute checks to the batches, and only their
+    // applicable checks.
+    let mut applicable_checks: Vec<(&LoadedRule, &crate::rule::loader::ResolvedCheck)> = Vec::new();
+    for (i, ctx) in contexts.iter().enumerate() {
+        if !needed.contains(ctx.rule.id.as_str()) {
+            continue;
+        }
+        for (ki, c) in ctx.rule.checks.iter().enumerate() {
+            if applicability[i][ki] {
+                applicable_checks.push((ctx.rule, c));
+            }
+        }
+    }
+    let batches = crate::adapters::plan_batches(applicable_checks);
     for (adapter, members) in batches {
         // Skip the tool entirely when no member rule's scope matches any index
         // path: an inapplicable check must not launch the tool.
@@ -229,6 +315,16 @@ pub fn run_catalog(
                             None => rule.granularity() == Granularity::ProjectGlobal,
                         };
                         if !applies {
+                            continue;
+                        }
+                        let entry = baseline::BaselineEntry {
+                            rule: rule.id.clone(),
+                            path: f.path.clone(),
+                            code: f.code.clone(),
+                            message: f.message.clone(),
+                        };
+                        baseline_candidates.insert(entry.clone());
+                        if baseline.contains(&entry) {
                             continue;
                         }
                         let path = f.path.clone().unwrap_or_else(|| "(project)".into());
@@ -287,7 +383,7 @@ pub fn run_catalog(
             });
         }
     }
-    (violations, diagnostics)
+    (violations, diagnostics, baseline_candidates)
 }
 
 fn run_builtin(

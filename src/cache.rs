@@ -132,6 +132,7 @@ impl ConformanceCache {
                     checker,
                     granularity,
                     params,
+                    requires,
                 } => {
                     h.update(b"builtin\0");
                     h.update(checker.as_str().as_bytes());
@@ -139,6 +140,12 @@ impl ConformanceCache {
                     h.update(format!("{granularity:?}").as_bytes());
                     h.update(b"\0");
                     h.update(format!("{params:?}").as_bytes());
+                    h.update(b"\0");
+                    h.update(
+                        serde_json::to_string(requires)
+                            .unwrap_or_default()
+                            .as_bytes(),
+                    );
                     h.update(b"\n");
                 }
                 crate::rule::loader::ResolvedCheck::External {
@@ -146,6 +153,7 @@ impl ConformanceCache {
                     adapter_version,
                     granularity,
                     config,
+                    requires,
                 } => {
                     h.update(b"external\0");
                     h.update(adapter.as_str().as_bytes());
@@ -155,6 +163,12 @@ impl ConformanceCache {
                     h.update(format!("{granularity:?}").as_bytes());
                     h.update(b"\0");
                     h.update(serde_json::to_string(config).unwrap_or_default().as_bytes());
+                    h.update(b"\0");
+                    h.update(
+                        serde_json::to_string(requires)
+                            .unwrap_or_default()
+                            .as_bytes(),
+                    );
                     h.update(b"\n");
                 }
             }
@@ -188,6 +202,9 @@ impl ConformanceCache {
         };
         if old == current {
             return false; // identical index: nothing can have changed
+        }
+        if requires_applicability_changed(rule, old, current) {
+            return true;
         }
         match rule.granularity() {
             Granularity::ProjectGlobal => true,
@@ -285,6 +302,29 @@ impl ConformanceCache {
     }
 }
 
+/// `requires` applicability is an observable input: a manifest appearing or
+/// disappearing flips whether a check applies, regardless of scope
+/// granularity. Compares the per-check applicability vector between the
+/// cached and current index; an uncompilable glob fails closed.
+fn requires_applicability_changed(rule: &LoadedRule, old: &IndexMap, new: &IndexMap) -> bool {
+    let signature = |map: &IndexMap| -> Option<String> {
+        let mut s = String::with_capacity(rule.checks.len());
+        for check in &rule.checks {
+            let applies = crate::rule::loader::requires_applies(
+                check.requires(),
+                map.keys().map(String::as_str),
+            )
+            .ok()?;
+            s.push(if applies { '1' } else { '0' });
+        }
+        Some(s)
+    };
+    match (signature(old), signature(new)) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    }
+}
+
 /// Paths that changed between two index maps: added, removed, or with a
 /// different blob/mode. Returns repo-relative paths (union of both sides).
 fn changed_paths(old: &IndexMap, new: &IndexMap) -> Vec<String> {
@@ -365,6 +405,26 @@ fn directory_local_affected(
 /// Tool configuration files that live outside a rule's scope but change the
 /// analyzer's verdict. A change to any of them re-evaluates rules using that
 /// adapter regardless of granularity.
+/// Repo-root version-manager config files. Tool resolution runs inside the
+/// materialized index, so only root-level files apply; nested configs affect
+/// processes under their own directory and are not inputs to project-wide
+/// checks.
+const MISE_CONFIG_PATHS: &[&str] = &[
+    "mise.toml",
+    ".mise.toml",
+    ".config/mise.toml",
+    ".config/mise/config.toml",
+    ".tool-versions",
+    "mise.lock",
+];
+
+const RUSTUP_CONFIG_PATHS: &[&str] = &[
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    ".cargo/config.toml",
+    ".cargo/config",
+];
+
 fn adapter_config_globs(adapter: AdapterId) -> &'static [&'static str] {
     match adapter {
         AdapterId::Oxlint => &[
@@ -411,16 +471,36 @@ fn adapter_configs_changed(rule: &LoadedRule, old: &IndexMap, new: &IndexMap) ->
         return false;
     }
     let changed = changed_paths(old, new);
-    for adapter in adapters {
-        for pat in adapter_config_globs(adapter) {
+    // `.guard/baseline.json` suppresses external findings, so it is an input
+    // to every external check regardless of the rule's file scope.
+    if changed
+        .iter()
+        .any(|p| p == crate::checks::baseline::BASELINE_PATH)
+    {
+        return true;
+    }
+    let any_match = |pats: &[&str]| {
+        pats.iter().any(|pat| {
             let glob = globset::GlobBuilder::new(pat)
                 .literal_separator(true)
                 .build()
                 .expect("adapter config glob is a constant");
             let m = glob.compile_matcher();
-            if changed.iter().any(|p| m.is_match(p)) {
-                return true;
-            }
+            changed.iter().any(|p| m.is_match(p))
+        })
+    };
+    for adapter in adapters {
+        if any_match(adapter_config_globs(adapter)) {
+            return true;
+        }
+        // mise config can steer any dispatcher-resolved tool, including a
+        // mise-managed Rust toolchain behind the cargo proxy or a shim
+        // invoked by a command contract; rustup config only affects clippy.
+        if any_match(MISE_CONFIG_PATHS) {
+            return true;
+        }
+        if adapter == AdapterId::Clippy && any_match(RUSTUP_CONFIG_PATHS) {
+            return true;
         }
     }
     false

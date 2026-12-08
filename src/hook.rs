@@ -1,14 +1,17 @@
-//! Global pre-commit hook installation (`guard setup` / `guard setup --uninstall`).
+//! Global hook installation (`guard setup` / `guard setup --uninstall`).
 //!
-//! Guard installs a single shim into the user-level hooks directory and points
-//! the *global* `core.hooksPath` at it. Git gives repo-local `core.hooksPath`
-//! precedence, so repositories that manage their own hooks (Husky etc.) simply
-//! bypass guard — `guard doctor` reports that as "not applied" rather than
-//! fighting the local configuration.
+//! Guard installs shim scripts into the user-level hooks directory — one per
+//! Git hook name — and points the *global* `core.hooksPath` at it. Git gives
+//! repo-local `core.hooksPath` precedence, so repositories that manage their
+//! own hooks (Husky etc.) simply bypass guard — `guard doctor` reports that
+//! as "not applied" rather than fighting the local configuration.
 //!
-//! The shim chains the repository's default-location hook
-//! (`<common-git-dir>/hooks/pre-commit`) before running `guard check`, so an
-//! existing local hook keeps working and its failure still fails the commit.
+//! Because `core.hooksPath` replaces hook lookup for *every* hook name, not
+//! just `pre-commit`, the shim set covers the full client-side hook list.
+//! Each shim chains the repository's default-location hook
+//! (`<common-git-dir>/hooks/<name>`) with its original arguments, stdin, cwd,
+//! and exit status preserved, so an existing local hook keeps working for
+//! every hook type. Only `pre-commit` additionally runs `guard check`.
 //! `git commit --no-verify`, repo-local overrides, and plumbing/API commits
 //! cannot be blocked by any client hook; the same `guard check` runs in CI.
 //!
@@ -19,37 +22,83 @@ use crate::config;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Hook file name installed into the hooks directory.
-pub const HOOK_NAME: &str = "pre-commit";
+/// Hook names Git may invoke in a worktree or local bare repository. Server
+/// side hooks are included because a globally-set `core.hooksPath` also
+/// shadows them in local bare repositories.
+pub const HOOK_NAMES: &[&str] = &[
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+    "reference-transaction",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "push-to-checkout",
+];
+
+/// The only hook that runs `guard check`; all others only chain.
+pub const ENFORCING_HOOK: &str = "pre-commit";
 
 /// Marker comment inside the generated shim, used to recognize our file.
-pub const MARKER: &str = "guard global pre-commit hook";
+pub const MARKER: &str = "guard global hook shim";
 
-/// POSIX sh shim executed by Git for every commit in repos without a
-/// repo-local `core.hooksPath` override.
+/// POSIX sh shim executed by Git for every hook event in repos without a
+/// repo-local `core.hooksPath` override. The hook name is derived from the
+/// invoked file name so one script body serves every hook.
 pub fn hook_script() -> &'static str {
     r#"#!/bin/sh
-# guard global pre-commit hook (installed by `guard setup`).
-# Chains the repository's default-location hook, then checks the index.
+# guard global hook shim (installed by `guard setup`).
+# Chains the repository's default-location hook, preserving its arguments,
+# stdin, working directory, and exit status. Only pre-commit runs `guard check`.
 
-GUARD_BIN="${GUARD_BIN:-guard}"
-command -v "$GUARD_BIN" >/dev/null 2>&1 || {
-    echo "guard: hook is installed but '$GUARD_BIN' is not on PATH." >&2
-    echo "guard: fix PATH, run 'guard doctor', or remove it with 'guard setup --uninstall'." >&2
-    exit 1
-}
+# Pure shell expansion: must not depend on external tools being on PATH.
+# Git for Windows may pass $0 with backslash separators, so strip both.
+hook_name="${0##*/}"
+hook_name="${hook_name##*\\}"
 
 # The repository's own hook at the default location is shadowed by the global
 # core.hooksPath; run it first so existing hook behavior is preserved. Skip it
 # if it resolves to this very file (defensive: never recurse).
 common_dir="$(git rev-parse --git-common-dir 2>/dev/null)" || common_dir=""
+local_hook=""
+if [ -n "$common_dir" ]; then
+    local_hook="$common_dir/hooks/$hook_name"
+fi
 local_status=0
-if [ -n "$common_dir" ] && [ -x "$common_dir/hooks/pre-commit" ] && ! [ "$common_dir/hooks/pre-commit" -ef "$0" ]; then
-    "$common_dir/hooks/pre-commit" "$@" || local_status=$?
+if [ -n "$local_hook" ] && [ -x "$local_hook" ] && ! [ "$local_hook" -ef "$0" ]; then
+    "$local_hook" "$@" || local_status=$?
 fi
 
 guard_status=0
-"$GUARD_BIN" check || guard_status=$?
+if [ "$hook_name" = "pre-commit" ]; then
+    GUARD_BIN="${GUARD_BIN:-guard}"
+    command -v "$GUARD_BIN" >/dev/null 2>&1 || {
+        echo "guard: hook is installed but '$GUARD_BIN' is not on PATH." >&2
+        echo "guard: fix PATH, run 'guard doctor', or remove it with 'guard setup --uninstall'." >&2
+        exit 1
+    }
+    GUARD_INVOCATION_SOURCE=pre-commit-hook "$GUARD_BIN" check || guard_status=$?
+fi
 
 if [ "$local_status" -ne 0 ]; then
     exit "$local_status"
@@ -58,9 +107,17 @@ exit "$guard_status"
 "#
 }
 
-/// Path of the installed hook file, when the config dir is known.
+/// Paths of the installed hook files, when the config dir is known.
+pub fn hook_files() -> Vec<PathBuf> {
+    match config::hooks_dir() {
+        Some(dir) => HOOK_NAMES.iter().map(|n| dir.join(n)).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Path of the enforcing (pre-commit) hook file.
 pub fn hook_file() -> Option<PathBuf> {
-    config::hooks_dir().map(|d| d.join(HOOK_NAME))
+    config::hooks_dir().map(|d| d.join(ENFORCING_HOOK))
 }
 
 /// Run `git config` and return stdout; `Ok(None)` when the key is unset.
@@ -103,7 +160,21 @@ fn git_config_set(key: &str, value: &Path, global: bool) -> Result<(), String> {
     if global {
         cmd.arg("--global");
     }
-    cmd.args([key, &value.to_string_lossy()]);
+    // Git for Windows cannot spawn hooks via Rust's canonicalized verbatim
+    // paths (\\\\?\\C:\\...). Persist a normal Git-compatible path instead.
+    let path = value.to_string_lossy();
+    #[cfg(windows)]
+    let path = {
+        let path = path.as_ref();
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            format!("//{}", unc.replace('\\', "/"))
+        } else {
+            path.strip_prefix(r"\\?\")
+                .unwrap_or(path)
+                .replace('\\', "/")
+        }
+    };
+    cmd.args([key, path.as_ref()]);
     let out = cmd
         .output()
         .map_err(|e| format!("failed to run git config: {e}"))?;
@@ -181,16 +252,22 @@ pub fn setup() -> Result<Vec<String>, String> {
     }
 
     let mut actions = Vec::new();
-    let hook = hooks_dir.join(HOOK_NAME);
-    std::fs::write(&hook, hook_script())
-        .map_err(|e| format!("cannot write {}: {e}", hook.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("cannot mark {} executable: {e}", hook.display()))?;
+    for name in HOOK_NAMES {
+        let hook = hooks_dir.join(name);
+        std::fs::write(&hook, hook_script())
+            .map_err(|e| format!("cannot write {}: {e}", hook.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("cannot mark {} executable: {e}", hook.display()))?;
+        }
     }
-    actions.push(format!("installed hook {}", hook.display()));
+    actions.push(format!(
+        "installed {} hook shim(s) in {}",
+        HOOK_NAMES.len(),
+        hooks_dir.display()
+    ));
 
     // Ensure the default layout exists so first-run `guard check` has roots.
     if let Some(dir) = config::config_dir() {
@@ -234,19 +311,32 @@ pub fn uninstall() -> Result<Vec<String>, String> {
         )),
         None => actions.push("global core.hooksPath was not set".to_string()),
     }
-    if let Some(hook) = hook_file() {
-        if hook.exists() {
+    for hook in hook_files() {
+        if !hook.exists() {
+            continue;
+        }
+        // Only remove files that are actually guard shims; a foreign file
+        // that happens to share a hook name is left untouched.
+        let is_ours = std::fs::read_to_string(&hook)
+            .map(|t| t.contains(MARKER))
+            .unwrap_or(false);
+        if is_ours {
             std::fs::remove_file(&hook)
                 .map_err(|e| format!("cannot remove {}: {e}", hook.display()))?;
             actions.push(format!("removed {}", hook.display()));
+        } else {
+            actions.push(format!(
+                "left {} untouched (not a guard shim)",
+                hook.display()
+            ));
         }
-        if let Some(dir) = hook.parent()
-            && std::fs::read_dir(dir)
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(false)
-        {
-            let _ = std::fs::remove_dir(dir);
-        }
+    }
+    if let Some(dir) = config::hooks_dir()
+        && std::fs::read_dir(&dir)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false)
+    {
+        let _ = std::fs::remove_dir(&dir);
     }
     Ok(actions)
 }
