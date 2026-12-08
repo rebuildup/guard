@@ -385,6 +385,12 @@ pub fn run_ast_grep(
 /// (issue #59). The caller guarantees the dir is machine-local and
 /// worktree-scoped; cargo fingerprints keep toolchain/manifest changes
 /// correct inside it.
+///
+/// A workspace manifest with zero members has no Rust targets to lint;
+/// `cargo metadata --no-deps` reports `packages: []` and the check skips
+/// instead of surfacing cargo's "contains no package" failure as a
+/// diagnostic (issue #61). A probe that cannot run falls through to clippy
+/// so genuine execution failures stay fail-closed.
 pub fn run_clippy(
     binary: &Path,
     config: &Value,
@@ -394,6 +400,9 @@ pub fn run_clippy(
     target_dir: Option<&Path>,
 ) -> Result<Vec<Finding>, String> {
     let lints = string_list(config, "lints")?;
+    if cargo_workspace_has_no_packages(binary, index_dir, timeout, path_env) {
+        return Ok(Vec::new());
+    }
     let mut args: Vec<String> = vec![
         "clippy".into(),
         "--offline".into(),
@@ -467,6 +476,43 @@ pub fn run_clippy(
         }
     }
     Ok(findings)
+}
+
+/// `cargo metadata --no-deps` probe: `true` only when cargo successfully
+/// reports a workspace with zero packages. Any probe failure returns
+/// `false` so the caller still runs clippy and preserves fail-closed
+/// diagnostics for genuinely uninspectable repositories.
+fn cargo_workspace_has_no_packages(
+    binary: &Path,
+    index_dir: &Path,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    let out = match run_process(
+        binary,
+        &[
+            "metadata".into(),
+            "--no-deps".into(),
+            "--offline".into(),
+            "--format-version".into(),
+            "1".into(),
+        ],
+        index_dir,
+        timeout,
+        path_env,
+    ) {
+        Ok(out) if out.status.success() => out,
+        _ => return false,
+    };
+    let Ok(text) = stdout_string(&out) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(text.trim()) else {
+        return false;
+    };
+    v.get("packages")
+        .and_then(Value::as_array)
+        .is_some_and(|packages| packages.is_empty())
 }
 
 fn lint_matches(requested: &str, code: &str) -> bool {

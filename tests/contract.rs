@@ -1376,6 +1376,56 @@ fn invalid_requires_glob_fails_catalog_load() {
     assert!(err.to_string().contains("requires"), "{err}");
 }
 
+// ---------- clippy memberless workspace skip (#61) ----------
+
+/// A `Cargo.toml` declaring a virtual workspace with zero members gives
+/// clippy nothing to lint. `cargo metadata --no-deps` reports
+/// `packages: []`; the adapter must skip instead of reporting cargo's
+/// "contains no package" failure as a required diagnostic.
+#[test]
+#[cfg(unix)]
+fn clippy_skips_memberless_workspace() {
+    let f = Fixture::new();
+    f.stage("Cargo.toml", "[workspace]\n# members = [\"crates/*\"]\n");
+    f.stage("src/main.rs", "fn main() {}\n");
+
+    // Stub cargo: `metadata` reports an empty workspace, `--version`
+    // probes succeed, and any real clippy run is logged and fails.
+    let log = f.root.join("cargo.log");
+    let body = format!(
+        r#"echo "$*" >> "{log}"
+if [ "$1" = "metadata" ]; then
+  echo '{{"packages":[],"workspace_members":[],"workspace_default_members":[],"resolve":null,"target_directory":"/tmp/t","build_directory":"/tmp/t","version":1,"workspace_root":"/x","metadata":null}}'
+  exit 0
+fi
+if [ "$2" = "--version" ]; then echo "cargo 1.0.0"; exit 0; fi
+exit 1"#,
+        log = log.display()
+    );
+    let bin = stub_tool(&f, "cargo", &body);
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/rs.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["src/**/*.rs"]},
+  "checks": [{"engine": "external", "adapter": "clippy", "granularity": "project-global", "requires": ["**/Cargo.toml"], "config": {"lints": ["clippy::all"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+
+    let (v, d) = f.check_cached_with_path(path_with(&bin));
+    assert!(v.is_empty(), "violations: {v:?}");
+    assert!(d.is_empty(), "diagnostics: {d:?}");
+    let log_text = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !log_text.lines().any(|l| l.starts_with("clippy --offline")),
+        "clippy must not run on a memberless workspace: {log_text}"
+    );
+}
+
 // ---------- dispatcher-managed engine identity (#24) ----------
 
 /// A full cache hit must launch zero external processes even when tools are
