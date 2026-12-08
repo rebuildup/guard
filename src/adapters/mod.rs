@@ -957,8 +957,7 @@ fn acquire_scratch_lock_with_timeout(dir: &Path, wait: Duration) -> Result<(), (
                             .unwrap_or(false)
                     })
                     .unwrap_or(false);
-                if stale {
-                    let _ = std::fs::remove_file(&lock);
+                if stale && std::fs::remove_file(&lock).is_ok() {
                     continue;
                 }
                 if Instant::now() >= deadline {
@@ -1105,7 +1104,13 @@ mod tests {
     }
 
     fn backdate_modified(path: &Path, age: Duration) {
-        let file = std::fs::File::options().write(true).open(path).unwrap();
+        // `futimens` needs no write access, so a read handle also works for
+        // directories (used to age a `.guard-lock` directory in tests).
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .or_else(|_| std::fs::File::open(path))
+            .unwrap();
         let when = std::time::SystemTime::now() - age;
         file.set_times(std::fs::FileTimes::new().set_modified(when))
             .unwrap();
@@ -1162,5 +1167,40 @@ mod tests {
         assert!(stale_lock.exists());
         assert!(unrelated.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A `.guard-lock` that `remove_file` can never delete (here a
+    /// directory) must not spin the acquire loop forever: the stale-lock
+    /// break is bounded by the same deadline as ordinary contention.
+    #[cfg(unix)]
+    #[test]
+    fn unbreakable_stale_lock_is_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "guard-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join(".guard-lock");
+        std::fs::create_dir(&lock).unwrap();
+        backdate_modified(&lock, Duration::from_secs(3700));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::acquire_scratch_lock_with_timeout(
+                &probe,
+                Duration::ZERO,
+            ));
+        });
+        // Without the deadline bound this never returns.
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Err(()))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
