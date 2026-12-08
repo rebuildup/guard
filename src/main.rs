@@ -34,7 +34,8 @@ fn main() -> ExitCode {
             root,
             no_cache,
             all,
-        } => run_check(&rules, &root, no_cache, all),
+            emit_baseline,
+        } => run_check(&rules, &root, no_cache, all, emit_baseline.as_deref()),
         Invocation::Status => run_status(),
         Invocation::Doctor => {
             let (out, code) = doctor::run();
@@ -63,6 +64,7 @@ enum Invocation {
         root: PathBuf,
         no_cache: bool,
         all: bool,
+        emit_baseline: Option<PathBuf>,
     },
     Status,
     Doctor,
@@ -122,6 +124,7 @@ fn parse_check(args: &[OsString]) -> Invocation {
     let mut root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut no_cache = false;
     let mut all = false;
+    let mut emit_baseline = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].to_string_lossy().into_owned();
@@ -142,6 +145,13 @@ fn parse_check(args: &[OsString]) -> Invocation {
             }
             "--no-cache" => no_cache = true,
             "--all" => all = true,
+            "--emit-baseline" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Invocation::Invalid(OsString::from("--emit-baseline"));
+                };
+                emit_baseline = Some(PathBuf::from(v));
+            }
             other => return Invocation::Invalid(OsString::from(other)),
         }
         i += 1;
@@ -151,6 +161,7 @@ fn parse_check(args: &[OsString]) -> Invocation {
         root,
         no_cache,
         all,
+        emit_baseline,
     }
 }
 
@@ -174,9 +185,15 @@ fn run_setup(uninstall: bool) -> ExitCode {
     }
 }
 
-fn run_check(rules: &[PathBuf], root: &Path, no_cache: bool, all: bool) -> ExitCode {
+fn run_check(
+    rules: &[PathBuf],
+    root: &Path,
+    no_cache: bool,
+    all: bool,
+    emit_baseline: Option<&Path>,
+) -> ExitCode {
     let mut operation = InvocationLog::new(root, VERSION);
-    let code = run_check_inner(rules, root, no_cache, all, &mut operation);
+    let code = run_check_inner(rules, root, no_cache, all, emit_baseline, &mut operation);
     if let Err(error) = operation.write() {
         eprintln!("guard: warning: operation log could not be written: {error}");
     }
@@ -188,6 +205,7 @@ fn run_check_inner(
     root: &Path,
     no_cache: bool,
     all: bool,
+    emit_baseline: Option<&Path>,
     operation: &mut InvocationLog,
 ) -> ExitCode {
     let roots = match config::rule_roots(rules) {
@@ -246,13 +264,37 @@ fn run_check_inner(
     let mut runner = adapters::ExternalRunner::new(&snapshot, registry);
     // Machine-local conformance cache under the worktree's git dir. A load
     // failure degrades to a full check, never to a wrong result.
-    let mut cache = if no_cache {
+    // Baseline emission needs every external finding, including ones a
+    // committed baseline would suppress, so it always runs uncached.
+    let cache_disabled = no_cache || emit_baseline.is_some();
+    let mut cache = if cache_disabled {
         None
     } else {
         Some(ConformanceCache::load(&git_dir))
     };
-    let (violations, diagnostics) =
+    let (violations, diagnostics, baseline_candidates) =
         checks::run_catalog(&catalog.rules, &snapshot, &mut runner, cache.as_mut());
+    if let Some(path) = emit_baseline {
+        match guard::checks::baseline::Baseline::to_json(&baseline_candidates).and_then(|body| {
+            std::fs::write(path, format!("{body}\n"))
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))
+        }) {
+            Ok(()) => eprintln!(
+                "guard: wrote {} baseline entr{} to {}",
+                baseline_candidates.len(),
+                if baseline_candidates.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                path.display()
+            ),
+            Err(e) => {
+                eprintln!("guard: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     if let Some(c) = cache.as_mut()
         && let Err(e) = c.save()
     {
@@ -330,7 +372,7 @@ fn run_status() -> ExitCode {
 
 fn print_help() {
     println!(
-        "{NAME} {VERSION}\n\nEnforce concrete development rules on the Git index from global git hook shims.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} setup [--uninstall]\n  {NAME} check [--rules <dir>...] [--root <path>] [--no-cache] [--all]\n  {NAME} status\n  {NAME} doctor"
+        "{NAME} {VERSION}\n\nEnforce concrete development rules on the Git index from global git hook shims.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} setup [--uninstall]\n  {NAME} check [--rules <dir>...] [--root <path>] [--no-cache] [--all] [--emit-baseline <path>]\n  {NAME} status\n  {NAME} doctor"
     );
 }
 
@@ -379,6 +421,7 @@ mod tests {
                 root,
                 no_cache,
                 all,
+                emit_baseline,
             } => {
                 assert_eq!(
                     rules,
@@ -387,6 +430,7 @@ mod tests {
                 assert_eq!(root, PathBuf::from("/tmp/x"));
                 assert!(!no_cache);
                 assert!(!all);
+                assert_eq!(emit_baseline, None);
             }
             other => panic!("expected Check, got {other:?}"),
         }

@@ -106,15 +106,21 @@ impl Fixture {
         path: Option<OsString>,
         use_cache: bool,
     ) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
-        self.run_inner(path, use_cache, None)
+        let (v, d, _) = self.run_inner(path, use_cache, None);
+        (v, d)
     }
 
+    #[allow(clippy::type_complexity)]
     fn run_inner(
         &self,
         path: Option<OsString>,
         use_cache: bool,
         scratch_root: Option<PathBuf>,
-    ) -> (Vec<checks::Violation>, Vec<checks::CheckDiagnostic>) {
+    ) -> (
+        Vec<checks::Violation>,
+        Vec<checks::CheckDiagnostic>,
+        std::collections::BTreeSet<guard::checks::baseline::BaselineEntry>,
+    ) {
         let snapshot = index::load_snapshot(&self.root).unwrap();
         let repo_root = snapshot.root.clone();
         let registry = commands::load_registry(&snapshot, Path::new(&repo_root))
@@ -863,7 +869,7 @@ fn external_check_fails_closed_when_scratch_ancestor_has_project_marker() {
         r#"{"contracts":["noop"]}"#,
     );
     // A clean cached run establishes a conforming entry.
-    let (v, d) = f.run_inner(None, true, None);
+    let (v, d, _) = f.run_inner(None, true, None);
     assert!(v.is_empty() && d.is_empty(), "v={v:?} d={d:?}");
 
     // A project marker in a shared ancestor of the scratch dir would leak
@@ -877,7 +883,7 @@ fn external_check_fails_closed_when_scratch_ancestor_has_project_marker() {
     let _ = fs::remove_dir_all(&polluted);
     fs::create_dir_all(&polluted).unwrap();
     fs::write(polluted.join("Cargo.toml"), "[workspace]\n").unwrap();
-    let (v, d) = f.run_inner(None, true, Some(polluted.clone()));
+    let (v, d, _) = f.run_inner(None, true, Some(polluted.clone()));
     let _ = fs::remove_dir_all(&polluted);
     assert!(v.is_empty(), "{v:?}");
     assert_eq!(d.len(), 1, "{d:?}");
@@ -2005,4 +2011,123 @@ fn invalid_child_limit_config_fails_loading() {
             "{config}"
         );
     }
+}
+
+// ---------- Issue #63: .guard/baseline.json accepted-findings baseline ----------
+
+/// Stage a `.guard/baseline.json` suppressing the OXLINT_STUB finding
+/// (`src/a.ts`, `eslint/no-debugger`, "no debugger") under `lint/one`.
+#[cfg(unix)]
+fn stage_stub_baseline(f: &Fixture) {
+    f.stage(
+        ".guard/baseline.json",
+        r#"{"version":1,"findings":[{"rule":"lint/one","path":"src/a.ts","code":"eslint/no-debugger","message":"no debugger"}]}"#,
+    );
+}
+
+#[cfg(unix)]
+fn oxlint_fixture() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    write_ext_rule(
+        &f,
+        "lint",
+        "one.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    let bin = stub_tool(&f, "oxlint", OXLINT_STUB);
+    (f, bin)
+}
+
+#[test]
+#[cfg(unix)]
+fn baseline_suppresses_matching_finding() {
+    let (f, bin) = oxlint_fixture();
+    let (v, _) = f.check_with_path(Some(path_with(&bin)));
+    assert_eq!(v.len(), 1, "{v:?}");
+    stage_stub_baseline(&f);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+#[cfg(unix)]
+fn baseline_does_not_suppress_different_finding() {
+    let (f, bin) = oxlint_fixture();
+    // Same path and code but a different message: not the accepted finding.
+    f.stage(
+        ".guard/baseline.json",
+        r#"{"version":1,"findings":[{"rule":"lint/one","path":"src/a.ts","code":"eslint/no-debugger","message":"something else"}]}"#,
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+#[cfg(unix)]
+fn baseline_is_per_rule() {
+    let (f, bin) = oxlint_fixture();
+    // A second rule with identical adapter+config shares the batch; the
+    // baseline only names lint/one, so lint/two still violates.
+    write_ext_rule(
+        &f,
+        "lint",
+        "two.json",
+        "oxlint",
+        r#"{"rules":["eslint/no-debugger"]}"#,
+    );
+    stage_stub_baseline(&f);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].rule_id, "lint/two");
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+#[cfg(unix)]
+fn malformed_baseline_fails_closed() {
+    let (f, bin) = oxlint_fixture();
+    f.stage(".guard/baseline.json", "{not json");
+    let (v, d, _) = f.run_inner(Some(path_with(&bin)), false, None);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(
+        d.iter()
+            .any(|x| x.rule_id == "guard/baseline" && x.required),
+        "{d:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn baseline_candidates_include_suppressed_findings() {
+    let (f, bin) = oxlint_fixture();
+    stage_stub_baseline(&f);
+    let (_, _, candidates) = f.run_inner(Some(path_with(&bin)), false, None);
+    assert!(
+        candidates.iter().any(|e| e.rule == "lint/one"
+            && e.path.as_deref() == Some("src/a.ts")
+            && e.code == "eslint/no-debugger"
+            && e.message == "no debugger"),
+        "{candidates:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn shrinking_baseline_resurfaces_findings_through_cache() {
+    let (f, bin) = oxlint_fixture();
+    stage_stub_baseline(&f);
+    let path = path_with(&bin);
+    let (v, d) = f.check_cached_with_path(path.clone());
+    assert!(v.is_empty(), "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
+    // Remove the baseline entry: the still-present finding must violate
+    // again, proving the baseline file invalidated the conformance cache.
+    f.stage(".guard/baseline.json", r#"{"version":1,"findings":[]}"#);
+    let (v, d) = f.check_cached_with_path(path);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
 }

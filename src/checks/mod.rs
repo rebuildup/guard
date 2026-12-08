@@ -4,6 +4,7 @@
 //! only the index snapshot (paths, modes, blob ids) — never working-tree
 //! content — and never reimplement language analysis.
 
+pub mod baseline;
 mod child_count;
 mod evidence;
 mod hierarchy;
@@ -91,14 +92,23 @@ impl<'a> RuleContext<'a> {
 /// When `cache` is provided, rules whose observable inputs are unchanged
 /// since their last clean verification are skipped entirely; only rules that
 /// ran clean this run (or were reused) keep a conforming cache entry.
+/// Returns `(violations, diagnostics, baseline_candidates)`. The third
+/// element lists every external finding that mapped to a rule — including
+/// ones suppressed by `.guard/baseline.json` — so `check --emit-baseline`
+/// can (re)generate the baseline without losing still-present entries.
 pub fn run_catalog(
     catalog: &[LoadedRule],
     snapshot: &IndexSnapshot,
     runner: &mut crate::adapters::ExternalRunner,
     cache: Option<&mut crate::cache::ConformanceCache>,
-) -> (Vec<Violation>, Vec<CheckDiagnostic>) {
+) -> (
+    Vec<Violation>,
+    Vec<CheckDiagnostic>,
+    std::collections::BTreeSet<baseline::BaselineEntry>,
+) {
     let mut violations = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut baseline_candidates = std::collections::BTreeSet::new();
     let mut contexts: Vec<RuleContext> = Vec::new();
 
     for rule in catalog {
@@ -139,6 +149,21 @@ pub fn run_catalog(
         applicability.push(row);
     }
 
+    // Repo baseline (`.guard/baseline.json`): accepted external findings.
+    // A malformed file fails closed — diagnostic plus an empty baseline, so
+    // nothing is silently accepted.
+    let baseline = match baseline::Baseline::load(snapshot) {
+        Ok(b) => b,
+        Err(e) => {
+            diagnostics.push(CheckDiagnostic {
+                rule_id: "guard/baseline".to_string(),
+                message: e,
+                required: true,
+            });
+            baseline::Baseline::default()
+        }
+    };
+
     // Conformance cache: fingerprint the index, probe engine versions once,
     // and decide per rule whether anything it can observe has changed.
     let signature = cache
@@ -169,7 +194,8 @@ pub fn run_catalog(
         probed_versions = runner.engine_identities(&adapters);
     }
     let rule_versions = |rule: &LoadedRule| -> std::collections::BTreeMap<String, String> {
-        rule.checks
+        let mut versions: std::collections::BTreeMap<String, String> = rule
+            .checks
             .iter()
             .filter_map(|c| match c {
                 crate::rule::loader::ResolvedCheck::External { adapter, .. } => probed_versions
@@ -177,7 +203,22 @@ pub fn run_catalog(
                     .map(|v| (adapter.as_str().to_string(), v.clone())),
                 _ => None,
             })
-            .collect()
+            .collect();
+        // The baseline suppresses external findings, so its blob identity is
+        // an observable input: editing it must re-evaluate external rules
+        // even when no scope-matching path changed.
+        if versions.values().next().is_some()
+            || rule
+                .checks
+                .iter()
+                .any(|c| matches!(c, crate::rule::loader::ResolvedCheck::External { .. }))
+        {
+            versions.insert(
+                "__baseline__".to_string(),
+                baseline.revision.clone().unwrap_or_else(|| "none".into()),
+            );
+        }
+        versions
     };
     let needed: std::collections::BTreeSet<&str> = match cache.as_deref() {
         Some(c) => contexts
@@ -276,6 +317,16 @@ pub fn run_catalog(
                         if !applies {
                             continue;
                         }
+                        let entry = baseline::BaselineEntry {
+                            rule: rule.id.clone(),
+                            path: f.path.clone(),
+                            code: f.code.clone(),
+                            message: f.message.clone(),
+                        };
+                        baseline_candidates.insert(entry.clone());
+                        if baseline.contains(&entry) {
+                            continue;
+                        }
                         let path = f.path.clone().unwrap_or_else(|| "(project)".into());
                         violations.push(Violation {
                             rule_id: rule.id.clone(),
@@ -332,7 +383,7 @@ pub fn run_catalog(
             });
         }
     }
-    (violations, diagnostics)
+    (violations, diagnostics, baseline_candidates)
 }
 
 fn run_builtin(
