@@ -472,6 +472,13 @@ fn scan_cargo_workspaces(
     };
     let mut seen = std::collections::HashSet::new();
     for dir in manifest_dirs {
+        // `vendor/` trees hold third-party sources consumed as path
+        // dependencies (e.g. patched upstream crates). They are not the
+        // repository's own lint debt and frequently cannot build
+        // standalone under `--all-targets`, so they are never linted.
+        if dir.components().any(|c| c.as_os_str() == "vendor") {
+            continue;
+        }
         let out = match run_process(
             binary,
             &[
