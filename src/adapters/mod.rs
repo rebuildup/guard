@@ -960,8 +960,8 @@ fn sweep_stable_scratch(base: &Path, max_age: Duration) {
 }
 
 /// Identity tuple for stale-lock verification: a lock file recreated at the
-/// same path differs in mtime and file index even when its size coincidentally
-/// matches, so comparing all three keeps a contender from deleting a fresh
+/// same path differs in mtime and identity even when its size coincidentally
+/// matches, so comparing all of them keeps a contender from deleting a fresh
 /// lock it did not judge stale.
 fn lock_identity(meta: &std::fs::Metadata) -> (std::time::SystemTime, u64, u64) {
     #[cfg(unix)]
@@ -972,7 +972,9 @@ fn lock_identity(meta: &std::fs::Metadata) -> (std::time::SystemTime, u64, u64) 
     #[cfg(windows)]
     let index = {
         use std::os::windows::fs::MetadataExt;
-        meta.file_index().unwrap_or(0)
+        // `file_index` is still unstable; creation time is stable and a
+        // recreated lock file gets a fresh one.
+        meta.creation_time()
     };
     #[cfg(not(any(unix, windows)))]
     let index = 0u64;
