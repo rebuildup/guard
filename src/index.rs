@@ -248,7 +248,6 @@ pub fn materialize_index_into(repo_root: &Path, dest: &Path) -> Result<(), Strin
 }
 
 /// Read a blob's content from the object store by oid.
-#[allow(dead_code)]
 pub fn read_blob(cwd: &Path, oid: &str) -> Result<Vec<u8>, String> {
     let out = Command::new("git")
         .arg("-C")
