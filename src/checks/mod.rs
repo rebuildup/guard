@@ -237,12 +237,12 @@ pub fn run_catalog(
         None => contexts.iter().map(|ctx| ctx.rule.id.as_str()).collect(),
     };
 
-    // Builtin checks run per rule, skipping rules the cache proved clean and
-    // checks whose `requires` do not match the index.
+    // Builtin checks run per rule for every applicable check. They are cheap
+    // in-memory scans, and their semantics are not part of any cache
+    // fingerprint, so gating them on the conformance cache would let a stale
+    // "verified clean" entry mask builtin findings after a guard upgrade.
+    // Only checks whose `requires` do not match the index are skipped.
     for (i, ctx) in contexts.iter().enumerate() {
-        if !needed.contains(ctx.rule.id.as_str()) {
-            continue;
-        }
         for (ki, check) in ctx.rule.checks.iter().enumerate() {
             if !applicability[i][ki] {
                 continue;

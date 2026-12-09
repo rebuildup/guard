@@ -62,6 +62,27 @@ impl Fixture {
         git(&self.root, &["mv", "--", from, to]);
     }
 
+    /// Stage a symlink entry without touching the worktree: the blob payload is
+    /// the link target text, exactly what `git add` stores for mode 120000.
+    fn stage_symlink(&self, path: &str, target: &str) {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let blob =
+            std::env::temp_dir().join(format!("guard-link-blob-{}-{id}", std::process::id()));
+        fs::write(&blob, target).unwrap();
+        let blob_arg = blob.to_string_lossy().into_owned();
+        let oid = git_out(&self.root, &["hash-object", "-w", "--", blob_arg.as_str()]);
+        let _ = fs::remove_file(&blob);
+        git(
+            &self.root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{oid},{path}"),
+            ],
+        );
+    }
+
     fn write_rule(&self, name: &str, json: &str) {
         let p = self.rules.join(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -2003,6 +2024,61 @@ fn child_limit_counts_only_immediate_staged_files() {
     assert_eq!(full[0].condition, violations[0].condition);
     f.unstage("src/c.ts");
     assert!(f.check_cached().0.is_empty());
+}
+
+#[test]
+fn child_limit_counts_symlinks_to_dirs_as_directories() {
+    let f = Fixture::new();
+    f.write_rule(
+        "structure/file-limit.json",
+        &child_limit_rule(
+            r#"{"max_children":10,"count_files":true,"count_directories":false}"#,
+            r#""**""#,
+        ),
+    );
+    // skills/ holds 11 symlink leaves; each resolves into real/a, an index dir.
+    f.stage("real/a/one.ts", "one");
+    f.stage("real/a/two.ts", "two");
+    for i in 0..11 {
+        f.stage_symlink(&format!("skills/link-{i}"), "../real/a");
+    }
+    let (violations, diagnostics) = f.check_cached();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(
+        violations.is_empty(),
+        "symlinks to directories must not count as files: {violations:?}"
+    );
+}
+
+#[test]
+fn child_limit_keeps_file_and_untracked_symlinks_as_files() {
+    let f = Fixture::new();
+    f.write_rule(
+        "structure/file-limit.json",
+        &child_limit_rule(
+            r#"{"max_children":2,"count_files":true,"count_directories":false}"#,
+            r#""**""#,
+        ),
+    );
+    f.stage("shared/readme.md", "readme");
+    f.stage("real/dir/inner.ts", "inner");
+    // link-file -> tracked file leaf: still a file.
+    f.stage_symlink("docs/link-file", "../shared/readme.md");
+    // link-missing -> absent from the index: cannot prove a directory.
+    f.stage_symlink("docs/link-missing", "../nowhere");
+    // link-escape -> target leaves the repository.
+    f.stage_symlink("docs/link-escape", "../../outside");
+    // link-chain -> link-indirect -> real/dir: resolves through one hop.
+    f.stage_symlink("docs/link-indirect", "../real/dir");
+    f.stage_symlink("docs/link-chain", "link-indirect");
+    let (violations, diagnostics) = f.check_cached();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].path, "docs/");
+    assert_eq!(
+        violations[0].condition,
+        "directory has 3 direct files; maximum is 2"
+    );
 }
 
 #[test]

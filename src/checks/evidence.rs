@@ -8,6 +8,7 @@ use super::names;
 use super::{RuleContext, Violation, group_by_parent};
 use crate::index::IndexSnapshot;
 use crate::rule::model::EvidenceConfig;
+use std::collections::HashMap;
 
 pub fn run(config: &EvidenceConfig, ctx: &RuleContext, snapshot: &IndexSnapshot) -> Vec<Violation> {
     // Loader guarantees the glob compiles; `*` must not cross `/`.
@@ -27,21 +28,27 @@ pub fn run(config: &EvidenceConfig, ctx: &RuleContext, snapshot: &IndexSnapshot)
     let all_paths: Vec<&str> = snapshot.entries.iter().map(|e| e.path.as_str()).collect();
     let by_parent = group_by_parent(all_paths.iter().copied());
 
+    // The evidence lookup depends only on the parent directory, so memoize
+    // it: a directory with many scoped paths otherwise rescans the same
+    // sibling list once per path.
+    let mut found_by_dir: HashMap<String, bool> = HashMap::new();
     let mut out = Vec::new();
     for path in scoped {
         let dir = names::parent(path).to_string();
-        let found = by_parent
-            .get(&dir)
-            .map(|members| {
-                members.iter().any(|m| {
-                    if has_slash {
-                        matcher.is_match(m)
-                    } else {
-                        matcher.is_match(names::basename(m))
-                    }
+        let found = *found_by_dir.entry(dir.clone()).or_insert_with(|| {
+            by_parent
+                .get(&dir)
+                .map(|members| {
+                    members.iter().any(|m| {
+                        if has_slash {
+                            matcher.is_match(m)
+                        } else {
+                            matcher.is_match(names::basename(m))
+                        }
+                    })
                 })
-            })
-            .unwrap_or(false);
+                .unwrap_or(false)
+        });
         if !found {
             out.push(Violation {
                 required: ctx.rule.file.required,
