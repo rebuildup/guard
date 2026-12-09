@@ -885,8 +885,7 @@ fn sweep_stable_scratch(base: &Path, max_age: Duration) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with("guard-stable-")
-            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        if !name.starts_with("guard-stable-") || !entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             continue;
         }
