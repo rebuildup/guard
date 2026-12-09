@@ -15,7 +15,7 @@
 ```toml
 # mise.toml / mise.global.toml
 [tools]
-"github:rebuildup/guard" = "0.1.0"
+"github:rebuildup/guard" = "0.1.1"
 ```
 
 ```sh
