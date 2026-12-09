@@ -885,37 +885,44 @@ fn sweep_stable_scratch(base: &Path, max_age: Duration) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with("guard-stable-") || !entry.path().is_dir() {
-            continue;
-        }
-        let dir = entry.path();
-        if dir.join(".guard-lock").exists() {
-            continue;
-        }
-        if now
-            .duration_since(last_use(&dir, &entry))
-            .unwrap_or(Duration::ZERO)
-            < max_age
+        if !name.starts_with("guard-stable-")
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             continue;
         }
-        // Zero wait: `Ok` means this process now holds the dir's lock
-        // exclusively. Re-check last use under the lock to close the
-        // stamp-then-lock race before removing anything.
-        if acquire_scratch_lock_with_timeout(&dir, Duration::ZERO).is_err() {
+        let dir = entry.path();
+        let observed = last_use(&dir, &entry);
+        if now.duration_since(observed).unwrap_or(Duration::ZERO) < max_age {
             continue;
         }
-        let still_stale = now
-            .duration_since(last_use(&dir, &entry))
-            .unwrap_or(Duration::ZERO)
-            >= max_age;
+        // Never break an existing lock during sweep, even if it looks stale.
+        // Creating our lock changes directory mtime, so legacy dirs without
+        // a stamp must retain the pre-acquire fallback timestamp.
+        let lock = dir.join(".guard-lock");
+        let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        else {
+            continue;
+        };
+        drop(file);
+        let current = match std::fs::metadata(dir.join(".guard-last-use")) {
+            Ok(metadata) => metadata.modified().unwrap_or(now),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => observed,
+            Err(_) => now,
+        };
+        let still_stale = now.duration_since(current).unwrap_or(Duration::ZERO) >= max_age;
         if still_stale {
-            if std::fs::remove_dir_all(&dir).is_err() {
-                let _ = std::fs::remove_file(dir.join(".guard-lock"));
+            // Detach the locked directory before recursive deletion so a new
+            // runner cannot acquire its original path during remove_dir_all.
+            let retired = unique_scratch_dir(base);
+            if std::fs::rename(&dir, &retired).is_ok() {
+                let _ = std::fs::remove_dir_all(retired);
+                continue;
             }
-        } else {
-            let _ = std::fs::remove_file(dir.join(".guard-lock"));
         }
+        let _ = std::fs::remove_file(lock);
     }
 }
 
@@ -1166,6 +1173,15 @@ mod tests {
         assert!(locked.exists());
         assert!(stale_lock.exists());
         assert!(unrelated.exists());
+
+        #[cfg(unix)]
+        {
+            let legacy = base.join("guard-stable-legacy");
+            std::fs::create_dir(&legacy).unwrap();
+            backdate_modified(&legacy, Duration::from_secs(8 * 24 * 3600));
+            super::sweep_stable_scratch(&base, Duration::from_secs(7 * 24 * 3600));
+            assert!(!legacy.exists());
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
