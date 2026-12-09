@@ -157,6 +157,10 @@ fn link_resolves_to_dir(
     let Some(resolved) = resolve_link_path(parent, target, &snapshot.root) else {
         return false;
     };
+    // A link that resolves to the repository root itself names a directory.
+    if resolved.is_empty() {
+        return true;
+    }
     if index_dirs.contains(&resolved) {
         return true;
     }
@@ -179,9 +183,30 @@ fn read_link_target(snapshot: &IndexSnapshot, oid: &str) -> Option<String> {
 /// path. Absolute targets resolve only when they land inside the worktree.
 /// Returns `None` when the result escapes the repository.
 fn resolve_link_path(link_dir: &str, target: &str, root: &str) -> Option<String> {
-    let joined = if target.starts_with('/') {
-        let prefix = format!("{}/", root.trim_end_matches('/'));
-        target.strip_prefix(&prefix)?.to_string()
+    let target = target.replace('\\', "/");
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let joined = if target.starts_with('/') || is_drive_absolute(&target) {
+        // Absolute targets resolve only inside the worktree. Drive-letter
+        // paths compare case-insensitively, matching Windows semantics;
+        // POSIX paths keep case-sensitive comparison.
+        let prefix = format!("{root}/");
+        let insensitive = is_drive_absolute(root);
+        let bare_root = target.trim_end_matches('/') == root
+            || (insensitive && target.trim_end_matches('/').eq_ignore_ascii_case(root));
+        if bare_root {
+            return Some(String::new());
+        }
+        let inside = target.len() > prefix.len()
+            && if insensitive {
+                target[..prefix.len()].eq_ignore_ascii_case(&prefix)
+            } else {
+                target.starts_with(&prefix)
+            };
+        if !inside {
+            return None;
+        }
+        target[prefix.len()..].to_string()
     } else if link_dir.is_empty() {
         target.to_string()
     } else {
@@ -198,4 +223,14 @@ fn resolve_link_path(link_dir: &str, target: &str, root: &str) -> Option<String>
         }
     }
     Some(parts.join("/"))
+}
+
+/// Whether `path` is a Windows drive-absolute path such as `C:/repo` or
+/// `D:\repo`. POSIX-absolute paths are handled separately by the caller.
+fn is_drive_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
