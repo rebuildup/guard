@@ -209,6 +209,8 @@ pub enum HierarchyRelation {
 pub struct SiblingConfig {
     #[serde(default)]
     pub aliases: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub numbered_directories: bool,
 }
 
 #[derive(Debug, Deserialize)]
