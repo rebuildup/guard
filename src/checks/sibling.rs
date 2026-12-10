@@ -53,44 +53,48 @@ fn check_group(
     is_directory: bool,
     out: &mut Vec<Violation>,
 ) {
-        if paths.len() < 2 {
-            return;
+    if paths.len() < 2 {
+        return;
+    }
+    // signature -> member paths
+    let mut groups: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    for p in paths {
+        let sig = signature(names::basename(p), aliases);
+        groups.entry(sig).or_default().push(p.clone());
+    }
+    for (_sig, members) in groups {
+        if members.len() < 2 {
+            continue;
         }
-        // signature -> member paths
-        let mut groups: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
-        for p in paths {
-            let sig = signature(names::basename(p), aliases);
-            groups.entry(sig).or_default().push(p.clone());
+        for member in &members {
+            let others = members
+                .iter()
+                .filter(|m| *m != member)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let path = if is_directory {
+                format!("{member}/")
+            } else {
+                member.clone()
+            };
+            out.push(Violation {
+                required: ctx.rule.file.required,
+                rule_id: ctx.rule.id.clone(),
+                rule_title: ctx.rule.file.title.clone(),
+                check: "path.sibling".to_string(),
+                path: path.clone(),
+                condition: format!(
+                    "name collides after alias normalization with sibling(s): {others}"
+                ),
+                message: ctx.rule.file.message.replace("{path}", &path),
+                suggestion: Some(
+                    "keep a single canonical name and remove or rename the alias variant"
+                        .to_string(),
+                ),
+            });
         }
-        for (_sig, members) in groups {
-            if members.len() < 2 {
-                continue;
-            }
-            for member in &members {
-                let others = members
-                    .iter()
-                    .filter(|m| *m != member)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let path = if is_directory { format!("{member}/") } else { member.clone() };
-                out.push(Violation {
-                    required: ctx.rule.file.required,
-                    rule_id: ctx.rule.id.clone(),
-                    rule_title: ctx.rule.file.title.clone(),
-                    check: "path.sibling".to_string(),
-                    path: path.clone(),
-                    condition: format!(
-                        "name collides after alias normalization with sibling(s): {others}"
-                    ),
-                    message: ctx.rule.file.message.replace("{path}", &path),
-                    suggestion: Some(
-                        "keep a single canonical name and remove or rename the alias variant"
-                            .to_string(),
-                    ),
-                });
-            }
-        }
+    }
 }
 
 fn check_numbered(
@@ -101,7 +105,12 @@ fn check_numbered(
 ) {
     let bases: BTreeMap<Vec<String>, &str> = paths
         .iter()
-        .filter(|p| !names::basename(p).as_bytes().last().is_some_and(u8::is_ascii_digit))
+        .filter(|p| {
+            !names::basename(p)
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_digit)
+        })
         .map(|p| (signature(names::basename(p), aliases), p.as_str()))
         .collect();
     for member in paths {
@@ -121,7 +130,9 @@ fn check_numbered(
                 path: path.clone(),
                 condition: format!("numbered directory repeats sibling {base}/"),
                 message: ctx.rule.file.message.replace("{path}", &path),
-                suggestion: Some("merge into the existing sibling or name the actual distinction".into()),
+                suggestion: Some(
+                    "merge into the existing sibling or name the actual distinction".into(),
+                ),
             });
         }
     }
