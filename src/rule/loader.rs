@@ -578,9 +578,27 @@ impl ScopeMatcher {
     }
 }
 
-/// Normalize a repo-relative path to `/` separators for matching.
+/// Normalize a tool-reported repo-relative path to `/` separators for
+/// matching. Git index paths always use `/`; tools report host separators.
+/// On Windows `\` is a separator (and `\\?\`/`\\.\` verbatim prefixes may
+/// appear), while on Unix a backslash is a legal filename character that
+/// must be preserved so distinct index entries never merge.
+#[cfg(windows)]
 pub fn normalize_path(path: &str) -> String {
-    path.replace('\\', "/")
+    let p = path.replace('\\', "/");
+    for prefix in ["//?/", "//./"] {
+        if let Some(rest) = p.strip_prefix(prefix) {
+            return rest.to_string();
+        }
+    }
+    p
+}
+
+/// Unix keeps tool-reported paths verbatim: `/` is already the separator
+/// and `\` is a legal filename character.
+#[cfg(not(windows))]
+pub fn normalize_path(path: &str) -> String {
+    path.to_string()
 }
 
 /// Collect unique directory paths implied by index paths, excluding the root.
