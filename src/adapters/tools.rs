@@ -345,12 +345,17 @@ pub fn run_ast_grep(
             .map_err(|e| format!("ast-grep rule write: {e}"))?;
     }
     let config_path = work.join("sgconfig.yml");
-    std::fs::write(&config_path, "ruleDirs:\n  - rules\n")
+    std::fs::write(&config_path, generated_sgconfig(index_dir)?)
         .map_err(|e| format!("ast-grep config write: {e}"))?;
     let args = vec![
         "scan".to_string(),
         "-c".to_string(),
         config_path.to_string_lossy().into_owned(),
+        // Project scans also report `unused-suppression` hints for
+        // `ast-grep-ignore` comments that name rules outside this partial
+        // rule set. Those suppressions may be valid for the repository's
+        // own ast-grep project, so the diagnostic is not a guard finding.
+        "--off=unused-suppression".to_string(),
         "--json=stream".to_string(),
         ".".to_string(),
     ];
@@ -404,6 +409,45 @@ pub fn run_ast_grep(
         return Err("ast-grep reported a findings exit without any report entries".to_string());
     }
     Ok(findings)
+}
+
+/// Serialize the generated `sgconfig.yml`: our `ruleDirs` project plus the
+/// index's own `languageGlobs`, if any.
+///
+/// `-c` replaces the project configuration ast-grep would otherwise
+/// discover, so `languageGlobs` from the materialized index's
+/// `sgconfig.yml`/`sgconfig.yaml` must be carried over explicitly —
+/// without it, files with custom extensions silently leave the scan set
+/// (the former `--inline-rules` path still read the project config).
+/// Only the index is consulted, never the working tree. An existing but
+/// unparseable project config fails closed: it indicates repository
+/// configuration rot that the old code path would also have surfaced.
+fn generated_sgconfig(index_dir: &Path) -> Result<String, String> {
+    let mut doc = serde_yml::Mapping::new();
+    doc.insert(
+        "ruleDirs".to_string(),
+        serde_yml::to_value(vec!["rules"]).map_err(|e| format!("ast-grep sgconfig: {e}"))?,
+    );
+    for name in ["sgconfig.yml", "sgconfig.yaml"] {
+        let path = index_dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("ast-grep project config read {}: {e}", path.display()))?;
+        let project: serde_yml::Value = serde_yml::from_str(&text).map_err(|e| {
+            format!(
+                "ast-grep project config {} unparseable: {e}",
+                path.display()
+            )
+        })?;
+        if let Some(globs) = project.get("languageGlobs") {
+            doc.insert("languageGlobs".to_string(), globs.clone());
+        }
+        break;
+    }
+    serde_yml::to_string(&serde_yml::Value::Mapping(doc))
+        .map_err(|e| format!("ast-grep sgconfig serialize: {e}"))
 }
 
 /// A scratch directory removed on drop, on every exit path including early

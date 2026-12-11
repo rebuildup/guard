@@ -319,6 +319,19 @@ pub fn configure_tool_env(cmd: &mut Command, program: &Path, config_root: &Path)
 ///   being joined under each `PATH` directory (so `PATH=.` still resolves
 ///   `./tool`); prefer bare names or absolute paths in contracts.
 pub fn resolve_on_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    resolve_on_path_with_pathext(name, path_env, pathext_env().as_deref())
+}
+
+/// `resolve_on_path` with an explicit PATHEXT value. Tests inject the
+/// extension order instead of mutating process-wide environment, which
+/// would race parallel tests and depend on the developer machine's
+/// configuration.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn resolve_on_path_with_pathext(
+    name: &str,
+    path_env: Option<&std::ffi::OsStr>,
+    pathext: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     let path = path_env
         .map(|p| p.to_os_string())
         .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
@@ -333,7 +346,7 @@ pub fn resolve_on_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option
             // Windows is usually a shell shim (mise/npm `.bin` entries),
             // which CreateProcess cannot execute (os error 193).
             if explicit.extension().is_none() {
-                for ext in pathext_extensions() {
+                for ext in pathext_extensions(pathext) {
                     let c = dir.join(format!("{name}{ext}"));
                     if c.is_file() {
                         return Some(c);
@@ -349,16 +362,26 @@ pub fn resolve_on_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option
     None
 }
 
+#[cfg(windows)]
+fn pathext_env() -> Option<std::ffi::OsString> {
+    std::env::var_os("PATHEXT")
+}
+
+#[cfg(not(windows))]
+fn pathext_env() -> Option<std::ffi::OsString> {
+    None
+}
+
 /// PATHEXT extensions guard will execute, in PATHEXT order. Only the
 /// executable kinds guard spawns directly are kept; scriptable extensions
 /// outside that set (`.VBS`, `.MSC`, ...) are never resolved. Falls back to
 /// the Windows default order when PATHEXT is unset or yields nothing
 /// usable.
 #[cfg(windows)]
-fn pathext_extensions() -> Vec<String> {
+fn pathext_extensions(raw: Option<&std::ffi::OsStr>) -> Vec<String> {
     const FALLBACK: &[&str] = &[".COM", ".EXE", ".BAT", ".CMD"];
-    let raw = std::env::var_os("PATHEXT").unwrap_or_default();
-    let exts: Vec<String> = std::env::split_paths(&raw)
+    let raw = raw.unwrap_or_else(|| std::ffi::OsStr::new(""));
+    let exts: Vec<String> = std::env::split_paths(raw)
         .filter_map(|e| e.to_str().map(str::to_string))
         .filter(|e| {
             let up = e.to_ascii_uppercase();
@@ -474,6 +497,15 @@ mod tests {
     }
 
     #[cfg(windows)]
+    use super::resolve_on_path_with_pathext as resolve_with_pathext;
+
+    /// Windows tests inject PATHEXT explicitly: the process environment's
+    /// extension order is a valid but arbitrary machine setting and must
+    /// not decide assertion outcomes.
+    #[cfg(windows)]
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+    #[cfg(windows)]
     #[test]
     fn windows_pathext_resolution_skips_extensionless_shim() {
         let t = TempDir::new("pathext");
@@ -483,7 +515,12 @@ mod tests {
         // the real `.cmd` entry point. The shim must never win.
         t.write("bin/tool", true);
         t.write("bin/tool.cmd", true);
-        let got = resolve_on_path("tool", Some(&path_env(&[&dir]))).unwrap();
+        let got = resolve_with_pathext(
+            "tool",
+            Some(&path_env(&[&dir])),
+            Some(std::ffi::OsStr::new(DEFAULT_PATHEXT)),
+        )
+        .unwrap();
         // Windows filesystems are case-insensitive; the returned path keeps
         // the PATHEXT extension's casing, which is a valid path either way.
         assert_eq!(
@@ -507,22 +544,31 @@ mod tests {
         let other = t.join("other");
         std::fs::create_dir_all(&other).unwrap();
         t.write("other/tool.exe", true);
-        let got = resolve_on_path("tool", Some(&path_env(&[&dir, &other]))).unwrap();
+        let pe = std::ffi::OsStr::new(DEFAULT_PATHEXT);
+        let got = resolve_with_pathext("tool", Some(&path_env(&[&dir, &other])), Some(pe)).unwrap();
         assert_eq!(
             got.to_string_lossy().to_lowercase(),
             dir.join("tool.com").to_string_lossy().to_lowercase()
         );
-        let got = resolve_on_path("tool", Some(&path_env(&[&other, &dir]))).unwrap();
+        let got = resolve_with_pathext("tool", Some(&path_env(&[&other, &dir])), Some(pe)).unwrap();
         assert_eq!(
             got.to_string_lossy().to_lowercase(),
             other.join("tool.exe").to_string_lossy().to_lowercase()
+        );
+        // A different valid PATHEXT order must be honored as configured:
+        // .EXE first means tool.exe wins over tool.com in the same dir.
+        let reordered = std::ffi::OsStr::new(".EXE;.CMD;.COM;.BAT");
+        let got = resolve_with_pathext("tool", Some(&path_env(&[&dir])), Some(reordered)).unwrap();
+        assert_eq!(
+            got.to_string_lossy().to_lowercase(),
+            dir.join("tool.exe").to_string_lossy().to_lowercase()
         );
         // Uppercase extension on disk resolves through the PATHEXT probe.
         let t2 = TempDir::new("upper");
         let d2 = t2.join("bin");
         std::fs::create_dir_all(&d2).unwrap();
         t2.write("bin/tool.CMD", true);
-        let got = resolve_on_path("tool", Some(&path_env(&[&d2]))).unwrap();
+        let got = resolve_with_pathext("tool", Some(&path_env(&[&d2])), Some(pe)).unwrap();
         assert!(got.to_string_lossy().to_lowercase().ends_with("tool.cmd"));
     }
 
@@ -535,7 +581,12 @@ mod tests {
         // `tool.exe` must not be probed as `tool.exe.exe`/`tool.exe.cmd`.
         t.write("bin/tool.exe", true);
         t.write("bin/tool.exe.cmd", true);
-        let got = resolve_on_path("tool.exe", Some(&path_env(&[&dir]))).unwrap();
+        let got = resolve_with_pathext(
+            "tool.exe",
+            Some(&path_env(&[&dir])),
+            Some(std::ffi::OsStr::new(DEFAULT_PATHEXT)),
+        )
+        .unwrap();
         assert_eq!(got, dir.join("tool.exe"));
     }
 

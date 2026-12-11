@@ -478,6 +478,41 @@ fn sibling_rule_checks_directories_without_conflating_files() {
 }
 
 #[test]
+fn sibling_rule_exceptions_do_not_hide_non_exempt_siblings() {
+    // Exceptions suppress violations on their own paths only. An excepted
+    // directory must stay in the collision comparison, or its non-exempt
+    // siblings silently lose violations (release-0-1-2 review finding).
+    let f = Fixture::new();
+    for path in [
+        "src/config/a.ts",
+        "src/configuration/b.ts",
+        "scripts/check/a.ts",
+        "scripts/check2/b.ts",
+    ] {
+        f.stage(path, "x");
+    }
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.sibling", "granularity": "directory-local", "config": {"aliases": {"configuration": "config"}, "numbered_directories": true}}],
+  "exceptions": [
+    {"path": "src/config/", "reason": "exempt base"},
+    {"path": "scripts/check/", "reason": "exempt base"}
+  ],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: collision"
+}"#;
+    f.write_rule("naming/sibling.json", rule);
+    let (v, d) = f.check();
+    assert!(d.is_empty(), "{d:?}");
+    let mut paths: Vec<_> = v.iter().map(|x| x.path.as_str()).collect();
+    paths.sort_unstable();
+    // src/config/ and scripts/check/ are excepted and suppressed; their
+    // non-exempt siblings must still be flagged.
+    assert_eq!(paths, ["scripts/check2/", "src/configuration/"]);
+}
+
+#[test]
 fn sibling_rule_numbered_directories_are_opt_in() {
     let f = Fixture::new();
     f.stage("scripts/check/a.ts", "x");
@@ -1252,6 +1287,109 @@ fn ast_grep_unix_backslash_filename_stays_literal() {
     assert!(d.is_empty(), "{d:?}");
     assert_eq!(v.len(), 1, "{v:?}");
     assert_eq!(v[0].path, "dir/weird\\name.ts");
+}
+
+/// The generated `sgconfig.yml` must carry the index's `languageGlobs`
+/// (custom extensions stay in the scan set) and the scan must disable
+/// `unused-suppression`, which reports `ast-grep-ignore` comments that
+/// name rules outside guard's partial rule set (release-0-1-2 review).
+#[test]
+fn ast_grep_generated_sgconfig_preserves_language_globs() {
+    let f = Fixture::new();
+    f.stage("src/a.customts", "x");
+    f.stage("src/b.ts", "x");
+    f.stage(
+        "sgconfig.yml",
+        "ruleDirs:\n  - rules\nlanguageGlobs:\n  TypeScript:\n    - \"*.customts\"\n",
+    );
+    write_ext_rule(&f, "lint", "sg.json", "ast-grep", AST_GREP_RULE_CFG);
+    let dump = f.root.join("sgconfig.dump");
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = (
+        format!("cat \"$3\" > \"{}\"; exit 0", dump.display()),
+        String::new(),
+    );
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = {
+        let dump_fwd = dump.to_string_lossy().replace('\\', "/");
+        (
+            String::new(),
+            format!("type \"%~3\" > \"{dump_fwd}\"& exit /b 0"),
+        )
+    };
+    let bin = stub_ast_grep(&f, &scan_unix, &scan_win);
+    let (_v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+
+    let log = fs::read_to_string(f.root.join("argv.log")).unwrap();
+    assert!(log.contains("--off=unused-suppression"), "{log}");
+    let generated = fs::read_to_string(&dump).unwrap();
+    assert!(generated.contains("ruleDirs"), "{generated}");
+    assert!(generated.contains("languageGlobs"), "{generated}");
+    assert!(generated.contains("*.customts"), "{generated}");
+}
+
+#[test]
+fn ast_grep_real_tool_scans_custom_extension_via_index_language_globs() {
+    if !(tool_works(&["ast-grep", "sg"])) {
+        eprintln!("skip: ast-grep not usable");
+        return;
+    }
+    let f = Fixture::new();
+    // The index's project sgconfig declares a custom TypeScript extension;
+    // guard's generated config must carry it or the file leaves the scan.
+    f.stage(
+        "sgconfig.yml",
+        "languageGlobs:\n  TypeScript:\n    - \"*.customts\"\n",
+    );
+    f.stage("src/a.customts", "foo();\n");
+    f.stage("src/b.ts", "bar();\n");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/sg.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "ast-grep", "granularity": "project-global", "config": {"rules": [
+    {"id": "no-foo", "language": "TypeScript", "rule": {"pattern": "foo()"}},
+    {"id": "no-bar", "language": "TypeScript", "rule": {"pattern": "bar()"}}
+  ]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    let mut paths: Vec<_> = v.iter().map(|x| x.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["src/a.customts", "src/b.ts"]);
+}
+
+#[test]
+fn ast_grep_real_tool_ignores_foreign_suppression_comments() {
+    if !(tool_works(&["ast-grep", "sg"])) {
+        eprintln!("skip: ast-grep not usable");
+        return;
+    }
+    let f = Fixture::new();
+    // `r2` is not part of guard's rule set; the suppression may belong to
+    // the repository's own ast-grep project and must not surface as a
+    // guard finding.
+    f.stage("src/a.ts", "// ast-grep-ignore: r2\nfoo();\nbar();\n");
+    write_ext_rule(
+        &f,
+        "lint",
+        "sg.json",
+        "ast-grep",
+        r#"{"rules":[{"id":"r1","language":"TypeScript","rule":{"pattern":"bar()"}}]}"#,
+    );
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    // Exactly one real finding (bar()); the unused-suppression hint must
+    // not add a second violation.
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].path, "src/a.ts");
 }
 
 // ---------- issue #89: spawn argv fidelity & batch-shim contract ----------
