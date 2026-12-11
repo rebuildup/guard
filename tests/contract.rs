@@ -432,6 +432,69 @@ fn sibling_rule_flags_alias_collision() {
 }
 
 #[test]
+fn sibling_rule_checks_directories_without_conflating_files() {
+    let f = Fixture::new();
+    for path in [
+        "scripts/capture/a.ts",
+        "scripts/capture2/b.ts",
+        "scripts/capture22/c.ts",
+        "scripts/check/a.ts",
+        "scripts/check2/b.ts",
+        "src/config/a.ts",
+        "src/configuration/b.ts",
+        "src/config.ts",
+        "src/v1/a.ts",
+        "src/v2/b.ts",
+        "excluded/check/a.ts",
+        "excluded/check2/b.ts",
+        "exempt/check/a.ts",
+        "exempt/check2/b.ts",
+    ] {
+        f.stage(path, "x");
+    }
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"], "exclude": ["excluded/**"]},
+  "checks": [{"engine": "builtin", "checker": "path.sibling", "granularity": "directory-local", "config": {"aliases": {"configuration": "config"}, "numbered_directories": true}}],
+  "exceptions": [{"path": "exempt/check2/", "reason": "fixture contract"}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: collision"
+}"#;
+    f.write_rule("naming/sibling.json", rule);
+    let (v, d) = f.check();
+    assert!(d.is_empty());
+    let mut paths: Vec<_> = v.iter().map(|x| x.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "scripts/capture2/",
+            "scripts/capture22/",
+            "scripts/check2/",
+            "src/config/",
+            "src/configuration/",
+        ]
+    );
+}
+
+#[test]
+fn sibling_rule_numbered_directories_are_opt_in() {
+    let f = Fixture::new();
+    f.stage("scripts/check/a.ts", "x");
+    f.stage("scripts/check2/b.ts", "x");
+    f.write_rule("sibling.json", r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.sibling", "granularity": "directory-local", "config": {}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: collision"
+}"#);
+    let (v, d) = f.check();
+    assert!(d.is_empty());
+    assert!(v.is_empty());
+}
+
+#[test]
 fn pattern_rule_flags_hyphenated_basename() {
     let f = Fixture::new();
     f.stage("src/git-status.ts", "x");
