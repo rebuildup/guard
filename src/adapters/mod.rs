@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -352,13 +352,17 @@ impl<'a> ExternalRunner<'a> {
                     self.path_env.as_deref(),
                 )
             }
-            AdapterId::AstGrep => tools::run_ast_grep(
-                &binary,
-                config,
-                &index_dir,
-                spec.timeout,
-                self.path_env.as_deref(),
-            ),
+            AdapterId::AstGrep => {
+                let cfg = self.config_dir()?;
+                tools::run_ast_grep(
+                    &binary,
+                    config,
+                    &index_dir,
+                    &cfg,
+                    spec.timeout,
+                    self.path_env.as_deref(),
+                )
+            }
             AdapterId::Clippy => tools::run_clippy(
                 &binary,
                 config,
@@ -605,8 +609,11 @@ fn run_process_with_env(
     path_env: Option<&std::ffi::OsStr>,
     extra_env: &[(&str, &str)],
 ) -> Result<Output, String> {
-    let mut cmd = commands::tool_command(program, args);
-    cmd.current_dir(work_dir)
+    // `Command::new` handles `.bat`/`.cmd` shims on Windows through the
+    // runtime's validated batch escaping; guard adds no shell of its own.
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

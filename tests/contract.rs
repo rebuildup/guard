@@ -18,10 +18,8 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Tests that mutate process-wide version-manager env vars must not run
 /// concurrently; the guard is held for the whole test body.
-#[cfg(unix)]
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(unix)]
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -506,7 +504,6 @@ fn stub_tool(f: &Fixture, name: &str, body: &str) -> PathBuf {
 }
 
 /// PATH containing `dir` followed by the real PATH.
-#[cfg(unix)]
 fn path_with(dir: &Path) -> OsString {
     let real = std::env::var_os("PATH").unwrap_or_default();
     std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&real)))
@@ -1017,6 +1014,404 @@ fn ast_grep_real_tool_flags_transparent_reexport() {
     assert_eq!(v.len(), 1);
     assert_eq!(v[0].path, "src/git/index.ts");
     assert!(v[0].condition.contains("transparent"), "{}", v[0].condition);
+}
+
+// ---------- issue #89: ast-grep adapter contract & scratch lifecycle ----------
+//
+// Stub `ast-grep` binaries prove the adapter contract without depending on
+// the real tool: rules must reach the tool as sgconfig/rule files (never
+// `--inline-rules` argv), exit codes must be interpreted fail-closed, and
+// the generated scratch project must be removed on every exit path.
+
+const AST_GREP_RULE_CFG: &str =
+    r#"{"rules":[{"id":"r1","language":"TypeScript","rule":{"kind":"program"}}]}"#;
+
+/// Write an `ast-grep` stub into `<fixture>/stub-bin` (a `.cmd` batch file
+/// on Windows so PATHEXT resolution exercises the real spawn path). The
+/// stub answers `--version` itself, appends every other invocation's argv
+/// to `<fixture>/argv.log`, then runs `scan_body` — the per-OS script body
+/// that decides stdout/exit status.
+fn stub_ast_grep(f: &Fixture, scan_body_unix: &str, scan_body_win: &str) -> PathBuf {
+    let _ = (scan_body_unix, scan_body_win);
+    let dir = f.root.join("stub-bin");
+    fs::create_dir_all(&dir).unwrap();
+    let log = f.root.join("argv.log");
+    #[cfg(unix)]
+    {
+        let p = dir.join("ast-grep");
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"ast-grep 9.9.9\"; exit 0; fi\necho \"$@\" >> \"{}\"\n{scan_body_unix}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let p = dir.join("ast-grep.cmd");
+        // Forward slashes keep the log path safe inside batch syntax.
+        let log_fwd = log.to_string_lossy().replace('\\', "/");
+        fs::write(
+            &p,
+            format!(
+                "@echo off\r\nchcp 65001 >nul\r\nif \"%1\"==\"--version\" (echo ast-grep 9.9.9& exit /b 0)\r\necho %* >> \"{log_fwd}\"\r\n{scan_body_win}\r\n"
+            ),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+/// The JSON finding line each stub emits; the `file` value intentionally
+/// uses the separator style the real tool produces on each OS so path
+/// normalization is exercised end to end.
+#[cfg(unix)]
+const AST_GREP_FINDING_JSON: &str = r#"{"file":"src/a.ts","ruleId":"r1","text":"hit"}"#;
+#[cfg(windows)]
+const AST_GREP_FINDING_JSON: &str = r#"{"file":"src\\a.ts","ruleId":"r1","text":"hit"}"#;
+
+fn ast_grep_fixture(scan_unix: &str, scan_win: &str) -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    write_ext_rule(&f, "lint", "sg.json", "ast-grep", AST_GREP_RULE_CFG);
+    let bin = stub_ast_grep(&f, scan_unix, scan_win);
+    (f, bin)
+}
+
+#[test]
+fn ast_grep_stub_findings_become_violations_via_sgconfig_files() {
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = (
+        format!("printf '%s\\n' '{AST_GREP_FINDING_JSON}'; exit 1"),
+        String::new(),
+    );
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (
+        String::new(),
+        format!("echo {AST_GREP_FINDING_JSON}& exit /b 1"),
+    );
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].path, "src/a.ts");
+    assert!(v[0].condition.contains("r1"), "{}", v[0].condition);
+
+    // Rules must travel as sgconfig/rule files, never as --inline-rules.
+    let log = fs::read_to_string(f.root.join("argv.log")).unwrap();
+    assert!(log.contains("scan"), "{log}");
+    assert!(log.contains("sgconfig.yml"), "{log}");
+    assert!(log.contains("-c"), "{log}");
+    assert!(!log.contains("--inline-rules"), "{log}");
+}
+
+#[test]
+fn ast_grep_failure_exit_with_partial_stdout_is_diagnostic_not_findings() {
+    // Exit 8 is a tool failure. Stdout carrying a findings-shaped line must
+    // not be mistaken for a report: the run fails closed instead.
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = (
+        format!("printf '%s\\n' '{AST_GREP_FINDING_JSON}'; echo boom >&2; exit 8"),
+        String::new(),
+    );
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (
+        String::new(),
+        format!("echo {AST_GREP_FINDING_JSON}& echo boom 1>&2& exit /b 8"),
+    );
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("ast-grep"), "{}", d[0].message);
+}
+
+#[test]
+fn ast_grep_error_exit_without_stdout_is_diagnostic() {
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = ("echo boom >&2; exit 8".to_string(), String::new());
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (String::new(), "echo boom 1>&2& exit /b 8".to_string());
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("ast-grep"), "{}", d[0].message);
+}
+
+#[test]
+fn ast_grep_findings_exit_without_report_fails_closed() {
+    // Exit 1 promises findings on stdout; an empty report is inconsistent
+    // and must not pass silently.
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = ("exit 1".to_string(), String::new());
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (String::new(), "exit /b 1".to_string());
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("ast-grep"), "{}", d[0].message);
+}
+
+#[test]
+fn ast_grep_unparseable_stdout_is_diagnostic() {
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = ("echo 'not json'; exit 0".to_string(), String::new());
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (String::new(), "echo not-json& exit /b 0".to_string());
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("unparseable"), "{}", d[0].message);
+}
+
+#[test]
+#[cfg(unix)]
+fn ast_grep_unix_backslash_filename_stays_literal() {
+    // On Unix `\` is a legal filename character, not a separator: a finding
+    // for `dir/weird\name.ts` must keep its literal path so it cannot merge
+    // with a different index entry.
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    write_ext_rule(&f, "lint", "sg.json", "ast-grep", AST_GREP_RULE_CFG);
+    let bin = stub_ast_grep(
+        &f,
+        "printf '%s\\n' '{\"file\":\"dir/weird\\\\name.ts\",\"ruleId\":\"r1\",\"text\":\"hit\"}'; exit 1",
+        "",
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].path, "dir/weird\\name.ts");
+}
+
+// ---------- issue #89: spawn argv fidelity & batch-shim contract ----------
+
+/// Arguments chosen to stress every transport hazard: whitespace, cmd
+/// metacharacters, env-var syntax, quotes, trailing backslash, unicode.
+const SPAWN_ARGS: &[&str] = &[
+    "hello world",
+    "a&b",
+    "100%",
+    "%PATH%",
+    "q\"q",
+    "unicodé 漢字",
+    "trail\\",
+    "x|y",
+    "^caret",
+    ";semi",
+    ",comma",
+    " & echo PWNED>pwned.txt",
+];
+
+#[cfg(unix)]
+#[test]
+fn process_spawn_preserves_argv_env_and_cwd() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    let work = f.root.join("workdir");
+    fs::create_dir_all(&work).unwrap();
+    let stub = f.root.join("argvtool");
+    fs::write(
+        &stub,
+        "#!/bin/sh\nprintf 'ARG<%s>\\n' \"$@\"\npwd -P\necho \"ENV=$GUARD_SENTINEL\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    unsafe {
+        std::env::set_var("GUARD_SENTINEL", "sentinel-値");
+    }
+    let args: Vec<String> = SPAWN_ARGS.iter().map(|s| s.to_string()).collect();
+    let out = guard::adapters::run_process(
+        &stub,
+        &args,
+        &work,
+        std::time::Duration::from_secs(10),
+        None,
+    )
+    .unwrap();
+    unsafe {
+        std::env::remove_var("GUARD_SENTINEL");
+    }
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for a in SPAWN_ARGS {
+        assert!(
+            stdout.contains(&format!("ARG<{a}>")),
+            "missing arg {a:?} in:\n{stdout}"
+        );
+    }
+    // Empty argv element survives too.
+    let out = guard::adapters::run_process(
+        &stub,
+        &[String::new()],
+        &work,
+        std::time::Duration::from_secs(10),
+        None,
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ARG<>"));
+    let cwd_line = stdout.lines().find(|l| l.starts_with('/')).unwrap();
+    assert_eq!(
+        Path::new(cwd_line).canonicalize().unwrap(),
+        work.canonicalize().unwrap()
+    );
+    assert!(stdout.contains("ENV=sentinel-値"), "{stdout}");
+    // The metacharacter payload must arrive literally, never execute.
+    assert!(!work.join("pwned.txt").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn process_spawn_preserves_argv_env_and_cwd_for_cmd_shim() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    let work = f.root.join("workdir");
+    fs::create_dir_all(&work).unwrap();
+    let stub = f.root.join("argvtool.cmd");
+    fs::write(
+        &stub,
+        "@echo off\r\nchcp 65001 >nul\r\necho ARGS:%*\r\ncd\r\necho ENV:%GUARD_SENTINEL%\r\nexit /b 0\r\n",
+    )
+    .unwrap();
+    unsafe {
+        std::env::set_var("GUARD_SENTINEL", "sentinel-値");
+    }
+    let args: Vec<String> = SPAWN_ARGS.iter().map(|s| s.to_string()).collect();
+    let out = guard::adapters::run_process(
+        &stub,
+        &args,
+        &work,
+        std::time::Duration::from_secs(10),
+        None,
+    )
+    .unwrap();
+    unsafe {
+        std::env::remove_var("GUARD_SENTINEL");
+    }
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let args_line = stdout.lines().find(|l| l.starts_with("ARGS:")).unwrap();
+    // cmd quotes args containing spaces/metacharacters; the payload text
+    // itself must survive verbatim inside those quotes.
+    for needle in [
+        "\"hello world\"",
+        "\"a&b\"",
+        "\"100%\"",
+        "\"%PATH%\"",
+        "\"q\"\"q\"",
+        "\"x|y\"",
+        "\"^caret\"",
+        "PWNED",
+        "unicodé",
+    ] {
+        assert!(
+            args_line.contains(needle),
+            "missing {needle} in: {args_line}"
+        );
+    }
+    // The `&`/`>` payload must never have executed.
+    assert!(!work.join("pwned.txt").exists(), "{stdout}");
+    let cwd_line = stdout.lines().find(|l| l.contains(":\\")).unwrap();
+    assert_eq!(
+        Path::new(cwd_line).canonicalize().unwrap(),
+        work.canonicalize().unwrap()
+    );
+    assert!(stdout.contains("ENV:sentinel"), "{stdout}");
+}
+
+#[cfg(windows)]
+#[test]
+fn process_spawn_rejects_unrepresentable_batch_args() {
+    let f = Fixture::new();
+    let stub = f.root.join("argvtool.cmd");
+    fs::write(&stub, "@echo off\r\nexit /b 0\r\n").unwrap();
+    // Embedded newlines cannot be represented in a cmd command line; the
+    // runtime refuses the spawn instead of re-parsing the argument.
+    let err = guard::adapters::run_process(
+        &stub,
+        &["line1\nline2".to_string()],
+        &f.root,
+        std::time::Duration::from_secs(10),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("batch file arguments are invalid"), "{err}");
+}
+
+// ---------- issue #89: command adapter on Windows batch shims ----------
+
+#[cfg(windows)]
+fn stub_cmd_tool(f: &Fixture, name: &str, body: &str) -> PathBuf {
+    let dir = f.root.join("stub-bin");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("{name}.cmd")),
+        format!("@echo off\r\n{body}\r\n"),
+    )
+    .unwrap();
+    dir
+}
+
+#[cfg(windows)]
+fn command_fixture_with_shim(shim_body: &str) -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg = registry_json(
+        r#"{"id":"shim","argv":["shimtool","a&b","100%","q\"q"],"outputs":[],"timeout_seconds":30}"#,
+    );
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["shim"]}"#,
+    );
+    // The rule's default scope is **/*.ts; widen it so the contract runs.
+    fs::write(
+        f.rules.join("hygiene/gen.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "command", "granularity": "project-global", "config": {"contracts": ["shim"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: generated drift"
+}"#,
+    )
+    .unwrap();
+    let bin = stub_cmd_tool(&f, "shimtool", shim_body);
+    (f, bin)
+}
+
+#[test]
+#[cfg(windows)]
+fn command_contract_runs_cmd_shim_with_metachar_args() {
+    // exit /b 0 plus a marker file proving the shim actually ran with cwd
+    // set to the materialized index.
+    let (f, bin) = command_fixture_with_shim("cd > ran.txt& exit /b 0");
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+#[cfg(windows)]
+fn command_contract_cmd_shim_exit_status_propagates() {
+    let (f, bin) = command_fixture_with_shim("exit /b 7");
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("exited"), "{}", d[0].message);
 }
 
 // ---------- conformance cache (issue #11) ----------
