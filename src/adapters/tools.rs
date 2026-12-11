@@ -429,19 +429,24 @@ impl Drop for ScratchDir {
 /// prefixes may appear); on Unix a backslash is a legal filename character
 /// and is preserved verbatim so distinct index entries never merge.
 fn relativize_reported_path(file: &str, index_dir: &Path) -> String {
-    let mut p = file.to_string();
     #[cfg(windows)]
-    {
-        p = p.replace('\\', "/");
+    let p = {
+        let mut p = file.replace('\\', "/");
         for prefix in ["//?/", "//./"] {
             if let Some(rest) = p.strip_prefix(prefix) {
                 p = rest.to_string();
                 break;
             }
         }
-    }
+        p
+    };
+    #[cfg(not(windows))]
+    let p = file.to_string();
     let mut p = p.trim_start_matches("./").to_string();
+    #[cfg(windows)]
     let index = index_dir.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    let index = index_dir.to_string_lossy().into_owned();
     let index = index.trim_end_matches('/');
     if let Some(rest) = p.strip_prefix(index)
         && let Some(rel) = rest.strip_prefix('/')
