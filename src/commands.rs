@@ -3,8 +3,12 @@
 //! Rule files may only reference contract IDs; the argv, outputs, and workdir
 //! live in `.guard/commands.json`, which must be tracked in the Git index so
 //! the registry itself is part of the inspected snapshot. Commands run as argv
-//! arrays inside the materialized index — never through a shell — so a rule
-//! file cannot smuggle arbitrary shell execution.
+//! arrays inside the materialized index — never through an explicit shell —
+//! so a rule file cannot smuggle arbitrary shell execution. On Windows the
+//! Rust runtime executes `.bat`/`.cmd` shims through `cmd.exe` itself with
+//! validated argument escaping and refuses arguments that cannot be
+//! represented (e.g. embedded newlines), which is the only safe way to run
+//! npm/mise batch shims; guard adds no shell mediation of its own.
 
 use crate::index::{IndexSnapshot, read_blob};
 use serde::Deserialize;
@@ -129,6 +133,10 @@ pub fn run_contract(
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_TIMEOUT);
 
+    // `Command::new` on a `.bat`/`.cmd` shim is handled by the Rust runtime:
+    // it routes the spawn through `cmd.exe` with validated escaping, so
+    // argv reaches the shim unchanged and unrepresentable arguments (e.g.
+    // newlines) fail the spawn explicitly instead of being re-parsed.
     let mut cmd = Command::new(&program);
     cmd.args(&contract.argv[1..])
         .current_dir(materialized)
@@ -296,25 +304,72 @@ pub fn configure_tool_env(cmd: &mut Command, program: &Path, config_root: &Path)
     }
 }
 
-/// Resolve an executable name on the given PATH (or the process PATH).
+/// Resolve `name` to an executable path.
+///
+/// Resolution contract:
+/// - An absolute path is used literally (it must name an existing file).
+/// - A bare name (no path separator) is searched on `PATH` in order. On
+///   Windows each directory is probed with the PATHEXT extensions —
+///   `.COM;.EXE;.BAT;.CMD` by default, restricted to those executable
+///   kinds — before the bare name, matching shell resolution order and
+///   skipping extensionless shell shims that `CreateProcess` cannot run
+///   (os error 193). Names that already carry an extension are matched
+///   literally, without PATHEXT probing.
+/// - A relative path containing a separator keeps the legacy behavior of
+///   being joined under each `PATH` directory (so `PATH=.` still resolves
+///   `./tool`); prefer bare names or absolute paths in contracts.
 pub fn resolve_on_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let path = path_env
         .map(|p| p.to_os_string())
         .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+    let explicit = Path::new(name);
+    if explicit.is_absolute() {
+        return is_executable(explicit).then(|| explicit.to_path_buf());
+    }
     for dir in std::env::split_paths(&path) {
+        #[cfg(windows)]
+        {
+            // PATHEXT-style resolution first: an extensionless file on
+            // Windows is usually a shell shim (mise/npm `.bin` entries),
+            // which CreateProcess cannot execute (os error 193).
+            if explicit.extension().is_none() {
+                for ext in pathext_extensions() {
+                    let c = dir.join(format!("{name}{ext}"));
+                    if c.is_file() {
+                        return Some(c);
+                    }
+                }
+            }
+        }
         let candidate = dir.join(name);
         if is_executable(&candidate) {
             return Some(candidate);
         }
-        #[cfg(windows)]
-        for ext in [".exe", ".cmd", ".bat"] {
-            let c = dir.join(format!("{name}{ext}"));
-            if c.is_file() {
-                return Some(c);
-            }
-        }
     }
     None
+}
+
+/// PATHEXT extensions guard will execute, in PATHEXT order. Only the
+/// executable kinds guard spawns directly are kept; scriptable extensions
+/// outside that set (`.VBS`, `.MSC`, ...) are never resolved. Falls back to
+/// the Windows default order when PATHEXT is unset or yields nothing
+/// usable.
+#[cfg(windows)]
+fn pathext_extensions() -> Vec<String> {
+    const FALLBACK: &[&str] = &[".COM", ".EXE", ".BAT", ".CMD"];
+    let raw = std::env::var_os("PATHEXT").unwrap_or_default();
+    let exts: Vec<String> = std::env::split_paths(&raw)
+        .filter_map(|e| e.to_str().map(str::to_string))
+        .filter(|e| {
+            let up = e.to_ascii_uppercase();
+            matches!(up.as_str(), ".COM" | ".EXE" | ".BAT" | ".CMD")
+        })
+        .collect();
+    if exts.is_empty() {
+        FALLBACK.iter().map(|s| s.to_string()).collect()
+    } else {
+        exts
+    }
 }
 
 #[cfg(unix)]
@@ -329,4 +384,178 @@ fn is_executable(p: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(p: &Path) -> bool {
     p.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_on_path;
+    use std::path::{Path, PathBuf};
+
+    /// Unique temp dir per test; removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "guard-resolve-test-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+
+        fn write(&self, name: &str, executable: bool) -> PathBuf {
+            let _ = executable;
+            let p = self.join(name);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, b"x").unwrap();
+            #[cfg(unix)]
+            if executable {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn path_env(dirs: &[&Path]) -> std::ffi::OsString {
+        std::env::join_paths(dirs.iter().copied()).unwrap()
+    }
+
+    #[test]
+    fn bare_name_resolves_first_path_dir_wins() {
+        let t = TempDir::new("order");
+        let a = t.join("a");
+        let b = t.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        t.write("a/tool", true);
+        t.write("b/tool", true);
+        let got = resolve_on_path("tool", Some(&path_env(&[&a, &b]))).unwrap();
+        assert_eq!(got, a.join("tool"));
+        // Reversed PATH order resolves the other directory.
+        let got = resolve_on_path("tool", Some(&path_env(&[&b, &a]))).unwrap();
+        assert_eq!(got, b.join("tool"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_skips_non_executable_and_uses_exact_name() {
+        let t = TempDir::new("unix");
+        let dir = t.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Non-executable file must not resolve.
+        t.write("bin/tool", false);
+        assert!(resolve_on_path("tool", Some(&path_env(&[&dir]))).is_none());
+        // No extension probing on Unix: tool.sh is not `tool`.
+        t.write("bin/tool.sh", true);
+        assert!(resolve_on_path("tool", Some(&path_env(&[&dir]))).is_none());
+        // Exact name with extension resolves.
+        assert_eq!(
+            resolve_on_path("tool.sh", Some(&path_env(&[&dir]))).unwrap(),
+            dir.join("tool.sh")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pathext_resolution_skips_extensionless_shim() {
+        let t = TempDir::new("pathext");
+        let dir = t.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The mise/npm `.bin` layout: an extensionless shell shim next to
+        // the real `.cmd` entry point. The shim must never win.
+        t.write("bin/tool", true);
+        t.write("bin/tool.cmd", true);
+        let got = resolve_on_path("tool", Some(&path_env(&[&dir]))).unwrap();
+        // Windows filesystems are case-insensitive; the returned path keeps
+        // the PATHEXT extension's casing, which is a valid path either way.
+        assert_eq!(
+            got.to_string_lossy().to_lowercase(),
+            dir.join("tool.cmd").to_string_lossy().to_lowercase()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pathext_order_and_uppercase_extension() {
+        let t = TempDir::new("pathext-order");
+        let dir = t.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Default PATHEXT order is .COM;.EXE;.BAT;.CMD: .com beats .exe in
+        // the same directory, and PATH precedence beats extension order
+        // across directories.
+        t.write("bin/tool.com", true);
+        t.write("bin/tool.exe", true);
+        t.write("bin/tool.bat", true);
+        let other = t.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        t.write("other/tool.exe", true);
+        let got = resolve_on_path("tool", Some(&path_env(&[&dir, &other]))).unwrap();
+        assert_eq!(
+            got.to_string_lossy().to_lowercase(),
+            dir.join("tool.com").to_string_lossy().to_lowercase()
+        );
+        let got = resolve_on_path("tool", Some(&path_env(&[&other, &dir]))).unwrap();
+        assert_eq!(
+            got.to_string_lossy().to_lowercase(),
+            other.join("tool.exe").to_string_lossy().to_lowercase()
+        );
+        // Uppercase extension on disk resolves through the PATHEXT probe.
+        let t2 = TempDir::new("upper");
+        let d2 = t2.join("bin");
+        std::fs::create_dir_all(&d2).unwrap();
+        t2.write("bin/tool.CMD", true);
+        let got = resolve_on_path("tool", Some(&path_env(&[&d2]))).unwrap();
+        assert!(got.to_string_lossy().to_lowercase().ends_with("tool.cmd"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_extensioned_name_is_literal() {
+        let t = TempDir::new("extname");
+        let dir = t.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        // `tool.exe` must not be probed as `tool.exe.exe`/`tool.exe.cmd`.
+        t.write("bin/tool.exe", true);
+        t.write("bin/tool.exe.cmd", true);
+        let got = resolve_on_path("tool.exe", Some(&path_env(&[&dir]))).unwrap();
+        assert_eq!(got, dir.join("tool.exe"));
+    }
+
+    #[test]
+    fn absolute_path_resolves_without_path_search() {
+        let t = TempDir::new("absolute");
+        let tool = t.write("deep/nested/tool", true);
+        // Not on PATH at all: the absolute path alone must resolve.
+        let got = resolve_on_path(tool.to_str().unwrap(), Some(&path_env(&[]))).unwrap();
+        assert_eq!(got, tool);
+        // Missing absolute path does not resolve.
+        let missing = t.join("deep/nested/missing");
+        assert!(resolve_on_path(missing.to_str().unwrap(), None).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_absolute_path_requires_executable_bit() {
+        let t = TempDir::new("abs-nonexec");
+        let tool = t.write("tool", false);
+        assert!(resolve_on_path(tool.to_str().unwrap(), None).is_none());
+    }
 }

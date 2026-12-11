@@ -352,13 +352,17 @@ impl<'a> ExternalRunner<'a> {
                     self.path_env.as_deref(),
                 )
             }
-            AdapterId::AstGrep => tools::run_ast_grep(
-                &binary,
-                config,
-                &index_dir,
-                spec.timeout,
-                self.path_env.as_deref(),
-            ),
+            AdapterId::AstGrep => {
+                let cfg = self.config_dir()?;
+                tools::run_ast_grep(
+                    &binary,
+                    config,
+                    &index_dir,
+                    &cfg,
+                    spec.timeout,
+                    self.path_env.as_deref(),
+                )
+            }
             AdapterId::Clippy => tools::run_clippy(
                 &binary,
                 config,
@@ -605,6 +609,8 @@ fn run_process_with_env(
     path_env: Option<&std::ffi::OsStr>,
     extra_env: &[(&str, &str)],
 ) -> Result<Output, String> {
+    // `Command::new` handles `.bat`/`.cmd` shims on Windows through the
+    // runtime's validated batch escaping; guard adds no shell of its own.
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(work_dir)

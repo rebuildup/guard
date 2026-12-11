@@ -297,7 +297,14 @@ pub fn run_catalog(
                     });
                 }
             }
-            Ok(findings) => {
+            Ok(mut findings) => {
+                // Tool-reported paths use OS separators; rule scopes,
+                // exceptions, and the baseline are `/`-normalized.
+                for f in &mut findings {
+                    if let Some(p) = &mut f.path {
+                        *p = crate::rule::loader::normalize_path(p);
+                    }
+                }
                 for (rule, _, _) in &members {
                     let Some(ctx) = contexts.iter().find(|c| std::ptr::eq(c.rule, *rule)) else {
                         continue;
