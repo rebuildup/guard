@@ -22,11 +22,15 @@ pub fn run(config: &SiblingConfig, ctx: &RuleContext, snapshot: &IndexSnapshot) 
         .filter(|p| ctx.scope.matches(p))
         .collect();
     let by_parent = group_by_parent(scoped.iter().copied());
+    // Exceptions suppress violations on their own paths only; they must not
+    // remove a directory from collision comparison, or non-excepted
+    // siblings would silently lose their violations. Generated violations
+    // on excepted paths are filtered by the caller's `is_excepted` retain.
     let mut dirs = BTreeSet::new();
     for entry in &snapshot.entries {
         let mut parent = names::parent(&entry.path);
         while !parent.is_empty() {
-            if ctx.scope.matches(parent) && !ctx.is_excepted(&format!("{parent}/")) {
+            if ctx.scope.matches(parent) {
                 dirs.insert(parent);
             }
             parent = names::parent(parent);
