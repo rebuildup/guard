@@ -129,9 +129,8 @@ pub fn run_contract(
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_TIMEOUT);
 
-    let mut cmd = Command::new(&program);
-    cmd.args(&contract.argv[1..])
-        .current_dir(materialized)
+    let mut cmd = tool_command(&program, &contract.argv[1..]);
+    cmd.current_dir(materialized)
         .stdin(std::process::Stdio::null());
     configure_tool_env(&mut cmd, &program, materialized);
     if let Some(p) = path_env {
@@ -302,19 +301,42 @@ pub fn resolve_on_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option
         .map(|p| p.to_os_string())
         .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
     for dir in std::env::split_paths(&path) {
+        #[cfg(windows)]
+        {
+            // PATHEXT-style resolution first: an extensionless file on
+            // Windows is usually a shell shim (mise/npm `.bin` entries),
+            // which CreateProcess cannot execute (os error 193).
+            for ext in [".exe", ".com", ".cmd", ".bat"] {
+                let c = dir.join(format!("{name}{ext}"));
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
         let candidate = dir.join(name);
         if is_executable(&candidate) {
             return Some(candidate);
         }
-        #[cfg(windows)]
-        for ext in [".exe", ".cmd", ".bat"] {
-            let c = dir.join(format!("{name}{ext}"));
-            if c.is_file() {
-                return Some(c);
-            }
-        }
     }
     None
+}
+
+/// Build a `Command` for `program` plus `args`. On Windows, `.cmd`/`.bat`
+/// shims (npm/mise `.bin` entries) cannot be spawned directly by
+/// CreateProcess, so they are routed through `cmd /c`.
+pub fn tool_command(program: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
+    if matches!(
+        program.extension().and_then(|e| e.to_str()),
+        Some("cmd" | "bat")
+    ) {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/d").arg("/s").arg("/c").arg(program).args(args);
+        return cmd;
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
 }
 
 #[cfg(unix)]

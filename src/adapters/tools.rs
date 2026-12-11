@@ -9,7 +9,10 @@
 use super::{Finding, run_process, run_process_with_env};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+static AST_GREP_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn stdout_string(out: &std::process::Output) -> Result<String, String> {
     String::from_utf8(out.stdout.clone()).map_err(|_| "tool produced non-UTF-8 output".to_string())
@@ -311,8 +314,18 @@ pub fn run_ast_grep(
         .get("rules")
         .and_then(Value::as_array)
         .ok_or_else(|| "ast-grep config requires rules array".to_string())?;
-    let mut docs = Vec::new();
-    for rule in rules {
+    // Rules are passed as files, not `--inline-rules`: the inline payload is
+    // a multi-line YAML string, and argv transport through `cmd /c` (the
+    // only way to spawn npm `.cmd` shims on Windows) splits commands at
+    // embedded newlines. File paths are always safe argv on every platform.
+    let work = std::env::temp_dir().join(format!(
+        "guard-ast-grep-{}-{}",
+        std::process::id(),
+        AST_GREP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let rules_dir = work.join("rules");
+    std::fs::create_dir_all(&rules_dir).map_err(|e| format!("ast-grep rules dir create: {e}"))?;
+    for (i, rule) in rules.iter().enumerate() {
         let mut doc = rule.clone();
         // Ensure every rule reports at error severity so `--min-severity` is
         // never needed; matches are violations regardless of severity.
@@ -320,20 +333,22 @@ pub fn run_ast_grep(
             obj.entry("severity".to_string())
                 .or_insert(Value::String("error".into()));
         }
-        docs.push(serde_yml::to_string(&doc).map_err(|e| format!("ast-grep rule yaml: {e}"))?);
+        let yaml = serde_yml::to_string(&doc).map_err(|e| format!("ast-grep rule yaml: {e}"))?;
+        std::fs::write(rules_dir.join(format!("rule-{i}.yml")), yaml)
+            .map_err(|e| format!("ast-grep rule write: {e}"))?;
     }
-    // serde_yml output has no trailing newline; without the separator
-    // newline the last scalar of one document fuses with `---` and the
-    // whole inline-rules payload fails YAML parsing (ast-grep exit 8).
-    let inline = docs.join("\n---\n");
+    let config_path = work.join("sgconfig.yml");
+    std::fs::write(&config_path, "ruleDirs:\n  - rules\n")
+        .map_err(|e| format!("ast-grep config write: {e}"))?;
     let args = vec![
         "scan".to_string(),
-        "--inline-rules".to_string(),
-        inline,
+        "-c".to_string(),
+        config_path.to_string_lossy().into_owned(),
         "--json=stream".to_string(),
         ".".to_string(),
     ];
     let out = run_process(binary, &args, index_dir, timeout, path_env)?;
+    let _ = std::fs::remove_dir_all(&work);
     if !out.status.success() && out.stdout.is_empty() {
         return Err(format!(
             "ast-grep failed (exit {}): {}",

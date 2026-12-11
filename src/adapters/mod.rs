@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -605,9 +605,8 @@ fn run_process_with_env(
     path_env: Option<&std::ffi::OsStr>,
     extra_env: &[(&str, &str)],
 ) -> Result<Output, String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(work_dir)
+    let mut cmd = commands::tool_command(program, args);
+    cmd.current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
