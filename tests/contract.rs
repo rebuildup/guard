@@ -1329,6 +1329,45 @@ fn ast_grep_generated_sgconfig_preserves_language_globs() {
     assert!(generated.contains("*.customts"), "{generated}");
 }
 
+/// The generated `sgconfig.yml` must carry the index's `utilDirs`
+/// resolved against the materialized index: rules referencing utility
+/// rules via `matches:` fail to parse without them (issue #98).
+#[test]
+fn ast_grep_generated_sgconfig_resolves_util_dirs() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    f.stage(
+        "sgconfig.yml",
+        "ruleDirs:\n  - rules\nutilDirs:\n  - utils\n  - shared/utils\n",
+    );
+    f.stage("utils/no-foo.yml", "id: no-foo\n");
+    write_ext_rule(&f, "lint", "sg.json", "ast-grep", AST_GREP_RULE_CFG);
+    let dump = f.root.join("sgconfig.dump");
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = (
+        format!("cat \"$3\" > \"{}\"; exit 0", dump.display()),
+        String::new(),
+    );
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = {
+        let dump_fwd = dump.to_string_lossy().replace('\\', "/");
+        (
+            String::new(),
+            format!("type \"%~3\" > \"{dump_fwd}\"& exit /b 0"),
+        )
+    };
+    let bin = stub_ast_grep(&f, &scan_unix, &scan_win);
+    let (_v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+
+    let generated = fs::read_to_string(&dump).unwrap();
+    assert!(generated.contains("utilDirs"), "{generated}");
+    // Entries must be absolute paths under the materialized index, not
+    // the project-relative `utils`/`shared/utils` strings.
+    assert!(!generated.contains("- utils"), "{generated}");
+    assert!(generated.contains("utils"), "{generated}");
+}
+
 #[test]
 fn ast_grep_real_tool_scans_custom_extension_via_index_language_globs() {
     if !(tool_works(&["ast-grep", "sg"])) {
@@ -1390,6 +1429,46 @@ fn ast_grep_real_tool_ignores_foreign_suppression_comments() {
     // not add a second violation.
     assert_eq!(v.len(), 1, "{v:?}");
     assert_eq!(v[0].path, "src/a.ts");
+}
+
+#[test]
+fn ast_grep_real_tool_resolves_index_util_dirs() {
+    if !(tool_works(&["ast-grep", "sg"])) {
+        eprintln!("skip: ast-grep not usable");
+        return;
+    }
+    let f = Fixture::new();
+    // The guard rule references a utility rule through `matches:`; the
+    // utility rule lives in the index's `utilDirs`, which the generated
+    // sgconfig must carry or the scan errors with exit 8 (issue #98).
+    f.stage(
+        "sgconfig.yml",
+        "ruleDirs:\n  - rules\nutilDirs:\n  - utils\n",
+    );
+    f.stage(
+        "utils/no-foo.yml",
+        "id: no-foo\nlanguage: TypeScript\nrule:\n  pattern: foo()\n",
+    );
+    f.stage("src/a.ts", "foo();\nbar();\n");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/sg.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "ast-grep", "granularity": "project-global", "config": {"rules": [
+    {"id": "no-foo-use", "language": "TypeScript", "rule": {"matches": "no-foo"}},
+    {"id": "no-bar", "language": "TypeScript", "rule": {"pattern": "bar()"}}
+  ]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    // Both `foo()` (via the utility rule) and `bar()` must be found.
+    assert_eq!(v.len(), 2, "{v:?}");
 }
 
 // ---------- issue #89: spawn argv fidelity & batch-shim contract ----------
