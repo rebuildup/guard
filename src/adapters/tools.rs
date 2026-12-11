@@ -412,14 +412,16 @@ pub fn run_ast_grep(
 }
 
 /// Serialize the generated `sgconfig.yml`: our `ruleDirs` project plus the
-/// index's own `languageGlobs`, if any.
+/// index's own `languageGlobs` and `utilDirs`, if any.
 ///
 /// `-c` replaces the project configuration ast-grep would otherwise
-/// discover, so `languageGlobs` from the materialized index's
+/// discover, so project settings from the materialized index's
 /// `sgconfig.yml`/`sgconfig.yaml` must be carried over explicitly —
-/// without it, files with custom extensions silently leave the scan set
-/// (the former `--inline-rules` path still read the project config).
-/// Only the index is consulted, never the working tree. An existing but
+/// without `languageGlobs`, files with custom extensions silently leave
+/// the scan set, and without `utilDirs`, rules referencing utility rules
+/// via `matches:` fail to parse and the whole scan errors out (the
+/// former `--inline-rules` path still read the project config). Only the
+/// index is consulted, never the working tree. An existing but
 /// unparseable project config fails closed: it indicates repository
 /// configuration rot that the old code path would also have surfaced.
 fn generated_sgconfig(index_dir: &Path) -> Result<String, String> {
@@ -443,6 +445,26 @@ fn generated_sgconfig(index_dir: &Path) -> Result<String, String> {
         })?;
         if let Some(globs) = project.get("languageGlobs") {
             doc.insert("languageGlobs".to_string(), globs.clone());
+        }
+        if let Some(util_dirs) = project
+            .get("utilDirs")
+            .and_then(serde_yml::Value::as_sequence)
+        {
+            // utilDirs are project-root-relative; the generated config
+            // lives in the runner scratch, so rewrite each entry to an
+            // absolute path under the materialized index. `..` segments
+            // keep their meaning (resolved against index_dir exactly as
+            // the project config resolved them against its own root).
+            let resolved: Vec<serde_yml::Value> = util_dirs
+                .iter()
+                .map(|entry| match entry.as_str() {
+                    Some(dir) => {
+                        serde_yml::Value::String(index_dir.join(dir).to_string_lossy().into_owned())
+                    }
+                    None => entry.clone(),
+                })
+                .collect();
+            doc.insert("utilDirs".to_string(), serde_yml::Value::Sequence(resolved));
         }
         break;
     }
