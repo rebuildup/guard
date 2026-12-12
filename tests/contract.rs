@@ -2154,6 +2154,145 @@ fn cache_writeback_reports_mid_run_index_change() {
     );
 }
 
+#[test]
+fn cache_directory_local_rule_observes_root_level_sibling_removal() {
+    let f = Fixture::new();
+    f.write_rule(
+        "naming/evidence.json",
+        r#"{"schema_version":1,"title":"t","summary":"s","scope":{"include":["*.md"]},"checks":[{"engine":"builtin","checker":"tree.evidence","granularity":"directory-local","config":{"evidence":"*.json"}}],"examples":{"valid":[],"invalid":[]},"message":"m"}"#,
+    );
+    f.stage("README.md", "# hi");
+    f.stage("proof.json", "{}");
+    let clean = f.check_cached();
+    assert!(clean.0.is_empty() && clean.1.is_empty(), "{clean:?}");
+
+    // Removing a root-level non-scope file changes the root directory's
+    // membership, which the directory-local rule observes: README.md loses
+    // its `*.json` sibling evidence.
+    f.unstage("proof.json");
+    fs::remove_file(f.root.join("proof.json")).unwrap();
+    let (v, _) = f.check_cached();
+    assert!(
+        v.iter().any(|x| x.path == "README.md"),
+        "cached run missed root-level evidence removal: {v:?}"
+    );
+    assert_same_results(&(v, f.check_cached().1.clone()), &f.check());
+}
+
+#[test]
+fn external_check_fallback_scratch_is_not_cached_under_predicted_ambient() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg = registry_json(r#"{"id":"noop","argv":["git","--version"],"outputs":[]}"#);
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["noop"]}"#,
+    );
+
+    // A project marker in a shared ancestor makes the stable scratch path's
+    // ambient state dirty. Pointing GUARD_STATE_DIR at a plain file makes the
+    // stable dir impossible to create, so the run falls back to a unique
+    // temp scratch while `ambient_identity` still fingerprints the polluted
+    // stable path. The scenario runs through the real binary so the env
+    // mutation stays inside the child process and cannot race parallel tests.
+    let ambient_parent = std::env::temp_dir().join(format!(
+        "guard-ambient-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&ambient_parent).unwrap();
+    fs::write(
+        ambient_parent.join("Cargo.toml"),
+        "[workspace]
+",
+    )
+    .unwrap();
+    let gsd_file = ambient_parent.join("gsd-file");
+    fs::write(&gsd_file, "not a directory").unwrap();
+    let state_dir = ambient_parent.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // The fallback scratch lives under the system temp dir, whose ancestors
+    // may themselves carry project markers on a dev machine. Find the
+    // nearest ancestor (of the temp dir, then of GUARD_STATE_DIR) whose
+    // ambient state is clean and that accepts a child dir, and point the
+    // child's TMPDIR/TMP/TEMP at it so the fallback ambient is provably
+    // clean. The dir is left behind: it is unique per run and tiny.
+    let mut bases: Vec<PathBuf> = std::env::temp_dir()
+        .ancestors()
+        .map(Path::to_path_buf)
+        .collect();
+    if let Some(gsd) = std::env::var_os("GUARD_STATE_DIR") {
+        bases.extend(Path::new(&gsd).ancestors().map(Path::to_path_buf));
+    }
+    let mut clean_tmp = None;
+    'outer: for base in bases {
+        if !guard::adapters::ambient_state(&base).is_clean() {
+            continue;
+        }
+        let candidate = base.join(format!(
+            "guard-clean-tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        if fs::create_dir_all(&candidate).is_ok() {
+            clean_tmp = Some(candidate);
+            break 'outer;
+        }
+    }
+    let Some(clean_tmp) = clean_tmp else {
+        let _ = fs::remove_dir_all(&ambient_parent);
+        return;
+    };
+
+    let config_dir = ambient_parent.join("config");
+    let git_config = ambient_parent.join("gitconfig");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(&git_config, "").unwrap();
+    let run = |gsd: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_guard"))
+            .arg("check")
+            .arg("--rules")
+            .arg(&f.rules)
+            .current_dir(&f.root)
+            .env("GUARD_STATE_DIR", gsd)
+            .env("GUARD_CONFIG_DIR", &config_dir)
+            .env("GIT_CONFIG_GLOBAL", &git_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("TMPDIR", &clean_tmp)
+            .env("TMP", &clean_tmp)
+            .env("TEMP", &clean_tmp)
+            .output()
+            .unwrap()
+    };
+
+    // Contended run: the clean temp fallback succeeds and must not store a
+    // clean entry under the predicted (polluted) ambient identity.
+    let r1 = run(&gsd_file);
+    assert!(
+        r1.status.success(),
+        "run1 failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    // Uncontended run: the stable scratch resolves and its dirty ambient
+    // must surface as the `not isolated` diagnostic instead of being masked
+    // by the cache entry run1 must not have written.
+    let r2 = run(&state_dir);
+    let _ = fs::remove_dir_all(&ambient_parent);
+    let output = format!(
+        "status={:?} stdout={} stderr={}",
+        r2.status,
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    assert!(output.contains("not isolated"), "run2: {output}");
+}
+
 /// Stub that counts only real check invocations (`--version` probes excluded).
 #[cfg(unix)]
 const CLEAN_OXLINT_STUB: &str = r#"

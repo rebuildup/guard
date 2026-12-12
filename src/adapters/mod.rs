@@ -13,6 +13,10 @@
 pub(crate) mod identity;
 mod tools;
 
+/// Test-visible facade for probing ambient marker state.
+#[doc(hidden)]
+pub use identity::{AmbientState, ambient_state};
+
 use crate::commands::{self, CommandRegistry};
 use crate::index::{IndexSnapshot, materialize_index_into};
 use crate::rule::loader::LoadedRule;
@@ -258,6 +262,19 @@ impl<'a> ExternalRunner<'a> {
     /// overlap other startup work; `engine_identities` reuses the result.
     pub(crate) fn precompute_ambient_identity(&mut self) {
         self.ambient_identity();
+    }
+
+    /// True when tool execution acquired a scratch dir whose ambient state
+    /// differs from the path `engine_identities` fingerprinted (e.g. the
+    /// stable lock was contended and a clean temp fallback ran). Results
+    /// produced under the fallback must not be cached under the predicted
+    /// identity, or a later run would hit the cache and mask the
+    /// `not isolated` diagnostic the stable path would raise.
+    pub(crate) fn ambient_diverged(&self) -> bool {
+        match (&self.ambient, &self.ambient_identity) {
+            (Some(actual), Some(predicted)) => actual.fingerprint != predicted.fingerprint,
+            _ => false,
+        }
     }
 
     /// Materialize the index once per run; returns `<scratch>/index`.

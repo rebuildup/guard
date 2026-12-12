@@ -285,9 +285,11 @@ pub fn finish_catalog_load(parse: CatalogParse, registry: Option<&CommandRegistr
     let CatalogParse { plans, parsed } = parse;
     let mut diagnostics = Vec::new();
     let mut rules = Vec::new();
-    let mut seen_ids: BTreeMap<String, PathBuf> = BTreeMap::new();
+    // Rule id -> (plan index, path) of the file that claimed it, so a
+    // same-root collision can be reported on that root's own outcome.
+    let mut seen_ids: BTreeMap<String, (usize, PathBuf)> = BTreeMap::new();
     let mut outcomes = Vec::with_capacity(plans.len());
-    for (plan, plan_parsed) in plans.iter().zip(parsed) {
+    for (plan_idx, (plan, plan_parsed)) in plans.iter().zip(parsed).enumerate() {
         let mut outcome = RootLoadOutcome {
             canonical: plan.canonical.clone(),
             ..RootLoadOutcome::default()
@@ -302,17 +304,24 @@ pub fn finish_catalog_load(parse: CatalogParse, registry: Option<&CommandRegistr
             let res = res.and_then(|p| finish_rule_file(p, registry));
             match res {
                 Ok(rule) => {
-                    outcome.rule_count += 1;
-                    if let Some(prev) = seen_ids.get(&rule.id) {
-                        diagnostics.push(format!(
+                    if let Some((prev_plan, prev)) = seen_ids.get(&rule.id) {
+                        let d = format!(
                             "duplicate rule id `{}`: {} and {}",
                             rule.id,
                             prev.display(),
                             path.display()
-                        ));
+                        );
+                        diagnostics.push(d.clone());
+                        // A collision inside one root is that root's own
+                        // diagnostic; cross-root duplicates stay global so
+                        // the earlier root keeps sole ownership of the id.
+                        if *prev_plan == plan_idx {
+                            outcome.diagnostics.push(d);
+                        }
                         continue;
                     }
-                    seen_ids.insert(rule.id.clone(), path.clone());
+                    outcome.rule_count += 1;
+                    seen_ids.insert(rule.id.clone(), (plan_idx, path.clone()));
                     rules.push(rule);
                 }
                 Err(e) => {
@@ -841,4 +850,58 @@ pub fn implied_directories(paths: &[String]) -> BTreeSet<String> {
         }
     }
     dirs
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    const RULE: &str = concat!(
+        r#"{"schema_version":1,"title":"t","summary":"s","#,
+        r#""scope":{"include":["**"]},"#,
+        r#""checks":[{"engine":"builtin","checker":"tree.evidence","granularity":"directory-local","config":{"evidence":"*.json"}}],"#,
+        r#""examples":{"valid":[],"invalid":[]},"message":"m"}"#
+    );
+
+    #[test]
+    fn same_root_lossy_id_collision_is_a_per_root_diagnostic() {
+        let dir = std::env::temp_dir().join(format!(
+            "guard-loader-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = dir.join("rules");
+        fs::create_dir_all(root.join("a")).unwrap();
+        // Two distinct filenames differing only in a non-UTF-8 byte collapse
+        // to the same lossy rule id.
+        for byte in [0xffu8, 0xfeu8] {
+            let bytes = [byte, b'.', b'j', b's', b'o', b'n'];
+            let name = std::ffi::OsStr::from_bytes(&bytes);
+            fs::write(root.join("a").join(name), RULE).unwrap();
+        }
+        let load = load_catalogs_detailed(std::slice::from_ref(&root), None);
+        assert!(load.catalog.is_err());
+        let outcome = &load.roots[0];
+        assert_eq!(outcome.rule_count, 1, "{outcome:?}");
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("duplicate rule id")),
+            "{:?}",
+            outcome.diagnostics
+        );
+        // The rejected duplicate must not satisfy a required root's minimum.
+        let req = crate::config::RequiredRoot {
+            path: root,
+            min_rules: 2,
+        };
+        let err = verify_required_roots_detailed(&load, &[req], None).unwrap_err();
+        assert!(err.to_string().contains("required rule root"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
 }
