@@ -467,6 +467,55 @@ fn attestation_conflicting_hashes_never_suppress() {
     assert_eq!(v.len(), 1);
 }
 
+/// The conformance cache must not pin an attested suppression: manifest
+/// edits, manifest deletion, and target-blob modification each change an
+/// observable input (`__attestation__` revision or the index signature)
+/// and force re-evaluation, so the violation reappears on the next run.
+#[test]
+fn attestation_cache_reinvalidates_on_manifest_and_blob_changes() {
+    let f = Fixture::new();
+    let target = "docs/evidence/run1/staging/configuration.ts";
+    let manifest = "docs/evidence/run1/attestation.json";
+    let rule = attested_token_rule("docs/evidence/**/attestation.json");
+    write_attested_rule(&f, &rule);
+
+    // Clean run: the manifest registers the target with its real hash, so
+    // the attested exception suppresses the only violation and the rule is
+    // cached clean.
+    f.stage(target, "frozen");
+    stage_manifest(&f, manifest, &[(target, &sha256_hex("frozen"))]);
+    let (v, d) = f.check_cached();
+    assert!(v.is_empty(), "unexpected violations: {v:?}");
+    assert!(d.is_empty(), "unexpected diagnostics: {d:?}");
+    let (v, _) = f.check_cached();
+    assert!(v.is_empty(), "cached run diverged: {v:?}");
+
+    // Manifest edit that drops the registration must re-detect the
+    // violation even though the target blob is untouched.
+    stage_manifest(&f, manifest, &[]);
+    let (v, _) = f.check_cached();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, target);
+
+    // Restore suppression, then modify the target blob so its content no
+    // longer matches the manifest hash.
+    f.stage(target, "frozen");
+    stage_manifest(&f, manifest, &[(target, &sha256_hex("frozen"))]);
+    let (v, _) = f.check_cached();
+    assert!(v.is_empty(), "suppression did not recover: {v:?}");
+    f.stage(target, "tampered");
+    let (v, _) = f.check_cached();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, target);
+
+    // Deleting the manifest entirely must also fail closed through the
+    // cache: no manifest attests nothing.
+    f.unstage(manifest);
+    let (v, _) = f.check_cached();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, target);
+}
+
 #[test]
 fn attestation_unknown_kind_fails_rule_setup() {
     let f = Fixture::new();
