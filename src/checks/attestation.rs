@@ -41,7 +41,7 @@ pub struct AttestationSpec {
     /// Paths listed with different hashes across manifests: never attested.
     pub conflicts: BTreeSet<String>,
     /// path -> actual sha256 of index content, shared across all specs.
-    pub actual: std::rc::Rc<HashMap<String, String>>,
+    pub actual: std::sync::Arc<HashMap<String, String>>,
     /// Manifest blob oids, for cache-invalidation fingerprints.
     pub revision: String,
 }

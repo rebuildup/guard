@@ -184,7 +184,7 @@ impl ConformanceCache {
         &self,
         rule: &LoadedRule,
         scope: &ScopeMatcher,
-        _current_hash: &str,
+        current_hash: &str,
         current: &IndexMap,
         versions: &BTreeMap<String, String>,
     ) -> bool {
@@ -200,6 +200,12 @@ impl ConformanceCache {
         let Some(old) = self.state.snapshots.get(&entry.snapshot) else {
             return true;
         };
+        // Snapshots are keyed by their index fingerprint, so a matching
+        // snapshot hash means the stored map is the current index; skip the
+        // full map comparison for every rule sharing this snapshot.
+        if entry.snapshot == *current_hash {
+            return false;
+        }
         if old == current {
             return false; // identical index: nothing can have changed
         }
