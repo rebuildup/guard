@@ -216,7 +216,16 @@ fn run_check_inner(
             return ExitCode::from(1);
         }
     };
-    let (snapshot, git_dir) = match index::load_snapshot_and_git_dir(root) {
+    // Rule-file parsing is registry-independent, so it overlaps the index
+    // snapshot; check resolution and the catalog merge run after the
+    // registry loads. The required-root adoption check reuses the same
+    // per-root outcomes, so rule files are parsed exactly once.
+    let (snapshot_git, parse) = std::thread::scope(|s| {
+        let snapshot = s.spawn(|| index::load_snapshot_and_git_dir(root));
+        let parse = loader::begin_catalog_load(&roots);
+        (snapshot.join().unwrap(), parse)
+    });
+    let (snapshot, git_dir) = match snapshot_git {
         Ok(v) => v,
         Err(e) => {
             eprintln!("guard: index snapshot failed: {e}");
@@ -234,9 +243,6 @@ fn run_check_inner(
             return ExitCode::from(1);
         }
     };
-    // Adoption contract: config-declared required roots (e.g. the synced
-    // common catalog) must each contribute their minimum rules. Explicit
-    // --rules runs are manual verification and skip this.
     let required = match config::required_rule_roots(rules) {
         Ok(r) => r,
         Err(e) => {
@@ -245,14 +251,20 @@ fn run_check_inner(
             return ExitCode::from(1);
         }
     };
+    let load = loader::finish_catalog_load(parse, registry.as_ref());
+    let verify_result = loader::verify_required_roots_detailed(&load, &required, registry.as_ref());
+    let catalog_result = load.catalog;
+    // Adoption contract: config-declared required roots (e.g. the synced
+    // common catalog) must each contribute their minimum rules. Explicit
+    // --rules runs are manual verification and skip this.
     if !required.is_empty()
-        && let Err(e) = loader::verify_required_roots(&required, registry.as_ref())
+        && let Err(e) = verify_result
     {
         eprintln!("guard: required catalog check failed\n{e}");
         operation.diagnostic("required_catalog_check_failed");
         return ExitCode::from(1);
     }
-    let catalog = match loader::load_catalog_with_registry(&roots, registry.as_ref()) {
+    let catalog = match catalog_result {
         Ok(c) => c,
         Err(e) => {
             eprintln!("guard: rule catalog load failed\n{e}");
@@ -261,7 +273,8 @@ fn run_check_inner(
         }
     };
     operation.catalog(&catalog.rules);
-    let mut runner = adapters::ExternalRunner::new(&snapshot, registry);
+    let mut runner =
+        adapters::ExternalRunner::new(&snapshot, registry).with_git_dir(git_dir.clone());
     // Machine-local conformance cache under the worktree's git dir. A load
     // failure degrades to a full check, never to a wrong result.
     // Baseline emission needs every external finding, including ones a

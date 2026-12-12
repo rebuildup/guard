@@ -111,6 +111,13 @@ pub struct ExternalRunner<'a> {
     index_ready: bool,
     /// Ambient markers above the scratch dir, computed once per run.
     ambient: Option<identity::AmbientState>,
+    /// Ambient markers above the *would-be* scratch dir, computed without
+    /// acquiring it. Engine identity uses this so cache hits do not pay for
+    /// scratch lock/sweep work they never use.
+    ambient_identity: Option<identity::AmbientState>,
+    /// Git dir already resolved by the index snapshot loader; `None` falls
+    /// back to probing `git rev-parse` (tests, doctor).
+    git_dir: Option<PathBuf>,
     /// Probed tool versions, keyed by adapter (one probe per tool per run).
     versions: std::collections::HashMap<AdapterId, String>,
     /// Command contract results shared across batches (one run per contract).
@@ -131,6 +138,8 @@ impl<'a> ExternalRunner<'a> {
             scratch_lock: None,
             index_ready: false,
             ambient: None,
+            ambient_identity: None,
+            git_dir: None,
             versions: std::collections::HashMap::new(),
             command_results: std::collections::HashMap::new(),
         }
@@ -156,12 +165,28 @@ impl<'a> ExternalRunner<'a> {
         self
     }
 
+    /// Production hook: supply the git dir already resolved while loading
+    /// the index snapshot so scratch naming does not spawn `git rev-parse`
+    /// a second time on every run.
+    pub fn with_git_dir(mut self, dir: PathBuf) -> Self {
+        self.git_dir = Some(dir);
+        self
+    }
+
+    /// Git dir for scratch naming: the snapshot loader's answer when
+    /// provided, else a fresh `git rev-parse` probe.
+    fn resolved_git_dir(&self) -> Option<PathBuf> {
+        self.git_dir
+            .clone()
+            .or_else(|| crate::index::git_dir(&self.repo_root).ok())
+    }
+
     fn scratch_dir(&mut self) -> Result<&Path, String> {
         if self.scratch.is_none() {
             let dir = match &self.scratch_root {
                 Some(root) => unique_scratch_dir(root),
-                None => match stable_scratch_dir(&self.repo_root) {
-                    Ok(dir) => match acquire_scratch_lock(&dir) {
+                None => match self.resolved_git_dir().map(|gd| stable_scratch_dir(&gd)) {
+                    Some(dir) => match acquire_scratch_lock(&dir) {
                         Ok(()) => {
                             self.scratch_is_stable = true;
                             self.scratch_lock = Some(dir.join(".guard-lock"));
@@ -177,7 +202,8 @@ impl<'a> ExternalRunner<'a> {
                         // unique scratch. Correct but cold — cargo rebuilds.
                         Err(()) => unique_scratch_dir(&std::env::temp_dir()),
                     },
-                    Err(_) => unique_scratch_dir(&std::env::temp_dir()),
+                    // No git dir could be resolved: same cold fallback.
+                    None => unique_scratch_dir(&std::env::temp_dir()),
                 },
             };
             self.scratch = Some(dir);
@@ -185,24 +211,60 @@ impl<'a> ExternalRunner<'a> {
         Ok(self.scratch.as_ref().unwrap())
     }
 
-    /// Ambient state above the scratch dir, computed once per run. Tool
-    /// processes discover project config by walking up from the materialized
-    /// index; markers in shared ancestors (system temp and above) would merge
-    /// into that discovery, so they are detected, fingerprinted into engine
-    /// identity, and rejected at execution time.
+    /// Ambient state above the scratch dir actually in use, computed once
+    /// per run. Tool processes discover project config by walking up from
+    /// the materialized index; markers in shared ancestors (system temp and
+    /// above) would merge into that discovery, so they are detected,
+    /// fingerprinted into engine identity, and rejected at execution time.
+    /// Callers must acquire `scratch_dir()` first so the state describes the
+    /// real scratch location, including the lock-contention fallback.
     fn ambient(&mut self) -> identity::AmbientState {
         if self.ambient.is_none() {
             let scratch = self
-                .scratch_dir()
+                .scratch
+                .as_ref()
                 .map(|p| p.to_path_buf())
-                .unwrap_or_else(|_| PathBuf::from("."));
+                .unwrap_or_else(|| PathBuf::from("."));
             self.ambient = Some(identity::ambient_state(&scratch));
         }
         self.ambient.clone().unwrap()
     }
 
+    /// The scratch path a run would use without acquiring it: the stable
+    /// per-worktree dir, or a unique dir when `scratch_root` is pinned or no
+    /// git dir resolves. Lock contention is ignored — this path feeds only
+    /// the engine-identity fingerprint, never the execution-time isolation
+    /// check, so a stale guess can at worst perturb a cache key.
+    fn scratch_identity_path(&self) -> PathBuf {
+        match &self.scratch_root {
+            Some(root) => unique_scratch_dir(root),
+            None => self
+                .resolved_git_dir()
+                .map(|gd| stable_scratch_dir(&gd))
+                .unwrap_or_else(|| unique_scratch_dir(&std::env::temp_dir())),
+        }
+    }
+
+    /// Ambient fingerprint for engine identity, computed without acquiring
+    /// the scratch dir so full cache hits skip lock/sweep work entirely.
+    fn ambient_identity(&mut self) -> identity::AmbientState {
+        if self.ambient_identity.is_none() {
+            self.ambient_identity = Some(identity::ambient_state(&self.scratch_identity_path()));
+        }
+        self.ambient_identity.clone().unwrap()
+    }
+
+    /// Warm the ambient-identity cache early so the ancestor-marker walk can
+    /// overlap other startup work; `engine_identities` reuses the result.
+    pub(crate) fn precompute_ambient_identity(&mut self) {
+        self.ambient_identity();
+    }
+
     /// Materialize the index once per run; returns `<scratch>/index`.
     fn materialized(&mut self) -> Result<PathBuf, String> {
+        // Acquire first so the ambient check describes the scratch actually
+        // used (stable dir, or the unique fallback when the lock is held).
+        let scratch = self.scratch_dir()?.to_path_buf();
         let ambient = self.ambient();
         if !ambient.is_clean() {
             let shown = ambient
@@ -218,7 +280,6 @@ impl<'a> ExternalRunner<'a> {
                  tool resolution; remove it or point GUARD_STATE_DIR/TMPDIR at a private directory"
             ));
         }
-        let scratch = self.scratch_dir()?.to_path_buf();
         let index_dir = scratch.join("index");
         if self.index_ready {
             return Ok(index_dir);
@@ -451,7 +512,7 @@ impl<'a> ExternalRunner<'a> {
         // touching index content or manager state; folding their fingerprint
         // into every identity keeps the conformance cache honest. `command`
         // contracts get the ambient identity alone — they have no tool probe.
-        let ambient_fp = self.ambient().fingerprint;
+        let ambient_fp = self.ambient_identity().fingerprint;
         for &adapter in adapters {
             if adapter == AdapterId::Command {
                 out.insert(adapter.as_str().to_string(), format!("amb:{ambient_fp}"));
@@ -855,12 +916,11 @@ fn unique_scratch_dir(base: &Path) -> PathBuf {
 /// keeping the scratch under temp preserves the ancestor-isolation
 /// guarantee the unique-tempdir layout provided. Distinct worktrees get
 /// distinct keys and cannot corrupt each other's materialized index.
-fn stable_scratch_dir(repo_root: &Path) -> Result<PathBuf, String> {
+fn stable_scratch_dir(git_dir: &Path) -> PathBuf {
     use sha2::Digest;
-    let git_dir = crate::index::git_dir(repo_root)?;
     let key = sha2::Sha256::digest(git_dir.to_string_lossy().as_bytes());
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(stable_scratch_base().join(format!("guard-stable-{}", &hex[..16])))
+    stable_scratch_base().join(format!("guard-stable-{}", &hex[..16]))
 }
 
 /// Root holding `guard-stable-*` scratch dirs: `GUARD_STATE_DIR` when set,

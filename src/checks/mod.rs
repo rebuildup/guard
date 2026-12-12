@@ -71,40 +71,54 @@ impl ExceptionMatcher {
 pub struct RuleContext<'a> {
     pub rule: &'a LoadedRule,
     pub scope: ScopeMatcher,
-    /// Compiled exceptions; a violating path matching any of them is suppressed.
+    /// Attested exceptions; a violating path matching one is suppressed only
+    /// when its provenance manifest verifies. Unattested exceptions merge
+    /// into `unattested` below — `GlobSet::is_match` is an any-match, so the
+    /// merge preserves suppression semantics while compiling once per rule.
     exceptions: Vec<ExceptionMatcher>,
+    /// Merged globs of every exception without an attestation spec.
+    unattested: GlobSet,
 }
 
 impl<'a> RuleContext<'a> {
-    pub fn new(rule: &'a LoadedRule) -> Result<Self, String> {
-        let scope = ScopeMatcher::compile(&rule.file.scope)?;
-        let mut exceptions = Vec::with_capacity(rule.file.exceptions.len());
+    /// `lookup` returns the compiled set for a pattern list; callers share
+    /// one precompiled map across the whole catalog so each unique list is
+    /// built once. Lists are matched order-independently (sorted key).
+    pub fn new<F>(rule: &'a LoadedRule, lookup: &F) -> Result<Self, String>
+    where
+        F: Fn(&[String]) -> Result<GlobSet, String>,
+    {
+        let scope = ScopeMatcher::from_glob_sets(
+            lookup(&rule.file.scope.include)?,
+            lookup(&rule.file.scope.exclude)?,
+        );
+        let mut unattested_paths: Vec<String> = Vec::new();
+        let mut exceptions = Vec::new();
         for ex in &rule.file.exceptions {
-            let mut b = globset::GlobSetBuilder::new();
-            let g = globset::GlobBuilder::new(&ex.path)
-                .literal_separator(true)
-                .build()
-                .map_err(|e| format!("invalid exception glob `{}`: {e}", ex.path))?;
-            b.add(g);
-            let globs = b
-                .build()
-                .map_err(|e| format!("invalid exception glob set: {e}"))?;
-            let attestation = match &ex.attestation {
-                Some(spec) => Some(attestation::AttestationSpec {
+            if ex.attestation.is_none() {
+                unattested_paths.push(ex.path.clone());
+                continue;
+            }
+            let spec = ex.attestation.as_ref().expect("checked above");
+            let globs = lookup(std::slice::from_ref(&ex.path))?;
+            exceptions.push(ExceptionMatcher {
+                globs,
+                attestation: Some(attestation::AttestationSpec {
                     manifest_glob: attestation::compile(spec)?,
                     expected: BTreeMap::new(),
                     conflicts: std::collections::BTreeSet::new(),
-                    actual: std::rc::Rc::new(std::collections::HashMap::new()),
+                    actual: std::sync::Arc::new(std::collections::HashMap::new()),
                     revision: String::new(),
                 }),
-                None => None,
-            };
-            exceptions.push(ExceptionMatcher { globs, attestation });
+            });
         }
+        unattested_paths.sort();
+        let unattested = lookup(&unattested_paths)?;
         Ok(Self {
             rule,
             scope,
             exceptions,
+            unattested,
         })
     }
 
@@ -139,7 +153,7 @@ impl<'a> RuleContext<'a> {
     /// Fill `actual` hashes on every attested spec from the shared map.
     pub fn seal_attestations(
         &mut self,
-        actual: std::rc::Rc<std::collections::HashMap<String, String>>,
+        actual: std::sync::Arc<std::collections::HashMap<String, String>>,
     ) {
         for m in &mut self.exceptions {
             if let Some(spec) = &mut m.attestation {
@@ -171,8 +185,73 @@ impl<'a> RuleContext<'a> {
     }
 
     pub fn is_excepted(&self, path: &str) -> bool {
-        self.exceptions.iter().any(|m| m.is_suppressed(path))
+        self.unattested.is_match(path) || self.exceptions.iter().any(|m| m.is_suppressed(path))
     }
+}
+
+/// Compiled glob sets keyed by sorted pattern list; shared by scope,
+/// exception, and `requires` matchers so each unique list builds once.
+type GlobSetMap = std::collections::HashMap<Vec<String>, Result<GlobSet, String>>;
+
+/// Compile every distinct glob set the catalog needs — scope include/exclude
+/// lists, each rule's merged unattested-exception list, one single-pattern
+/// list per attested exception, and every check's `requires` list —
+/// deduplicate by sorted list, compile them in parallel, and assemble rule
+/// contexts. Assembly only clones the results. The compiled map is returned
+/// so applicability checks reuse the same sets instead of recompiling.
+fn build_contexts<'a>(
+    catalog: &'a [LoadedRule],
+) -> (Vec<RuleContext<'a>>, Vec<CheckDiagnostic>, GlobSetMap) {
+    let mut keys: std::collections::BTreeSet<Vec<String>> = std::collections::BTreeSet::new();
+    for rule in catalog {
+        for list in [&rule.file.scope.include, &rule.file.scope.exclude] {
+            let mut key = (*list).clone();
+            key.sort();
+            keys.insert(key);
+        }
+        let mut unattested = Vec::new();
+        for ex in &rule.file.exceptions {
+            if ex.attestation.is_none() {
+                unattested.push(ex.path.clone());
+            } else {
+                keys.insert(vec![ex.path.clone()]);
+            }
+        }
+        unattested.sort();
+        keys.insert(unattested);
+        for check in &rule.checks {
+            let req = check.requires();
+            if !req.is_empty() {
+                let mut key = req.to_vec();
+                key.sort();
+                keys.insert(key);
+            }
+        }
+    }
+    let key_vec: Vec<Vec<String>> = keys.into_iter().collect();
+    let built = crate::rule::loader::build_glob_sets(&key_vec);
+    let sets: GlobSetMap = key_vec.into_iter().zip(built).collect();
+    let lookup = |patterns: &[String]| {
+        let mut key = patterns.to_vec();
+        key.sort();
+        sets.get(&key)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("glob set was not precompiled: {key:?}")))
+    };
+
+    let mut contexts = Vec::new();
+    let mut diagnostics = Vec::new();
+    for rule in catalog {
+        match RuleContext::new(rule, &lookup) {
+            Ok(ctx) => contexts.push(ctx),
+            Err(e) => diagnostics.push(CheckDiagnostic {
+                rule_id: rule.id.clone(),
+                message: format!("rule setup failed: {e}"),
+                required: rule.file.required,
+            }),
+        }
+    }
+    (contexts, diagnostics, sets)
 }
 
 /// Run every check of every rule in the catalog against the snapshot.
@@ -200,20 +279,17 @@ pub fn run_catalog(
     std::collections::BTreeSet<baseline::BaselineEntry>,
 ) {
     let mut violations = Vec::new();
-    let mut diagnostics = Vec::new();
     let mut baseline_candidates = std::collections::BTreeSet::new();
-    let mut contexts: Vec<RuleContext> = Vec::new();
 
-    for rule in catalog {
-        match RuleContext::new(rule) {
-            Ok(ctx) => contexts.push(ctx),
-            Err(e) => diagnostics.push(CheckDiagnostic {
-                rule_id: rule.id.clone(),
-                message: format!("rule setup failed: {e}"),
-                required: rule.file.required,
-            }),
-        }
-    }
+    // The ambient-marker walk behind engine identity is independent of
+    // rule contexts, so it runs on a worker while glob compilation proceeds.
+    let (mut contexts, mut diagnostics, glob_sets) = std::thread::scope(|s| {
+        let runner = &mut *runner;
+        let ambient = s.spawn(move || runner.precompute_ambient_identity());
+        let built = build_contexts(catalog);
+        ambient.join().unwrap();
+        built
+    });
 
     // Resolve provenance-bound exceptions before any check runs: manifests are
     // read from the index, then every registered blob is hashed once through a
@@ -229,7 +305,7 @@ pub fn run_catalog(
         if !specs.is_empty() {
             match attestation::hash_registered(snapshot, &specs) {
                 Ok(map) => {
-                    let shared = std::rc::Rc::new(map);
+                    let shared = std::sync::Arc::new(map);
                     for ctx in &mut contexts {
                         ctx.seal_attestations(shared.clone());
                     }
@@ -257,10 +333,21 @@ pub fn run_catalog(
     for ctx in &contexts {
         let mut row = Vec::with_capacity(ctx.rule.checks.len());
         for check in &ctx.rule.checks {
-            match crate::rule::loader::requires_applies(
-                check.requires(),
-                index_paths.iter().copied(),
-            ) {
+            let requires = check.requires();
+            // `requires` globs were compiled alongside the scope/exception
+            // sets; an empty list is unconditionally applicable.
+            let applies = if requires.is_empty() {
+                Ok(true)
+            } else {
+                let mut key = requires.to_vec();
+                key.sort();
+                glob_sets
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| Err(format!("glob set was not precompiled: {key:?}")))
+                    .map(|set| index_paths.iter().any(|p| set.is_match(p)))
+            };
+            match applies {
                 Ok(applies) => row.push(applies),
                 Err(e) => {
                     diagnostics.push(CheckDiagnostic {
@@ -349,6 +436,19 @@ pub fn run_catalog(
         if let Some(rev) = attestation_revisions.get(&rule.id) {
             versions.insert("__attestation__".to_string(), rev.clone());
         }
+        // Builtin checks execute inside guard itself, so the binary version
+        // is their engine identity: a guard upgrade must re-evaluate them
+        // even when every external input is unchanged.
+        if rule
+            .checks
+            .iter()
+            .any(|c| matches!(c, crate::rule::loader::ResolvedCheck::Builtin { .. }))
+        {
+            versions.insert(
+                "__builtin__".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            );
+        }
         versions
     };
     let needed: std::collections::BTreeSet<&str> = match cache.as_deref() {
@@ -368,25 +468,39 @@ pub fn run_catalog(
         None => contexts.iter().map(|ctx| ctx.rule.id.as_str()).collect(),
     };
 
-    // Builtin checks run per rule for every applicable check. They are cheap
-    // in-memory scans, and their semantics are not part of any cache
-    // fingerprint, so gating them on the conformance cache would let a stale
-    // "verified clean" entry mask builtin findings after a guard upgrade.
-    // Only checks whose `requires` do not match the index are skipped.
-    for (i, ctx) in contexts.iter().enumerate() {
-        for (ki, check) in ctx.rule.checks.iter().enumerate() {
-            if !applicability[i][ki] {
-                continue;
+    // Builtin checks run per rule for every applicable check of rules that
+    // need evaluation. Their observable inputs — rule content, index
+    // snapshot, applicability, exceptions, and the guard version recorded
+    // as their engine identity — are all part of the conformance cache
+    // fingerprint, so a cached-clean rule cannot hide builtin findings; a
+    // guard upgrade changes `__builtin__` and forces re-evaluation.
+    // Rules are independent, so the scans run on worker threads; results
+    // merge in catalog order.
+    let per_rule = crate::rule::loader::parallel_map(
+        contexts.iter().enumerate().collect::<Vec<_>>().as_slice(),
+        |(i, ctx)| {
+            let mut found = Vec::new();
+            if !needed.contains(ctx.rule.id.as_str()) {
+                return found;
             }
-            if let crate::rule::loader::ResolvedCheck::Builtin {
-                checker, params, ..
-            } = check
-            {
-                let mut found = run_builtin(*checker, params, ctx, snapshot);
-                found.retain(|v| !ctx.is_excepted(&v.path));
-                violations.extend(found);
+            for (ki, check) in ctx.rule.checks.iter().enumerate() {
+                if !applicability[*i][ki] {
+                    continue;
+                }
+                if let crate::rule::loader::ResolvedCheck::Builtin {
+                    checker, params, ..
+                } = check
+                {
+                    let mut v = run_builtin(*checker, params, ctx, snapshot);
+                    v.retain(|x| !ctx.is_excepted(&x.path));
+                    found.extend(v);
+                }
             }
-        }
+            found
+        },
+    );
+    for found in per_rule {
+        violations.extend(found);
     }
 
     // Batch identical external checks and run each batch once. Only rules
@@ -487,12 +601,20 @@ pub fn run_catalog(
     }
 
     if let Some(c) = cache {
-        // Re-read the index: if it moved while checks ran, results describe a
+        // Re-reading the index: if it moved while checks ran, results describe a
         // superseded snapshot. Clean marks are withheld (the next run simply
         // re-evaluates); dirty marks stay because they only force re-checks.
-        let stable = crate::index::load_snapshot(std::path::Path::new(&snapshot.root))
-            .map(|s| crate::cache::ConformanceCache::index_signature(&s).0 == current_hash)
-            .unwrap_or(false);
+        // The stat stamp captured at load proves the common unchanged case
+        // without a second rev-parse + ls-files pair; a moved stamp falls back
+        // to the full signature compare, which also tolerates stat-only index
+        // refreshes that rewrite the file without changing entries.
+        let stable = if snapshot.index_unchanged() {
+            true
+        } else {
+            crate::index::load_snapshot(std::path::Path::new(&snapshot.root))
+                .map(|s| crate::cache::ConformanceCache::index_signature(&s).0 == current_hash)
+                .unwrap_or(false)
+        };
         let failing: std::collections::BTreeSet<&str> = violations
             .iter()
             .map(|v| v.rule_id.as_str())

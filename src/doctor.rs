@@ -250,7 +250,8 @@ fn rules_items(items: &mut Vec<Item>) {
                 let registry = commands::load_registry(&snapshot, std::path::Path::new(&repo_root))
                     .ok()
                     .flatten();
-                match loader::load_catalog_with_registry(&roots, registry.as_ref()) {
+                let load = loader::load_catalogs_detailed(&roots, registry.as_ref());
+                match &load.catalog {
                     Ok(cat) => add(
                         Level::Ok,
                         format!("catalog: {} rule(s) loaded", cat.rules.len()),
@@ -270,8 +271,11 @@ fn rules_items(items: &mut Vec<Item>) {
                             );
                         }
                         if !required.is_empty()
-                            && let Err(e) =
-                                loader::verify_required_roots(&required, registry.as_ref())
+                            && let Err(e) = loader::verify_required_roots_detailed(
+                                &load,
+                                &required,
+                                registry.as_ref(),
+                            )
                         {
                             add(Level::Fail, format!("required catalog check failed\n{e}"));
                         }
