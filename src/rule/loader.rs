@@ -852,7 +852,9 @@ pub fn implied_directories(paths: &[String]) -> BTreeSet<String> {
     dirs
 }
 
-#[cfg(all(test, unix))]
+// The lossy-ID collision needs filenames that are not valid UTF-8, which
+// only some Unix filesystems (e.g. Linux ext4) permit; APFS rejects them.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
