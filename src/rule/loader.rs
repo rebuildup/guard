@@ -145,6 +145,30 @@ const SKIP_DIRS: &[&str] = &[
     ".reference",
 ];
 
+/// Per-root outcome of a catalog load, aligned with the input `roots`.
+/// Rule IDs derive from unique relative paths, so a root can never
+/// duplicate-ID against itself: its isolated diagnostics are exactly its
+/// root-level and per-file errors.
+#[derive(Debug, Default)]
+pub struct RootLoadOutcome {
+    /// Canonicalized root, when canonicalization succeeded.
+    pub canonical: Option<PathBuf>,
+    /// Diagnostics this root produced when loaded in isolation.
+    pub diagnostics: Vec<String>,
+    /// Rules this root contributes when loaded in isolation. Meaningful
+    /// only when `diagnostics` is empty.
+    pub rule_count: usize,
+}
+
+/// Result of loading every rule root once: the merged catalog plus the
+/// per-root outcomes the required-root adoption check needs, so callers
+/// never parse the same rule files twice.
+#[derive(Debug)]
+pub struct CatalogLoad {
+    pub catalog: Result<Catalog, LoadError>,
+    pub roots: Vec<RootLoadOutcome>,
+}
+
 /// Load and validate the rule catalog from the given rule roots.
 ///
 /// Sources are additive: every root contributes rules, and identical IDs across
@@ -160,35 +184,125 @@ pub fn load_catalog_with_registry(
     roots: &[PathBuf],
     registry: Option<&CommandRegistry>,
 ) -> Result<Catalog, LoadError> {
+    load_catalogs_detailed(roots, registry).catalog
+}
+
+/// A rule file that passed byte-level schema validation, before its checks
+/// are resolved against a command registry.
+struct ParsedRuleFile {
+    root: PathBuf,
+    content_hash: String,
+    id: String,
+    file: RuleFile,
+}
+
+/// Discovery and parse results for every rule root, ready for
+/// `finish_catalog_load` once a command registry is available. Parsing is
+/// registry-independent, so callers may overlap this phase with other
+/// startup work (e.g. the index snapshot).
+pub struct CatalogParse {
+    plans: Vec<RootPlan>,
+    /// Per-plan parsed files, aligned with `plan.files` order.
+    parsed: Vec<Vec<Result<ParsedRuleFile, String>>>,
+}
+
+struct RootPlan {
+    canonical: Option<PathBuf>,
+    /// Pre-formatted root-level diagnostic, when the root failed before
+    /// file discovery.
+    root_diag: Option<String>,
+    files: Vec<PathBuf>,
+}
+
+/// Discover rule files under every root and parse them in parallel.
+/// Registry-dependent check resolution is deferred to
+/// `finish_catalog_load`, so this phase never touches the command
+/// registry.
+pub fn begin_catalog_load(roots: &[PathBuf]) -> CatalogParse {
+    let mut plans = Vec::with_capacity(roots.len());
+    for root in roots {
+        let plan = match fs::canonicalize(root) {
+            Ok(canon) => {
+                if !canon.is_dir() {
+                    RootPlan {
+                        canonical: Some(canon.clone()),
+                        root_diag: Some(format!("rule root {}: not a directory", canon.display())),
+                        files: Vec::new(),
+                    }
+                } else {
+                    match discover_rule_files(&canon) {
+                        Ok(files) => RootPlan {
+                            canonical: Some(canon),
+                            root_diag: None,
+                            files,
+                        },
+                        Err(e) => RootPlan {
+                            canonical: Some(canon.clone()),
+                            root_diag: Some(format!(
+                                "rule root {}: discovery failed: {e}",
+                                canon.display()
+                            )),
+                            files: Vec::new(),
+                        },
+                    }
+                }
+            }
+            Err(e) => RootPlan {
+                canonical: None,
+                root_diag: Some(format!("rule root {}: {e}", root.display())),
+                files: Vec::new(),
+            },
+        };
+        plans.push(plan);
+    }
+
+    // Parse every discovered rule file in parallel. Results realign by job
+    // order, then regroup per plan in file order.
+    let mut jobs: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
+    for (i, plan) in plans.iter().enumerate() {
+        if let Some(canon) = &plan.canonical {
+            for path in &plan.files {
+                jobs.push((i, canon.clone(), path.clone()));
+            }
+        }
+    }
+    let parsed = parallel_map(&jobs, |(_, canon, path)| parse_rule_file(canon, path));
+    let mut per_plan: Vec<Vec<Result<ParsedRuleFile, String>>> =
+        (0..plans.len()).map(|_| Vec::new()).collect();
+    for ((plan_idx, _, _), res) in jobs.iter().zip(parsed) {
+        per_plan[*plan_idx].push(res);
+    }
+    CatalogParse {
+        plans,
+        parsed: per_plan,
+    }
+}
+
+/// Resolve checks against the registry and merge per-root results into the
+/// catalog plus per-root outcomes. The merge replays roots and files in
+/// input order, so diagnostics are identical to the sequential loader.
+pub fn finish_catalog_load(parse: CatalogParse, registry: Option<&CommandRegistry>) -> CatalogLoad {
+    let CatalogParse { plans, parsed } = parse;
     let mut diagnostics = Vec::new();
     let mut rules = Vec::new();
     let mut seen_ids: BTreeMap<String, PathBuf> = BTreeMap::new();
-
-    for root in roots {
-        let root = match fs::canonicalize(root) {
-            Ok(r) => r,
-            Err(e) => {
-                diagnostics.push(format!("rule root {}: {e}", root.display()));
-                continue;
-            }
+    let mut outcomes = Vec::with_capacity(plans.len());
+    for (plan, plan_parsed) in plans.iter().zip(parsed) {
+        let mut outcome = RootLoadOutcome {
+            canonical: plan.canonical.clone(),
+            ..RootLoadOutcome::default()
         };
-        if !root.is_dir() {
-            diagnostics.push(format!("rule root {}: not a directory", root.display()));
+        if let Some(d) = &plan.root_diag {
+            diagnostics.push(d.clone());
+            outcome.diagnostics.push(d.clone());
+            outcomes.push(outcome);
             continue;
         }
-        let files = match discover_rule_files(&root) {
-            Ok(f) => f,
-            Err(e) => {
-                diagnostics.push(format!(
-                    "rule root {}: discovery failed: {e}",
-                    root.display()
-                ));
-                continue;
-            }
-        };
-        for path in files {
-            match load_rule_file(&root, &path, registry) {
+        for (path, res) in plan.files.iter().zip(plan_parsed) {
+            let res = res.and_then(|p| finish_rule_file(p, registry));
+            match res {
                 Ok(rule) => {
+                    outcome.rule_count += 1;
                     if let Some(prev) = seen_ids.get(&rule.id) {
                         diagnostics.push(format!(
                             "duplicate rule id `{}`: {} and {}",
@@ -201,42 +315,83 @@ pub fn load_catalog_with_registry(
                     seen_ids.insert(rule.id.clone(), path.clone());
                     rules.push(rule);
                 }
-                Err(e) => diagnostics.push(format!("{}: {e}", path.display())),
+                Err(e) => {
+                    let d = format!("{}: {e}", path.display());
+                    diagnostics.push(d.clone());
+                    outcome.diagnostics.push(d);
+                }
             }
         }
+        outcomes.push(outcome);
     }
 
-    if diagnostics.is_empty() {
+    let catalog = if diagnostics.is_empty() {
         Ok(Catalog { rules })
     } else {
         Err(LoadError { diagnostics })
+    };
+    CatalogLoad {
+        catalog,
+        roots: outcomes,
     }
 }
 
+/// Load every root once and return both the merged catalog and per-root
+/// outcomes.
+pub fn load_catalogs_detailed(
+    roots: &[PathBuf],
+    registry: Option<&CommandRegistry>,
+) -> CatalogLoad {
+    finish_catalog_load(begin_catalog_load(roots), registry)
+}
+
 /// Verify each required root independently contributes at least its declared
-/// minimum number of rules. Uses the same load path as the real catalog, so
-/// unreadable roots, invalid files, and registry violations all fail here too.
-/// A root that exists but yields too few rules — an empty or partially
-/// synced catalog — is a failure even when other roots supply rules.
-pub fn verify_required_roots(
+/// minimum number of rules, reusing the per-root outcomes of
+/// `load_catalogs_detailed` instead of parsing the same files again. A
+/// required path that does not match a loaded root falls back to the
+/// isolated load path, preserving the original semantics exactly.
+pub fn verify_required_roots_detailed(
+    load: &CatalogLoad,
     required: &[crate::config::RequiredRoot],
     registry: Option<&CommandRegistry>,
 ) -> Result<(), LoadError> {
     let mut diagnostics = Vec::new();
     for req in required {
-        match load_catalog_with_registry(std::slice::from_ref(&req.path), registry) {
-            Ok(cat) if cat.rules.len() >= req.min_rules => {}
-            Ok(cat) => diagnostics.push(format!(
-                "required rule root {}: contributed {} rule(s), expected at least {}",
-                req.path.display(),
-                cat.rules.len(),
-                req.min_rules
-            )),
-            Err(e) => diagnostics.extend(
-                e.diagnostics
+        let outcome = fs::canonicalize(&req.path).ok().and_then(|canon| {
+            load.roots
+                .iter()
+                .position(|o| o.canonical.as_ref() == Some(&canon))
+        });
+        match outcome.map(|i| &load.roots[i]) {
+            Some(o) if o.diagnostics.is_empty() => {
+                if o.rule_count < req.min_rules {
+                    diagnostics.push(format!(
+                        "required rule root {}: contributed {} rule(s), expected at least {}",
+                        req.path.display(),
+                        o.rule_count,
+                        req.min_rules
+                    ));
+                }
+            }
+            Some(o) => diagnostics.extend(
+                o.diagnostics
                     .iter()
                     .map(|d| format!("required rule root {}: {d}", req.path.display())),
             ),
+            None => match load_catalog_with_registry(std::slice::from_ref(&req.path), registry) {
+                Ok(cat) if cat.rules.len() >= req.min_rules => {}
+                Ok(cat) => diagnostics.push(format!(
+                    "required rule root {}: contributed {} rule(s), expected at least {}",
+                    req.path.display(),
+                    cat.rules.len(),
+                    req.min_rules
+                )),
+                Err(e) => diagnostics.extend(
+                    e.diagnostics
+                        .iter()
+                        .map(|d| format!("required rule root {}: {d}", req.path.display())),
+                ),
+            },
         }
     }
     if diagnostics.is_empty() {
@@ -244,6 +399,33 @@ pub fn verify_required_roots(
     } else {
         Err(LoadError { diagnostics })
     }
+}
+
+/// Map `items` through `f` on scoped worker threads, preserving order.
+pub(crate) fn parallel_map<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if items.len() < 2 || threads == 1 {
+        return items.iter().map(f).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|c| s.spawn(|| c.iter().map(&f).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("catalog load worker panicked"))
+            .collect()
+    })
 }
 
 fn discover_rule_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -268,11 +450,9 @@ fn discover_rule_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn load_rule_file(
-    root: &Path,
-    path: &Path,
-    registry: Option<&CommandRegistry>,
-) -> Result<LoadedRule, String> {
+/// Read, hash, and schema-validate one rule file. Registry-dependent check
+/// resolution is deferred to `finish_rule_file`.
+fn parse_rule_file(root: &Path, path: &Path) -> Result<ParsedRuleFile, String> {
     let bytes = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
     let content_hash = hex_sha256(&bytes);
     let text = String::from_utf8(bytes).map_err(|_| "rule file is not valid UTF-8".to_string())?;
@@ -305,16 +485,29 @@ fn load_rule_file(
         return Err("rule id resolved to empty string".to_string());
     }
 
-    let mut checks = Vec::with_capacity(file.checks.len());
-    for check in &file.checks {
+    Ok(ParsedRuleFile {
+        root: root.to_path_buf(),
+        content_hash,
+        id,
+        file,
+    })
+}
+
+/// Resolve a parsed rule's checks against the command registry.
+fn finish_rule_file(
+    parsed: ParsedRuleFile,
+    registry: Option<&CommandRegistry>,
+) -> Result<LoadedRule, String> {
+    let mut checks = Vec::with_capacity(parsed.file.checks.len());
+    for check in &parsed.file.checks {
         checks.push(resolve_check(check, registry)?);
     }
 
     Ok(LoadedRule {
-        id,
-        root: root.to_path_buf(),
-        content_hash,
-        file,
+        id: parsed.id,
+        root: parsed.root,
+        content_hash: parsed.content_hash,
+        file: parsed.file,
         checks,
     })
 }
@@ -546,6 +739,45 @@ fn hex_sha256(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Compile one glob set from a pattern list. `GlobSet::is_match` is
+/// order-independent, so callers may pass patterns in any order and share
+/// results across rules by sorting the list first.
+pub fn build_glob_set(patterns: &[String]) -> Result<globset::GlobSet, String> {
+    let mut b = globset::GlobSetBuilder::new();
+    for p in patterns {
+        let g = globset::GlobBuilder::new(p)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| format!("invalid glob `{p}`: {e}"))?;
+        b.add(g);
+    }
+    b.build().map_err(|e| format!("invalid glob set: {e}"))
+}
+
+/// Compile many glob sets in parallel, preserving input order. Regex
+/// compilation dominates rule-context setup (~100µs+ per multi-glob set),
+/// so catalog setup builds each unique pattern list on its own worker.
+pub fn build_glob_sets(lists: &[Vec<String>]) -> Vec<Result<globset::GlobSet, String>> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if lists.len() < 2 || threads == 1 {
+        return lists.iter().map(|l| build_glob_set(l)).collect();
+    }
+    let chunk = lists.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = lists
+            .chunks(chunk)
+            .map(|c| s.spawn(|| c.iter().map(|l| build_glob_set(l)).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("glob set worker panicked"))
+            .collect()
+    })
+}
+
 /// Collect the set of compiled glob sets for a rule's scope once.
 #[derive(Debug)]
 pub struct ScopeMatcher {
@@ -555,21 +787,14 @@ pub struct ScopeMatcher {
 
 impl ScopeMatcher {
     pub fn compile(scope: &Scope) -> Result<Self, String> {
-        let build = |pats: &[String]| -> Result<globset::GlobSet, String> {
-            let mut b = globset::GlobSetBuilder::new();
-            for p in pats {
-                let g = globset::GlobBuilder::new(p)
-                    .literal_separator(true)
-                    .build()
-                    .map_err(|e| format!("invalid glob `{p}`: {e}"))?;
-                b.add(g);
-            }
-            b.build().map_err(|e| format!("invalid glob set: {e}"))
-        };
         Ok(Self {
-            include: build(&scope.include)?,
-            exclude: build(&scope.exclude)?,
+            include: build_glob_set(&scope.include)?,
+            exclude: build_glob_set(&scope.exclude)?,
         })
+    }
+
+    pub fn from_glob_sets(include: globset::GlobSet, exclude: globset::GlobSet) -> Self {
+        Self { include, exclude }
     }
 
     /// `path` must be a normalized `/`-separated repo-relative path.

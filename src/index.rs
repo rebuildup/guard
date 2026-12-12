@@ -6,8 +6,10 @@
 //! they are never silently ignored.
 
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 /// One index entry. `path` is a normalized `/`-separated repo-relative path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +38,86 @@ impl IndexEntry {
 pub struct IndexSnapshot {
     pub root: String,
     pub entries: Vec<IndexEntry>,
+    /// Stat identity of the index file captured when the snapshot was read.
+    /// `None` only for snapshots not produced by `load_snapshot*`.
+    pub index_stamp: Option<IndexStamp>,
 }
 
 impl IndexSnapshot {
     pub fn paths(&self) -> Vec<String> {
         self.entries.iter().map(|e| e.path.clone()).collect()
     }
+
+    /// Whether the on-disk index still matches the stamp captured at load
+    /// time. Git replaces the index via lock+rename, so an unchanged stamp
+    /// proves the index did not move; a changed stamp only proves it *may*
+    /// have moved (stat-only refreshes rewrite the file too), so callers
+    /// needing certainty must re-read the index.
+    pub fn index_unchanged(&self) -> bool {
+        self.index_stamp.as_ref().is_some_and(IndexStamp::unchanged)
+    }
+}
+
+/// Filesystem identity of the git index file: path, size, mtime, and a
+/// per-file discriminator (inode on Unix, creation time on Windows). Any
+/// index rewrite — real change or stat-only refresh — produces a different
+/// stamp.
+#[derive(Debug)]
+pub struct IndexStamp {
+    path: PathBuf,
+    len: u64,
+    modified_ns: u128,
+    file_index: u64,
+}
+
+impl IndexStamp {
+    fn capture(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        let modified_ns = meta
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified_ns,
+            file_index: file_index(&meta),
+        })
+    }
+
+    fn unchanged(&self) -> bool {
+        let Ok(meta) = fs::metadata(&self.path) else {
+            return false;
+        };
+        meta.len() == self.len
+            && file_index(&meta) == self.file_index
+            && meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                == Some(self.modified_ns)
+    }
+}
+
+#[cfg(unix)]
+fn file_index(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(windows)]
+fn file_index(meta: &fs::Metadata) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    // Creation time (100ns units) changes on every lock+rename index rewrite.
+    meta.creation_time()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_index(_meta: &fs::Metadata) -> u64 {
+    0
 }
 
 /// Absolute path of the worktree's git dir: `.git` for the main worktree,
@@ -110,7 +186,22 @@ pub fn repo_layout(cwd: &Path) -> Result<(String, PathBuf), String> {
 /// reported worktree root. Refuse an unusual layout if that root cannot
 /// reopen the same effective index and object store.
 pub fn load_snapshot_and_git_dir(cwd: &Path) -> Result<(IndexSnapshot, PathBuf), String> {
-    let layout = resolve_layout(cwd)?;
+    // Layout resolution and the index listing are independent Git
+    // invocations; `ls-files --full-name -- :/` anchors at the worktree root
+    // regardless of the starting directory, so both can run concurrently
+    // and overlap their process-spawn cost. Layout errors keep precedence.
+    let (layout, raw) = std::thread::scope(|s| {
+        let layout = s.spawn(|| resolve_layout(cwd));
+        let raw = s.spawn(|| {
+            git_bytes(
+                cwd,
+                &["ls-files", "--stage", "-z", "--full-name", "--", ":/"],
+            )
+        });
+        (layout.join().unwrap(), raw.join().unwrap())
+    });
+    let layout = layout?;
+    let raw = raw?;
     let root = Path::new(&layout.root);
     let canonical = |path: &Path| {
         path.canonicalize()
@@ -126,11 +217,8 @@ pub fn load_snapshot_and_git_dir(cwd: &Path) -> Result<(IndexSnapshot, PathBuf),
             );
         }
     }
-    let raw = git_bytes(
-        root,
-        &["ls-files", "--stage", "-z", "--full-name", "--", ":/"],
-    )?;
-    let snapshot = parse_ls_files(&raw, layout.root)?;
+    let mut snapshot = parse_ls_files(&raw, layout.root)?;
+    snapshot.index_stamp = IndexStamp::capture(&layout.index);
     Ok((snapshot, layout.git_dir))
 }
 
@@ -216,7 +304,11 @@ fn parse_ls_files(raw: &[u8], root: String) -> Result<IndexSnapshot, String> {
             "index has {unmerged} unmerged (conflicted) entries; resolve the merge before checking"
         ));
     }
-    Ok(IndexSnapshot { root, entries })
+    Ok(IndexSnapshot {
+        root,
+        entries,
+        index_stamp: None,
+    })
 }
 
 /// Write all index blobs into `dest` via `git checkout-index`. The result

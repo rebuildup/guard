@@ -213,10 +213,76 @@ fn machine_name() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// SHA-256 of the running executable. Hashing a multi-megabyte binary on
+/// every check run dominated the fixed cost of a cache hit, so the digest is
+/// cached on disk under the machine-local state directory. The cache key is
+/// the binary's stat identity (canonical path, size, mtime, inode): a
+/// replaced or rebuilt binary gets a new key and is re-hashed, while an
+/// unchanged binary reuses the identical digest it would have computed.
 fn binary_sha256() -> Option<String> {
     let path = std::env::current_exe().ok()?;
-    let bytes = fs::read(path).ok()?;
-    Some(hex_digest(Sha256::digest(bytes).as_slice()))
+    let meta = fs::metadata(&path).ok()?;
+    let key = binary_digest_key(&path, &meta);
+    if let Some(dir) = binary_digest_directory()
+        && let Some(digest) = read_cached_digest(&dir, &key)
+    {
+        return Some(digest);
+    }
+    let bytes = fs::read(&path).ok()?;
+    let digest = hex_digest(Sha256::digest(&bytes).as_slice());
+    if let Some(dir) = binary_digest_directory() {
+        write_cached_digest(&dir, &key, &digest);
+    }
+    Some(digest)
+}
+
+/// Filesystem identity of the executable: any rewrite, replacement, or
+/// rebuild changes at least one component, so a matching key guarantees the
+/// cached digest describes this exact file content.
+fn binary_digest_key(path: &Path, meta: &fs::Metadata) -> String {
+    let mut key = fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string();
+    key.push('\0');
+    key.push_str(&meta.len().to_string());
+    key.push('\0');
+    if let Ok(modified) = meta.modified()
+        && let Ok(since) = modified.duration_since(UNIX_EPOCH)
+    {
+        key.push_str(&since.as_nanos().to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        key.push('\0');
+        key.push_str(&meta.ino().to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        key.push('\0');
+        key.push_str(&meta.creation_time().to_string());
+    }
+    hex_digest(Sha256::digest(key.as_bytes()).as_slice())
+}
+
+fn binary_digest_directory() -> Option<PathBuf> {
+    log_directory().and_then(|dir| dir.parent().map(|p| p.join("binary-sha256")))
+}
+
+fn read_cached_digest(dir: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(dir.join(format!("{key}.digest"))).ok()?;
+    let digest = text.trim();
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| digest.to_string())
+}
+
+fn write_cached_digest(dir: &Path, key: &str, digest: &str) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let _ = fs::write(dir.join(format!("{key}.digest")), format!("{digest}\n"));
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -411,6 +477,38 @@ mod tests {
         assert!(!record.contains("secret source text"));
         assert!(!record.contains("source must not appear"));
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn binary_digest_cache_roundtrips_and_rejects_garbage() {
+        let dir = std::env::temp_dir().join(format!(
+            "guard-digest-test-{}-{}",
+            std::process::id(),
+            super::now_unix_nanos()
+        ));
+        let digest = "ab".repeat(32);
+        super::write_cached_digest(&dir, "key1", &digest);
+        assert_eq!(
+            super::read_cached_digest(&dir, "key1"),
+            Some(digest.clone())
+        );
+        assert_eq!(super::read_cached_digest(&dir, "missing"), None);
+        std::fs::write(dir.join("key2.digest"), "not-a-digest\n").unwrap();
+        assert_eq!(super::read_cached_digest(&dir, "key2"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn binary_sha256_is_stable_and_matches_the_exe() {
+        use sha2::Digest as _;
+        let first = super::binary_sha256();
+        let second = super::binary_sha256();
+        assert!(first.is_some());
+        assert_eq!(first, second);
+        let exe = std::env::current_exe().unwrap();
+        let bytes = std::fs::read(&exe).unwrap();
+        let expected = super::hex_digest(sha2::Sha256::digest(&bytes).as_slice());
+        assert_eq!(first.unwrap(), expected);
     }
 
     #[test]

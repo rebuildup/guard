@@ -2045,6 +2045,66 @@ fn cache_parallel_runs_agree_with_full() {
     assert_same_results(&b, &expected);
 }
 
+#[test]
+fn cache_writeback_tolerates_index_rewrite_with_identical_entries() {
+    let f = Fixture::new();
+    f.write_rule(
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    f.stage("src/ok.ts", "x");
+    f.stage("src/also-ok.ts", "y");
+    git(&f.root, &["add", "-A"]);
+    git(&f.root, &["commit", "-qm", "base"]);
+    assert!(f.check_cached().1.is_empty());
+
+    // Replace the index file with an entry-identical one: the stat stamp
+    // moves, so stability must be decided by the signature compare, which
+    // tolerates rewrites that change no observable entry.
+    let tree = git_out(&f.root, &["write-tree"]);
+    git(&f.root, &["read-tree", &tree]);
+
+    let (_v, d) = f.check_cached();
+    assert!(
+        !d.iter()
+            .any(|diag| diag.message.contains("index changed while checks ran")),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn cache_writeback_reports_mid_run_index_change() {
+    let f = Fixture::new();
+    f.write_rule(
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    f.stage("src/ok.ts", "x");
+    assert!(f.check_cached().1.is_empty());
+
+    // Move the index between snapshot load and cache write-back: the stamp
+    // check must fall back to the signature compare and report the change.
+    let snapshot = index::load_snapshot(&f.root).unwrap();
+    f.stage("src/late.ts", "x");
+    let repo_root = snapshot.root.clone();
+    let registry = commands::load_registry(&snapshot, Path::new(&repo_root))
+        .unwrap()
+        .unwrap_or_default();
+    let catalog =
+        loader::load_catalog_with_registry(std::slice::from_ref(&f.rules), Some(&registry))
+            .unwrap();
+    let mut runner = ExternalRunner::new(&snapshot, Some(registry));
+    let git_dir = index::git_dir(&f.root).unwrap();
+    let mut cache = guard::cache::ConformanceCache::load(&git_dir);
+    let (_v, d, _b) = checks::run_catalog(&catalog.rules, &snapshot, &mut runner, Some(&mut cache));
+    cache.save().unwrap();
+    assert!(
+        d.iter()
+            .any(|diag| diag.message.contains("index changed while checks ran")),
+        "{d:?}"
+    );
+}
+
 /// Stub that counts only real check invocations (`--version` probes excluded).
 #[cfg(unix)]
 const CLEAN_OXLINT_STUB: &str = r#"
