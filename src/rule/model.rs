@@ -47,6 +47,21 @@ pub struct Exception {
     pub reason: String,
     #[serde(default)]
     pub contract: Option<String>,
+    #[serde(default)]
+    pub attestation: Option<Attestation>,
+}
+
+/// Optional provenance binding for an exception. When present, the exemption
+/// only suppresses violations on files that are registered in the matched
+/// manifest files with a matching content hash; unregistered, modified, or
+/// unverifiable files keep their violations (fail closed).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attestation {
+    /// Attestation scheme. Only `sha256-manifest` is defined.
+    pub kind: String,
+    /// Glob matching manifest files in the index.
+    pub manifest: String,
 }
 
 #[derive(Debug, Deserialize)]

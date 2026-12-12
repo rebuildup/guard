@@ -4,6 +4,7 @@
 //! only the index snapshot (paths, modes, blob ids) — never working-tree
 //! content — and never reimplement language analysis.
 
+pub mod attestation;
 pub mod baseline;
 mod child_count;
 mod evidence;
@@ -47,11 +48,31 @@ pub struct CheckDiagnostic {
     pub required: bool,
 }
 
+/// One compiled exception: a path glob plus an optional provenance binding.
+pub struct ExceptionMatcher {
+    globs: GlobSet,
+    attestation: Option<attestation::AttestationSpec>,
+}
+
+impl ExceptionMatcher {
+    fn is_suppressed(&self, path: &str) -> bool {
+        if !self.globs.is_match(path) {
+            return false;
+        }
+        match &self.attestation {
+            // Attestation unresolved (no spec) cannot happen: specs are
+            // always resolved before checks run. Treat as not suppressed.
+            Some(spec) => spec.is_attested(path),
+            None => true,
+        }
+    }
+}
+
 pub struct RuleContext<'a> {
     pub rule: &'a LoadedRule,
     pub scope: ScopeMatcher,
-    /// Compiled exception globs; a violating path matching any of them is suppressed.
-    pub exceptions: Vec<GlobSet>,
+    /// Compiled exceptions; a violating path matching any of them is suppressed.
+    exceptions: Vec<ExceptionMatcher>,
 }
 
 impl<'a> RuleContext<'a> {
@@ -65,10 +86,20 @@ impl<'a> RuleContext<'a> {
                 .build()
                 .map_err(|e| format!("invalid exception glob `{}`: {e}", ex.path))?;
             b.add(g);
-            exceptions.push(
-                b.build()
-                    .map_err(|e| format!("invalid exception glob set: {e}"))?,
-            );
+            let globs = b
+                .build()
+                .map_err(|e| format!("invalid exception glob set: {e}"))?;
+            let attestation = match &ex.attestation {
+                Some(spec) => Some(attestation::AttestationSpec {
+                    manifest_glob: attestation::compile(spec)?,
+                    expected: BTreeMap::new(),
+                    conflicts: std::collections::BTreeSet::new(),
+                    actual: std::rc::Rc::new(std::collections::HashMap::new()),
+                    revision: String::new(),
+                }),
+                None => None,
+            };
+            exceptions.push(ExceptionMatcher { globs, attestation });
         }
         Ok(Self {
             rule,
@@ -77,8 +108,70 @@ impl<'a> RuleContext<'a> {
         })
     }
 
+    /// Resolve every attested exception against the index: load manifests,
+    /// then hash all registered blobs once for the whole catalog.
+    pub fn resolve_attestations(
+        &mut self,
+        snapshot: &IndexSnapshot,
+        diagnostics: &mut Vec<CheckDiagnostic>,
+    ) {
+        let mut problems: Vec<String> = Vec::new();
+        for m in &mut self.exceptions {
+            let Some(spec) = &mut m.attestation else {
+                continue;
+            };
+            let (expected, conflicts, oids, errs) =
+                attestation::resolve(&spec.manifest_glob, snapshot);
+            spec.expected = expected;
+            spec.conflicts = conflicts;
+            spec.revision = oids.join(",");
+            problems.extend(errs);
+        }
+        for p in problems {
+            diagnostics.push(CheckDiagnostic {
+                rule_id: self.rule.id.clone(),
+                message: format!("attestation manifest problem: {p}"),
+                required: self.rule.file.required,
+            });
+        }
+    }
+
+    /// Fill `actual` hashes on every attested spec from the shared map.
+    pub fn seal_attestations(
+        &mut self,
+        actual: std::rc::Rc<std::collections::HashMap<String, String>>,
+    ) {
+        for m in &mut self.exceptions {
+            if let Some(spec) = &mut m.attestation {
+                spec.actual = actual.clone();
+            }
+        }
+    }
+
+    /// Combined revision of this rule's attestation manifests ("" if none).
+    pub fn attestation_revision(&self) -> String {
+        self.exceptions
+            .iter()
+            .filter_map(|m| m.attestation.as_ref())
+            .map(|s| s.revision.as_str())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    pub fn has_attestation(&self) -> bool {
+        self.exceptions.iter().any(|m| m.attestation.is_some())
+    }
+
+    /// Specs awaiting hash resolution (for the shared hashing pass).
+    pub fn attestation_specs(&self) -> Vec<&attestation::AttestationSpec> {
+        self.exceptions
+            .iter()
+            .filter_map(|m| m.attestation.as_ref())
+            .collect()
+    }
+
     pub fn is_excepted(&self, path: &str) -> bool {
-        self.exceptions.iter().any(|g| g.is_match(path))
+        self.exceptions.iter().any(|m| m.is_suppressed(path))
     }
 }
 
@@ -121,6 +214,39 @@ pub fn run_catalog(
             }),
         }
     }
+
+    // Resolve provenance-bound exceptions before any check runs: manifests are
+    // read from the index, then every registered blob is hashed once through a
+    // single `git cat-file --batch` process and shared by all specs.
+    for ctx in &mut contexts {
+        ctx.resolve_attestations(snapshot, &mut diagnostics);
+    }
+    {
+        let specs: Vec<&attestation::AttestationSpec> = contexts
+            .iter()
+            .flat_map(|c| c.attestation_specs())
+            .collect();
+        if !specs.is_empty() {
+            match attestation::hash_registered(snapshot, &specs) {
+                Ok(map) => {
+                    let shared = std::rc::Rc::new(map);
+                    for ctx in &mut contexts {
+                        ctx.seal_attestations(shared.clone());
+                    }
+                }
+                Err(e) => diagnostics.push(CheckDiagnostic {
+                    rule_id: "guard/attestation".to_string(),
+                    message: e,
+                    required: true,
+                }),
+            }
+        }
+    }
+    let attestation_revisions: BTreeMap<String, String> = contexts
+        .iter()
+        .filter(|c| c.has_attestation())
+        .map(|c| (c.rule.id.clone(), c.attestation_revision()))
+        .collect();
 
     // Per-check applicability: a check whose `requires` globs match no index
     // path does not apply to this repository (e.g. knip without a JS package
@@ -217,6 +343,11 @@ pub fn run_catalog(
                 "__baseline__".to_string(),
                 baseline.revision.clone().unwrap_or_else(|| "none".into()),
             );
+        }
+        // Attestation manifests decide suppression, so their blob identities
+        // are observable inputs: editing a manifest must re-evaluate the rule.
+        if let Some(rev) = attestation_revisions.get(&rule.id) {
+            versions.insert("__attestation__".to_string(), rev.clone());
         }
         versions
     };
