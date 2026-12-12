@@ -620,9 +620,20 @@ pub fn run_catalog(
             .map(|v| v.rule_id.as_str())
             .chain(diagnostics.iter().map(|d| d.rule_id.as_str()))
             .collect();
+        // When the scratch actually used diverged from the ambient identity
+        // fingerprinted into engine versions, external results were produced
+        // under a different environment than the cache key describes. Withhold
+        // clean marks and drop existing ones for external-checking rules so a
+        // later run re-evaluates instead of hitting a key that hides the
+        // `not isolated` diagnostic.
+        let ambient_diverged = runner.ambient_diverged();
         for rule in catalog {
             let id = rule.id.as_str();
-            if failing.contains(id) {
+            let has_external = rule
+                .checks
+                .iter()
+                .any(|c| matches!(c, crate::rule::loader::ResolvedCheck::External { .. }));
+            if failing.contains(id) || (ambient_diverged && has_external) {
                 c.mark_dirty(id);
             } else if needed.contains(id) && stable {
                 c.mark_clean(rule, &current_hash, &current_map, &rule_versions(rule));

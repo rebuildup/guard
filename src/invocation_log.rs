@@ -216,9 +216,10 @@ fn machine_name() -> String {
 /// SHA-256 of the running executable. Hashing a multi-megabyte binary on
 /// every check run dominated the fixed cost of a cache hit, so the digest is
 /// cached on disk under the machine-local state directory. The cache key is
-/// the binary's stat identity (canonical path, size, mtime, inode): a
-/// replaced or rebuilt binary gets a new key and is re-hashed, while an
-/// unchanged binary reuses the identical digest it would have computed.
+/// the binary's stat identity (canonical path, size, mtime, inode, and ctime
+/// on Unix): a replaced or rebuilt binary gets a new key and is re-hashed,
+/// while an unchanged binary reuses the identical digest it would have
+/// computed.
 fn binary_sha256() -> Option<String> {
     let path = std::env::current_exe().ok()?;
     let meta = fs::metadata(&path).ok()?;
@@ -238,7 +239,9 @@ fn binary_sha256() -> Option<String> {
 
 /// Filesystem identity of the executable: any rewrite, replacement, or
 /// rebuild changes at least one component, so a matching key guarantees the
-/// cached digest describes this exact file content.
+/// cached digest describes this exact file content. ctime is included on
+/// Unix because it cannot be restored by user space: a same-size overwrite
+/// that resets mtime still bumps ctime.
 fn binary_digest_key(path: &Path, meta: &fs::Metadata) -> String {
     let mut key = fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
@@ -257,6 +260,13 @@ fn binary_digest_key(path: &Path, meta: &fs::Metadata) -> String {
         use std::os::unix::fs::MetadataExt;
         key.push('\0');
         key.push_str(&meta.ino().to_string());
+        // ctime cannot be set back by user space, so a same-size rewrite
+        // that restores mtime still changes the key. Without it the cached
+        // digest could describe replaced content.
+        key.push('\0');
+        key.push_str(&meta.ctime().to_string());
+        key.push('\0');
+        key.push_str(&meta.ctime_nsec().to_string());
     }
     #[cfg(windows)]
     {
@@ -495,6 +505,36 @@ mod tests {
         assert_eq!(super::read_cached_digest(&dir, "missing"), None);
         std::fs::write(dir.join("key2.digest"), "not-a-digest\n").unwrap();
         assert_eq!(super::read_cached_digest(&dir, "key2"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_digest_key_tracks_ctime_when_mtime_is_restored() {
+        let dir = std::env::temp_dir().join(format!(
+            "guard-digest-key-test-{}-{}",
+            std::process::id(),
+            super::now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bin");
+        std::fs::write(&path, b"aaaaaaaa").unwrap();
+        let key1 = super::binary_digest_key(&path, &std::fs::metadata(&path).unwrap());
+        // Same-size overwrite with mtime restored: path, size, mtime, and
+        // inode are all identical; only ctime (not user-settable) differs.
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, b"bbbbbbbb").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let key2 = super::binary_digest_key(&path, &meta);
+        assert_ne!(key1, key2);
+        // An unchanged file keeps reusing its key.
+        assert_eq!(key2, super::binary_digest_key(&path, &meta));
         let _ = std::fs::remove_dir_all(dir);
     }
 
