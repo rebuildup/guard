@@ -467,6 +467,55 @@ fn attestation_conflicting_hashes_never_suppress() {
     assert_eq!(v.len(), 1);
 }
 
+/// The conformance cache must not pin an attested suppression: manifest
+/// edits, manifest deletion, and target-blob modification each change an
+/// observable input (`__attestation__` revision or the index signature)
+/// and force re-evaluation, so the violation reappears on the next run.
+#[test]
+fn attestation_cache_reinvalidates_on_manifest_and_blob_changes() {
+    let f = Fixture::new();
+    let target = "docs/evidence/run1/staging/configuration.ts";
+    let manifest = "docs/evidence/run1/attestation.json";
+    let rule = attested_token_rule("docs/evidence/**/attestation.json");
+    write_attested_rule(&f, &rule);
+
+    // Clean run: the manifest registers the target with its real hash, so
+    // the attested exception suppresses the only violation and the rule is
+    // cached clean.
+    f.stage(target, "frozen");
+    stage_manifest(&f, manifest, &[(target, &sha256_hex("frozen"))]);
+    let (v, d) = f.check_cached();
+    assert!(v.is_empty(), "unexpected violations: {v:?}");
+    assert!(d.is_empty(), "unexpected diagnostics: {d:?}");
+    let (v, _) = f.check_cached();
+    assert!(v.is_empty(), "cached run diverged: {v:?}");
+
+    // Manifest edit that drops the registration must re-detect the
+    // violation even though the target blob is untouched.
+    stage_manifest(&f, manifest, &[]);
+    let (v, _) = f.check_cached();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, target);
+
+    // Restore suppression, then modify the target blob so its content no
+    // longer matches the manifest hash.
+    f.stage(target, "frozen");
+    stage_manifest(&f, manifest, &[(target, &sha256_hex("frozen"))]);
+    let (v, _) = f.check_cached();
+    assert!(v.is_empty(), "suppression did not recover: {v:?}");
+    f.stage(target, "tampered");
+    let (v, _) = f.check_cached();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, target);
+
+    // Deleting the manifest entirely must also fail closed through the
+    // cache: no manifest attests nothing.
+    f.unstage(manifest);
+    let (v, _) = f.check_cached();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, target);
+}
+
 #[test]
 fn attestation_unknown_kind_fails_rule_setup() {
     let f = Fixture::new();
@@ -2043,6 +2092,205 @@ fn cache_parallel_runs_agree_with_full() {
     });
     assert_same_results(&a, &expected);
     assert_same_results(&b, &expected);
+}
+
+#[test]
+fn cache_writeback_tolerates_index_rewrite_with_identical_entries() {
+    let f = Fixture::new();
+    f.write_rule(
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    f.stage("src/ok.ts", "x");
+    f.stage("src/also-ok.ts", "y");
+    git(&f.root, &["add", "-A"]);
+    git(&f.root, &["commit", "-qm", "base"]);
+    assert!(f.check_cached().1.is_empty());
+
+    // Replace the index file with an entry-identical one: the stat stamp
+    // moves, so stability must be decided by the signature compare, which
+    // tolerates rewrites that change no observable entry.
+    let tree = git_out(&f.root, &["write-tree"]);
+    git(&f.root, &["read-tree", &tree]);
+
+    let (_v, d) = f.check_cached();
+    assert!(
+        !d.iter()
+            .any(|diag| diag.message.contains("index changed while checks ran")),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn cache_writeback_reports_mid_run_index_change() {
+    let f = Fixture::new();
+    f.write_rule(
+        "naming/x.json",
+        &token_rule(r#"{"configuration":"config"}"#),
+    );
+    f.stage("src/ok.ts", "x");
+    assert!(f.check_cached().1.is_empty());
+
+    // Move the index between snapshot load and cache write-back: the stamp
+    // check must fall back to the signature compare and report the change.
+    let snapshot = index::load_snapshot(&f.root).unwrap();
+    f.stage("src/late.ts", "x");
+    let repo_root = snapshot.root.clone();
+    let registry = commands::load_registry(&snapshot, Path::new(&repo_root))
+        .unwrap()
+        .unwrap_or_default();
+    let catalog =
+        loader::load_catalog_with_registry(std::slice::from_ref(&f.rules), Some(&registry))
+            .unwrap();
+    let mut runner = ExternalRunner::new(&snapshot, Some(registry));
+    let git_dir = index::git_dir(&f.root).unwrap();
+    let mut cache = guard::cache::ConformanceCache::load(&git_dir);
+    let (_v, d, _b) = checks::run_catalog(&catalog.rules, &snapshot, &mut runner, Some(&mut cache));
+    cache.save().unwrap();
+    assert!(
+        d.iter()
+            .any(|diag| diag.message.contains("index changed while checks ran")),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn cache_directory_local_rule_observes_root_level_sibling_removal() {
+    let f = Fixture::new();
+    f.write_rule(
+        "naming/evidence.json",
+        r#"{"schema_version":1,"title":"t","summary":"s","scope":{"include":["*.md"]},"checks":[{"engine":"builtin","checker":"tree.evidence","granularity":"directory-local","config":{"evidence":"*.json"}}],"examples":{"valid":[],"invalid":[]},"message":"m"}"#,
+    );
+    f.stage("README.md", "# hi");
+    f.stage("proof.json", "{}");
+    let clean = f.check_cached();
+    assert!(clean.0.is_empty() && clean.1.is_empty(), "{clean:?}");
+
+    // Removing a root-level non-scope file changes the root directory's
+    // membership, which the directory-local rule observes: README.md loses
+    // its `*.json` sibling evidence.
+    f.unstage("proof.json");
+    fs::remove_file(f.root.join("proof.json")).unwrap();
+    let (v, _) = f.check_cached();
+    assert!(
+        v.iter().any(|x| x.path == "README.md"),
+        "cached run missed root-level evidence removal: {v:?}"
+    );
+    assert_same_results(&(v, f.check_cached().1.clone()), &f.check());
+}
+
+#[test]
+fn external_check_fallback_scratch_is_not_cached_under_predicted_ambient() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg = registry_json(r#"{"id":"noop","argv":["git","--version"],"outputs":[]}"#);
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["noop"]}"#,
+    );
+
+    // A project marker in a shared ancestor makes the stable scratch path's
+    // ambient state dirty. Pointing GUARD_STATE_DIR at a plain file makes the
+    // stable dir impossible to create, so the run falls back to a unique
+    // temp scratch while `ambient_identity` still fingerprints the polluted
+    // stable path. The scenario runs through the real binary so the env
+    // mutation stays inside the child process and cannot race parallel tests.
+    let ambient_parent = std::env::temp_dir().join(format!(
+        "guard-ambient-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&ambient_parent).unwrap();
+    fs::write(
+        ambient_parent.join("Cargo.toml"),
+        "[workspace]
+",
+    )
+    .unwrap();
+    let gsd_file = ambient_parent.join("gsd-file");
+    fs::write(&gsd_file, "not a directory").unwrap();
+    let state_dir = ambient_parent.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // The fallback scratch lives under the system temp dir, whose ancestors
+    // may themselves carry project markers on a dev machine. Find the
+    // nearest ancestor (of the temp dir, then of GUARD_STATE_DIR) whose
+    // ambient state is clean and that accepts a child dir, and point the
+    // child's TMPDIR/TMP/TEMP at it so the fallback ambient is provably
+    // clean. The dir is left behind: it is unique per run and tiny.
+    let mut bases: Vec<PathBuf> = std::env::temp_dir()
+        .ancestors()
+        .map(Path::to_path_buf)
+        .collect();
+    if let Some(gsd) = std::env::var_os("GUARD_STATE_DIR") {
+        bases.extend(Path::new(&gsd).ancestors().map(Path::to_path_buf));
+    }
+    let mut clean_tmp = None;
+    'outer: for base in bases {
+        if !guard::adapters::ambient_state(&base).is_clean() {
+            continue;
+        }
+        let candidate = base.join(format!(
+            "guard-clean-tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        if fs::create_dir_all(&candidate).is_ok() {
+            clean_tmp = Some(candidate);
+            break 'outer;
+        }
+    }
+    let Some(clean_tmp) = clean_tmp else {
+        let _ = fs::remove_dir_all(&ambient_parent);
+        return;
+    };
+
+    let config_dir = ambient_parent.join("config");
+    let git_config = ambient_parent.join("gitconfig");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(&git_config, "").unwrap();
+    let run = |gsd: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_guard"))
+            .arg("check")
+            .arg("--rules")
+            .arg(&f.rules)
+            .current_dir(&f.root)
+            .env("GUARD_STATE_DIR", gsd)
+            .env("GUARD_CONFIG_DIR", &config_dir)
+            .env("GIT_CONFIG_GLOBAL", &git_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("TMPDIR", &clean_tmp)
+            .env("TMP", &clean_tmp)
+            .env("TEMP", &clean_tmp)
+            .output()
+            .unwrap()
+    };
+
+    // Contended run: the clean temp fallback succeeds and must not store a
+    // clean entry under the predicted (polluted) ambient identity.
+    let r1 = run(&gsd_file);
+    assert!(
+        r1.status.success(),
+        "run1 failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    // Uncontended run: the stable scratch resolves and its dirty ambient
+    // must surface as the `not isolated` diagnostic instead of being masked
+    // by the cache entry run1 must not have written.
+    let r2 = run(&state_dir);
+    let _ = fs::remove_dir_all(&ambient_parent);
+    let output = format!(
+        "status={:?} stdout={} stderr={}",
+        r2.status,
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    assert!(output.contains("not isolated"), "run2: {output}");
 }
 
 /// Stub that counts only real check invocations (`--version` probes excluded).

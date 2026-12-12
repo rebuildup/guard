@@ -184,7 +184,7 @@ impl ConformanceCache {
         &self,
         rule: &LoadedRule,
         scope: &ScopeMatcher,
-        _current_hash: &str,
+        current_hash: &str,
         current: &IndexMap,
         versions: &BTreeMap<String, String>,
     ) -> bool {
@@ -200,6 +200,12 @@ impl ConformanceCache {
         let Some(old) = self.state.snapshots.get(&entry.snapshot) else {
             return true;
         };
+        // Snapshots are keyed by their index fingerprint, so a matching
+        // snapshot hash means the stored map is the current index; skip the
+        // full map comparison for every rule sharing this snapshot.
+        if entry.snapshot == *current_hash {
+            return false;
+        }
         if old == current {
             return false; // identical index: nothing can have changed
         }
@@ -380,6 +386,12 @@ fn directory_local_affected(
             for (i, _) in p.match_indices('/') {
                 watched.insert(p[..i].to_string());
             }
+            // A scope-matching path at the repository root makes the root
+            // directory itself an evaluation target (tree checks group by
+            // parent, and the root's parent key is "").
+            if !p.contains('/') {
+                watched.insert(String::new());
+            }
         }
         // Implied directories that match the scope are evaluation targets;
         // their ancestors are watched too.
@@ -388,6 +400,12 @@ fn directory_local_affected(
             if scope.matches(&d) {
                 for (i, _) in d.match_indices('/') {
                     watched.insert(d[..i].to_string());
+                }
+                // A scope-matching directory at the root makes the root
+                // group an evaluation target for directory-local checks
+                // (e.g. path.sibling groups root-level dirs under "").
+                if !d.contains('/') {
+                    watched.insert(String::new());
                 }
                 watched.insert(d);
             }
