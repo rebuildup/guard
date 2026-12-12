@@ -319,6 +319,172 @@ fn exceptions_suppress_violations() {
     assert_eq!(v[0].path, "src/configuration.ts");
 }
 
+fn sha256_hex(content: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(content.as_bytes())
+        .as_slice()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn attested_token_rule(manifest_glob: &str) -> String {
+    token_rule(r#"{"configuration":"config"}"#).replacen(
+        "\"message\": \"{path}: denied token\"",
+        &format!(
+            "\"message\": \"{{path}}: denied token\", \"exceptions\": [{{\"path\": \"docs/evidence/**\", \"reason\": \"frozen run artifacts\", \"attestation\": {{\"kind\": \"sha256-manifest\", \"manifest\": \"{manifest_glob}\"}}}}]"
+        ),
+        1,
+    )
+}
+
+fn write_attested_rule(f: &Fixture, rule: &str) {
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    fs::write(f.rules.join("naming/abbreviation.json"), rule).unwrap();
+}
+
+fn stage_manifest(f: &Fixture, path: &str, entries: &[(&str, &str)]) {
+    let files: serde_json::Map<String, serde_json::Value> = entries
+        .iter()
+        .map(|(p, h)| (p.to_string(), serde_json::Value::String(h.to_string())))
+        .collect();
+    let body = serde_json::json!({"version": 1, "files": files}).to_string();
+    f.stage(path, &body);
+}
+
+#[test]
+fn attestation_suppresses_only_registered_matching_files() {
+    let f = Fixture::new();
+    f.stage("src/configuration.ts", "x");
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    stage_manifest(
+        &f,
+        "docs/evidence/run1/attestation.json",
+        &[(
+            "docs/evidence/run1/staging/configuration.ts",
+            &sha256_hex("frozen"),
+        )],
+    );
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, d) = f.check();
+    assert!(d.is_empty(), "unexpected diagnostics: {d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/configuration.ts");
+}
+
+#[test]
+fn attestation_unregistered_file_still_violates() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    // Manifest exists but does not register the violating file.
+    stage_manifest(&f, "docs/evidence/run1/attestation.json", &[]);
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "docs/evidence/run1/staging/configuration.ts");
+}
+
+#[test]
+fn attestation_hash_mismatch_still_violates() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "modified");
+    stage_manifest(
+        &f,
+        "docs/evidence/run1/attestation.json",
+        &[(
+            "docs/evidence/run1/staging/configuration.ts",
+            &sha256_hex("original"),
+        )],
+    );
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+}
+
+#[test]
+fn attestation_missing_manifest_fails_closed() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+}
+
+#[test]
+fn attestation_malformed_manifest_reports_diagnostic() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    f.stage("docs/evidence/run1/attestation.json", "{not json");
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, d) = f.check();
+    assert_eq!(v.len(), 1);
+    assert!(
+        d.iter()
+            .any(|diag| diag.message.contains("attestation manifest"))
+    );
+}
+
+#[test]
+fn attestation_conflicting_hashes_never_suppress() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    stage_manifest(
+        &f,
+        "docs/evidence/run1/a/attestation.json",
+        &[(
+            "docs/evidence/run1/staging/configuration.ts",
+            &sha256_hex("frozen"),
+        )],
+    );
+    stage_manifest(
+        &f,
+        "docs/evidence/run1/b/attestation.json",
+        &[(
+            "docs/evidence/run1/staging/configuration.ts",
+            &sha256_hex("other"),
+        )],
+    );
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+}
+
+#[test]
+fn attestation_unknown_kind_fails_rule_setup() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    let rule = token_rule(r#"{"configuration":"config"}"#).replacen(
+        "\"message\": \"{path}: denied token\"",
+        "\"message\": \"{path}: denied token\", \"exceptions\": [{\"path\": \"docs/evidence/**\", \"reason\": \"r\", \"attestation\": {\"kind\": \"bogus\", \"manifest\": \"m/**\"}}]",
+        1,
+    );
+    write_attested_rule(&f, &rule);
+    let (v, d) = f.check();
+    assert!(v.is_empty());
+    assert!(
+        d.iter()
+            .any(|diag| diag.message.contains("rule setup failed"))
+    );
+}
+
 #[test]
 fn untracked_and_unstaged_files_are_not_inspected() {
     let f = Fixture::new();
