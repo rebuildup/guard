@@ -82,6 +82,24 @@
           "contract": {
             "type": "string",
             "description": "Optional pointer to the external contract, framework convention, or spec that justifies the exemption."
+          },
+          "attestation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "manifest"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["sha256-manifest"],
+                "description": "Attestation scheme binding the exemption to recorded provenance."
+              },
+              "manifest": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Glob over index paths of manifest files. Each manifest is JSON {\"version\":1,\"files\":{\"<repo-relative-path>\":\"<sha256 hex>\"}}. The exemption suppresses a violation only when the path is registered with a matching content sha256; unregistered, conflicting, or hash-mismatched paths keep their violations."
+              }
+            },
+            "description": "Optional provenance binding. Without it the exemption is unconditional; with it, only manifest-registered files whose index content matches the recorded sha256 are suppressed (fail closed)."
           }
         }
       }

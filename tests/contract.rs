@@ -18,10 +18,8 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Tests that mutate process-wide version-manager env vars must not run
 /// concurrently; the guard is held for the whole test body.
-#[cfg(unix)]
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(unix)]
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -321,6 +319,172 @@ fn exceptions_suppress_violations() {
     assert_eq!(v[0].path, "src/configuration.ts");
 }
 
+fn sha256_hex(content: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(content.as_bytes())
+        .as_slice()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn attested_token_rule(manifest_glob: &str) -> String {
+    token_rule(r#"{"configuration":"config"}"#).replacen(
+        "\"message\": \"{path}: denied token\"",
+        &format!(
+            "\"message\": \"{{path}}: denied token\", \"exceptions\": [{{\"path\": \"docs/evidence/**\", \"reason\": \"frozen run artifacts\", \"attestation\": {{\"kind\": \"sha256-manifest\", \"manifest\": \"{manifest_glob}\"}}}}]"
+        ),
+        1,
+    )
+}
+
+fn write_attested_rule(f: &Fixture, rule: &str) {
+    fs::create_dir_all(f.rules.join("naming")).unwrap();
+    fs::write(f.rules.join("naming/abbreviation.json"), rule).unwrap();
+}
+
+fn stage_manifest(f: &Fixture, path: &str, entries: &[(&str, &str)]) {
+    let files: serde_json::Map<String, serde_json::Value> = entries
+        .iter()
+        .map(|(p, h)| (p.to_string(), serde_json::Value::String(h.to_string())))
+        .collect();
+    let body = serde_json::json!({"version": 1, "files": files}).to_string();
+    f.stage(path, &body);
+}
+
+#[test]
+fn attestation_suppresses_only_registered_matching_files() {
+    let f = Fixture::new();
+    f.stage("src/configuration.ts", "x");
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    stage_manifest(
+        &f,
+        "docs/evidence/run1/attestation.json",
+        &[(
+            "docs/evidence/run1/staging/configuration.ts",
+            &sha256_hex("frozen"),
+        )],
+    );
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, d) = f.check();
+    assert!(d.is_empty(), "unexpected diagnostics: {d:?}");
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "src/configuration.ts");
+}
+
+#[test]
+fn attestation_unregistered_file_still_violates() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    // Manifest exists but does not register the violating file.
+    stage_manifest(&f, "docs/evidence/run1/attestation.json", &[]);
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].path, "docs/evidence/run1/staging/configuration.ts");
+}
+
+#[test]
+fn attestation_hash_mismatch_still_violates() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "modified");
+    stage_manifest(
+        &f,
+        "docs/evidence/run1/attestation.json",
+        &[(
+            "docs/evidence/run1/staging/configuration.ts",
+            &sha256_hex("original"),
+        )],
+    );
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+}
+
+#[test]
+fn attestation_missing_manifest_fails_closed() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+}
+
+#[test]
+fn attestation_malformed_manifest_reports_diagnostic() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    f.stage("docs/evidence/run1/attestation.json", "{not json");
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, d) = f.check();
+    assert_eq!(v.len(), 1);
+    assert!(
+        d.iter()
+            .any(|diag| diag.message.contains("attestation manifest"))
+    );
+}
+
+#[test]
+fn attestation_conflicting_hashes_never_suppress() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    stage_manifest(
+        &f,
+        "docs/evidence/run1/a/attestation.json",
+        &[(
+            "docs/evidence/run1/staging/configuration.ts",
+            &sha256_hex("frozen"),
+        )],
+    );
+    stage_manifest(
+        &f,
+        "docs/evidence/run1/b/attestation.json",
+        &[(
+            "docs/evidence/run1/staging/configuration.ts",
+            &sha256_hex("other"),
+        )],
+    );
+    write_attested_rule(
+        &f,
+        &attested_token_rule("docs/evidence/**/attestation.json"),
+    );
+    let (v, _) = f.check();
+    assert_eq!(v.len(), 1);
+}
+
+#[test]
+fn attestation_unknown_kind_fails_rule_setup() {
+    let f = Fixture::new();
+    f.stage("docs/evidence/run1/staging/configuration.ts", "frozen");
+    let rule = token_rule(r#"{"configuration":"config"}"#).replacen(
+        "\"message\": \"{path}: denied token\"",
+        "\"message\": \"{path}: denied token\", \"exceptions\": [{\"path\": \"docs/evidence/**\", \"reason\": \"r\", \"attestation\": {\"kind\": \"bogus\", \"manifest\": \"m/**\"}}]",
+        1,
+    );
+    write_attested_rule(&f, &rule);
+    let (v, d) = f.check();
+    assert!(v.is_empty());
+    assert!(
+        d.iter()
+            .any(|diag| diag.message.contains("rule setup failed"))
+    );
+}
+
 #[test]
 fn untracked_and_unstaged_files_are_not_inspected() {
     let f = Fixture::new();
@@ -434,6 +598,104 @@ fn sibling_rule_flags_alias_collision() {
 }
 
 #[test]
+fn sibling_rule_checks_directories_without_conflating_files() {
+    let f = Fixture::new();
+    for path in [
+        "scripts/capture/a.ts",
+        "scripts/capture2/b.ts",
+        "scripts/capture22/c.ts",
+        "scripts/check/a.ts",
+        "scripts/check2/b.ts",
+        "src/config/a.ts",
+        "src/configuration/b.ts",
+        "src/config.ts",
+        "src/v1/a.ts",
+        "src/v2/b.ts",
+        "excluded/check/a.ts",
+        "excluded/check2/b.ts",
+        "exempt/check/a.ts",
+        "exempt/check2/b.ts",
+    ] {
+        f.stage(path, "x");
+    }
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"], "exclude": ["excluded/**"]},
+  "checks": [{"engine": "builtin", "checker": "path.sibling", "granularity": "directory-local", "config": {"aliases": {"configuration": "config"}, "numbered_directories": true}}],
+  "exceptions": [{"path": "exempt/check2/", "reason": "fixture contract"}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: collision"
+}"#;
+    f.write_rule("naming/sibling.json", rule);
+    let (v, d) = f.check();
+    assert!(d.is_empty());
+    let mut paths: Vec<_> = v.iter().map(|x| x.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "scripts/capture2/",
+            "scripts/capture22/",
+            "scripts/check2/",
+            "src/config/",
+            "src/configuration/",
+        ]
+    );
+}
+
+#[test]
+fn sibling_rule_exceptions_do_not_hide_non_exempt_siblings() {
+    // Exceptions suppress violations on their own paths only. An excepted
+    // directory must stay in the collision comparison, or its non-exempt
+    // siblings silently lose violations (release-0-1-2 review finding).
+    let f = Fixture::new();
+    for path in [
+        "src/config/a.ts",
+        "src/configuration/b.ts",
+        "scripts/check/a.ts",
+        "scripts/check2/b.ts",
+    ] {
+        f.stage(path, "x");
+    }
+    let rule = r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.sibling", "granularity": "directory-local", "config": {"aliases": {"configuration": "config"}, "numbered_directories": true}}],
+  "exceptions": [
+    {"path": "src/config/", "reason": "exempt base"},
+    {"path": "scripts/check/", "reason": "exempt base"}
+  ],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: collision"
+}"#;
+    f.write_rule("naming/sibling.json", rule);
+    let (v, d) = f.check();
+    assert!(d.is_empty(), "{d:?}");
+    let mut paths: Vec<_> = v.iter().map(|x| x.path.as_str()).collect();
+    paths.sort_unstable();
+    // src/config/ and scripts/check/ are excepted and suppressed; their
+    // non-exempt siblings must still be flagged.
+    assert_eq!(paths, ["scripts/check2/", "src/configuration/"]);
+}
+
+#[test]
+fn sibling_rule_numbered_directories_are_opt_in() {
+    let f = Fixture::new();
+    f.stage("scripts/check/a.ts", "x");
+    f.stage("scripts/check2/b.ts", "x");
+    f.write_rule("sibling.json", r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "builtin", "checker": "path.sibling", "granularity": "directory-local", "config": {}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: collision"
+}"#);
+    let (v, d) = f.check();
+    assert!(d.is_empty());
+    assert!(v.is_empty());
+}
+
+#[test]
 fn pattern_rule_flags_hyphenated_basename() {
     let f = Fixture::new();
     f.stage("src/git-status.ts", "x");
@@ -506,7 +768,6 @@ fn stub_tool(f: &Fixture, name: &str, body: &str) -> PathBuf {
 }
 
 /// PATH containing `dir` followed by the real PATH.
-#[cfg(unix)]
 fn path_with(dir: &Path) -> OsString {
     let real = std::env::var_os("PATH").unwrap_or_default();
     std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&real)))
@@ -1017,6 +1278,586 @@ fn ast_grep_real_tool_flags_transparent_reexport() {
     assert_eq!(v.len(), 1);
     assert_eq!(v[0].path, "src/git/index.ts");
     assert!(v[0].condition.contains("transparent"), "{}", v[0].condition);
+}
+
+// ---------- issue #89: ast-grep adapter contract & scratch lifecycle ----------
+//
+// Stub `ast-grep` binaries prove the adapter contract without depending on
+// the real tool: rules must reach the tool as sgconfig/rule files (never
+// `--inline-rules` argv), exit codes must be interpreted fail-closed, and
+// the generated scratch project must be removed on every exit path.
+
+const AST_GREP_RULE_CFG: &str =
+    r#"{"rules":[{"id":"r1","language":"TypeScript","rule":{"kind":"program"}}]}"#;
+
+/// Write an `ast-grep` stub into `<fixture>/stub-bin` (a `.cmd` batch file
+/// on Windows so PATHEXT resolution exercises the real spawn path). The
+/// stub answers `--version` itself, appends every other invocation's argv
+/// to `<fixture>/argv.log`, then runs `scan_body` — the per-OS script body
+/// that decides stdout/exit status.
+fn stub_ast_grep(f: &Fixture, scan_body_unix: &str, scan_body_win: &str) -> PathBuf {
+    let _ = (scan_body_unix, scan_body_win);
+    let dir = f.root.join("stub-bin");
+    fs::create_dir_all(&dir).unwrap();
+    let log = f.root.join("argv.log");
+    #[cfg(unix)]
+    {
+        let p = dir.join("ast-grep");
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"ast-grep 9.9.9\"; exit 0; fi\necho \"$@\" >> \"{}\"\n{scan_body_unix}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let p = dir.join("ast-grep.cmd");
+        // Forward slashes keep the log path safe inside batch syntax.
+        let log_fwd = log.to_string_lossy().replace('\\', "/");
+        fs::write(
+            &p,
+            format!(
+                "@echo off\r\nchcp 65001 >nul\r\nif \"%1\"==\"--version\" (echo ast-grep 9.9.9& exit /b 0)\r\necho %* >> \"{log_fwd}\"\r\n{scan_body_win}\r\n"
+            ),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+/// The JSON finding line each stub emits; the `file` value intentionally
+/// uses the separator style the real tool produces on each OS so path
+/// normalization is exercised end to end.
+#[cfg(unix)]
+const AST_GREP_FINDING_JSON: &str = r#"{"file":"src/a.ts","ruleId":"r1","text":"hit"}"#;
+#[cfg(windows)]
+const AST_GREP_FINDING_JSON: &str = r#"{"file":"src\\a.ts","ruleId":"r1","text":"hit"}"#;
+
+fn ast_grep_fixture(scan_unix: &str, scan_win: &str) -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    write_ext_rule(&f, "lint", "sg.json", "ast-grep", AST_GREP_RULE_CFG);
+    let bin = stub_ast_grep(&f, scan_unix, scan_win);
+    (f, bin)
+}
+
+#[test]
+fn ast_grep_stub_findings_become_violations_via_sgconfig_files() {
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = (
+        format!("printf '%s\\n' '{AST_GREP_FINDING_JSON}'; exit 1"),
+        String::new(),
+    );
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (
+        String::new(),
+        format!("echo {AST_GREP_FINDING_JSON}& exit /b 1"),
+    );
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].path, "src/a.ts");
+    assert!(v[0].condition.contains("r1"), "{}", v[0].condition);
+
+    // Rules must travel as sgconfig/rule files, never as --inline-rules.
+    let log = fs::read_to_string(f.root.join("argv.log")).unwrap();
+    assert!(log.contains("scan"), "{log}");
+    assert!(log.contains("sgconfig.yml"), "{log}");
+    assert!(log.contains("-c"), "{log}");
+    assert!(!log.contains("--inline-rules"), "{log}");
+}
+
+#[test]
+fn ast_grep_failure_exit_with_partial_stdout_is_diagnostic_not_findings() {
+    // Exit 8 is a tool failure. Stdout carrying a findings-shaped line must
+    // not be mistaken for a report: the run fails closed instead.
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = (
+        format!("printf '%s\\n' '{AST_GREP_FINDING_JSON}'; echo boom >&2; exit 8"),
+        String::new(),
+    );
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (
+        String::new(),
+        format!("echo {AST_GREP_FINDING_JSON}& echo boom 1>&2& exit /b 8"),
+    );
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("ast-grep"), "{}", d[0].message);
+}
+
+#[test]
+fn ast_grep_error_exit_without_stdout_is_diagnostic() {
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = ("echo boom >&2; exit 8".to_string(), String::new());
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (String::new(), "echo boom 1>&2& exit /b 8".to_string());
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("ast-grep"), "{}", d[0].message);
+}
+
+#[test]
+fn ast_grep_findings_exit_without_report_fails_closed() {
+    // Exit 1 promises findings on stdout; an empty report is inconsistent
+    // and must not pass silently.
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = ("exit 1".to_string(), String::new());
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (String::new(), "exit /b 1".to_string());
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("ast-grep"), "{}", d[0].message);
+}
+
+#[test]
+fn ast_grep_unparseable_stdout_is_diagnostic() {
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = ("echo 'not json'; exit 0".to_string(), String::new());
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = (String::new(), "echo not-json& exit /b 0".to_string());
+    let (f, bin) = ast_grep_fixture(&scan_unix, &scan_win);
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("unparseable"), "{}", d[0].message);
+}
+
+#[test]
+#[cfg(unix)]
+fn ast_grep_unix_backslash_filename_stays_literal() {
+    // On Unix `\` is a legal filename character, not a separator: a finding
+    // for `dir/weird\name.ts` must keep its literal path so it cannot merge
+    // with a different index entry.
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    write_ext_rule(&f, "lint", "sg.json", "ast-grep", AST_GREP_RULE_CFG);
+    let bin = stub_ast_grep(
+        &f,
+        "printf '%s\\n' '{\"file\":\"dir/weird\\\\name.ts\",\"ruleId\":\"r1\",\"text\":\"hit\"}'; exit 1",
+        "",
+    );
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].path, "dir/weird\\name.ts");
+}
+
+/// The generated `sgconfig.yml` must carry the index's `languageGlobs`
+/// (custom extensions stay in the scan set) and the scan must disable
+/// `unused-suppression`, which reports `ast-grep-ignore` comments that
+/// name rules outside guard's partial rule set (release-0-1-2 review).
+#[test]
+fn ast_grep_generated_sgconfig_preserves_language_globs() {
+    let f = Fixture::new();
+    f.stage("src/a.customts", "x");
+    f.stage("src/b.ts", "x");
+    f.stage(
+        "sgconfig.yml",
+        "ruleDirs:\n  - rules\nlanguageGlobs:\n  TypeScript:\n    - \"*.customts\"\n",
+    );
+    write_ext_rule(&f, "lint", "sg.json", "ast-grep", AST_GREP_RULE_CFG);
+    let dump = f.root.join("sgconfig.dump");
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = (
+        format!("cat \"$3\" > \"{}\"; exit 0", dump.display()),
+        String::new(),
+    );
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = {
+        let dump_fwd = dump.to_string_lossy().replace('\\', "/");
+        (
+            String::new(),
+            format!("type \"%~3\" > \"{dump_fwd}\"& exit /b 0"),
+        )
+    };
+    let bin = stub_ast_grep(&f, &scan_unix, &scan_win);
+    let (_v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+
+    let log = fs::read_to_string(f.root.join("argv.log")).unwrap();
+    assert!(log.contains("--off=unused-suppression"), "{log}");
+    let generated = fs::read_to_string(&dump).unwrap();
+    assert!(generated.contains("ruleDirs"), "{generated}");
+    assert!(generated.contains("languageGlobs"), "{generated}");
+    assert!(generated.contains("*.customts"), "{generated}");
+}
+
+/// The generated `sgconfig.yml` must carry the index's `utilDirs`
+/// resolved against the materialized index: rules referencing utility
+/// rules via `matches:` fail to parse without them (issue #98).
+#[test]
+fn ast_grep_generated_sgconfig_resolves_util_dirs() {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    f.stage(
+        "sgconfig.yml",
+        "ruleDirs:\n  - rules\nutilDirs:\n  - utils\n  - shared/utils\n",
+    );
+    f.stage("utils/no-foo.yml", "id: no-foo\n");
+    write_ext_rule(&f, "lint", "sg.json", "ast-grep", AST_GREP_RULE_CFG);
+    let dump = f.root.join("sgconfig.dump");
+    #[cfg(unix)]
+    let (scan_unix, scan_win) = (
+        format!("cat \"$3\" > \"{}\"; exit 0", dump.display()),
+        String::new(),
+    );
+    #[cfg(windows)]
+    let (scan_unix, scan_win) = {
+        let dump_fwd = dump.to_string_lossy().replace('\\', "/");
+        (
+            String::new(),
+            format!("type \"%~3\" > \"{dump_fwd}\"& exit /b 0"),
+        )
+    };
+    let bin = stub_ast_grep(&f, &scan_unix, &scan_win);
+    let (_v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(d.is_empty(), "{d:?}");
+
+    let generated = fs::read_to_string(&dump).unwrap();
+    assert!(generated.contains("utilDirs"), "{generated}");
+    // Entries must be absolute paths under the materialized index, not
+    // the project-relative `utils`/`shared/utils` strings.
+    assert!(!generated.contains("- utils"), "{generated}");
+    assert!(generated.contains("utils"), "{generated}");
+}
+
+#[test]
+fn ast_grep_real_tool_scans_custom_extension_via_index_language_globs() {
+    if !(tool_works(&["ast-grep", "sg"])) {
+        eprintln!("skip: ast-grep not usable");
+        return;
+    }
+    let f = Fixture::new();
+    // The index's project sgconfig declares a custom TypeScript extension;
+    // guard's generated config must carry it or the file leaves the scan.
+    f.stage(
+        "sgconfig.yml",
+        "languageGlobs:\n  TypeScript:\n    - \"*.customts\"\n",
+    );
+    f.stage("src/a.customts", "foo();\n");
+    f.stage("src/b.ts", "bar();\n");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/sg.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "ast-grep", "granularity": "project-global", "config": {"rules": [
+    {"id": "no-foo", "language": "TypeScript", "rule": {"pattern": "foo()"}},
+    {"id": "no-bar", "language": "TypeScript", "rule": {"pattern": "bar()"}}
+  ]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    let mut paths: Vec<_> = v.iter().map(|x| x.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["src/a.customts", "src/b.ts"]);
+}
+
+#[test]
+fn ast_grep_real_tool_ignores_foreign_suppression_comments() {
+    if !(tool_works(&["ast-grep", "sg"])) {
+        eprintln!("skip: ast-grep not usable");
+        return;
+    }
+    let f = Fixture::new();
+    // `r2` is not part of guard's rule set; the suppression may belong to
+    // the repository's own ast-grep project and must not surface as a
+    // guard finding.
+    f.stage("src/a.ts", "// ast-grep-ignore: r2\nfoo();\nbar();\n");
+    write_ext_rule(
+        &f,
+        "lint",
+        "sg.json",
+        "ast-grep",
+        r#"{"rules":[{"id":"r1","language":"TypeScript","rule":{"pattern":"bar()"}}]}"#,
+    );
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    // Exactly one real finding (bar()); the unused-suppression hint must
+    // not add a second violation.
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].path, "src/a.ts");
+}
+
+#[test]
+fn ast_grep_real_tool_resolves_index_util_dirs() {
+    if !(tool_works(&["ast-grep", "sg"])) {
+        eprintln!("skip: ast-grep not usable");
+        return;
+    }
+    let f = Fixture::new();
+    // The guard rule references a utility rule through `matches:`; the
+    // utility rule lives in the index's `utilDirs`, which the generated
+    // sgconfig must carry or the scan errors with exit 8 (issue #98).
+    f.stage(
+        "sgconfig.yml",
+        "ruleDirs:\n  - rules\nutilDirs:\n  - utils\n",
+    );
+    f.stage(
+        "utils/no-foo.yml",
+        "id: no-foo\nlanguage: TypeScript\nrule:\n  pattern: foo()\n",
+    );
+    f.stage("src/a.ts", "foo();\nbar();\n");
+    fs::create_dir_all(f.rules.join("lint")).unwrap();
+    fs::write(
+        f.rules.join("lint/sg.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "ast-grep", "granularity": "project-global", "config": {"rules": [
+    {"id": "no-foo-use", "language": "TypeScript", "rule": {"matches": "no-foo"}},
+    {"id": "no-bar", "language": "TypeScript", "rule": {"pattern": "bar()"}}
+  ]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: violation"
+}"#,
+    )
+    .unwrap();
+    let (v, d) = f.check_real();
+    assert!(d.is_empty(), "{d:?}");
+    // Both `foo()` (via the utility rule) and `bar()` must be found.
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+// ---------- issue #89: spawn argv fidelity & batch-shim contract ----------
+
+/// Arguments chosen to stress every transport hazard: whitespace, cmd
+/// metacharacters, env-var syntax, quotes, trailing backslash, unicode.
+const SPAWN_ARGS: &[&str] = &[
+    "hello world",
+    "a&b",
+    "100%",
+    "%PATH%",
+    "q\"q",
+    "unicodé 漢字",
+    "trail\\",
+    "x|y",
+    "^caret",
+    ";semi",
+    ",comma",
+    " & echo PWNED>pwned.txt",
+];
+
+#[cfg(unix)]
+#[test]
+fn process_spawn_preserves_argv_env_and_cwd() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    let work = f.root.join("workdir");
+    fs::create_dir_all(&work).unwrap();
+    let stub = f.root.join("argvtool");
+    fs::write(
+        &stub,
+        "#!/bin/sh\nprintf 'ARG<%s>\\n' \"$@\"\npwd -P\necho \"ENV=$GUARD_SENTINEL\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    unsafe {
+        std::env::set_var("GUARD_SENTINEL", "sentinel-値");
+    }
+    let args: Vec<String> = SPAWN_ARGS.iter().map(|s| s.to_string()).collect();
+    let out = guard::adapters::run_process(
+        &stub,
+        &args,
+        &work,
+        std::time::Duration::from_secs(10),
+        None,
+    )
+    .unwrap();
+    unsafe {
+        std::env::remove_var("GUARD_SENTINEL");
+    }
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for a in SPAWN_ARGS {
+        assert!(
+            stdout.contains(&format!("ARG<{a}>")),
+            "missing arg {a:?} in:\n{stdout}"
+        );
+    }
+    // Empty argv element survives too.
+    let out = guard::adapters::run_process(
+        &stub,
+        &[String::new()],
+        &work,
+        std::time::Duration::from_secs(10),
+        None,
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ARG<>"));
+    let cwd_line = stdout.lines().find(|l| l.starts_with('/')).unwrap();
+    assert_eq!(
+        Path::new(cwd_line).canonicalize().unwrap(),
+        work.canonicalize().unwrap()
+    );
+    assert!(stdout.contains("ENV=sentinel-値"), "{stdout}");
+    // The metacharacter payload must arrive literally, never execute.
+    assert!(!work.join("pwned.txt").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn process_spawn_preserves_argv_env_and_cwd_for_cmd_shim() {
+    let _env = env_lock();
+    let f = Fixture::new();
+    let work = f.root.join("workdir");
+    fs::create_dir_all(&work).unwrap();
+    let stub = f.root.join("argvtool.cmd");
+    fs::write(
+        &stub,
+        "@echo off\r\nchcp 65001 >nul\r\necho ARGS:%*\r\ncd\r\necho ENV:%GUARD_SENTINEL%\r\nexit /b 0\r\n",
+    )
+    .unwrap();
+    unsafe {
+        std::env::set_var("GUARD_SENTINEL", "sentinel-値");
+    }
+    let args: Vec<String> = SPAWN_ARGS.iter().map(|s| s.to_string()).collect();
+    let out = guard::adapters::run_process(
+        &stub,
+        &args,
+        &work,
+        std::time::Duration::from_secs(10),
+        None,
+    )
+    .unwrap();
+    unsafe {
+        std::env::remove_var("GUARD_SENTINEL");
+    }
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let args_line = stdout.lines().find(|l| l.starts_with("ARGS:")).unwrap();
+    // cmd quotes args containing spaces/metacharacters; the payload text
+    // itself must survive verbatim inside those quotes.
+    for needle in [
+        "\"hello world\"",
+        "\"a&b\"",
+        "\"100%\"",
+        "\"%PATH%\"",
+        "\"q\"\"q\"",
+        "\"x|y\"",
+        "\"^caret\"",
+        "PWNED",
+        "unicodé",
+    ] {
+        assert!(
+            args_line.contains(needle),
+            "missing {needle} in: {args_line}"
+        );
+    }
+    // The `&`/`>` payload must never have executed.
+    assert!(!work.join("pwned.txt").exists(), "{stdout}");
+    let cwd_line = stdout.lines().find(|l| l.contains(":\\")).unwrap();
+    assert_eq!(
+        Path::new(cwd_line).canonicalize().unwrap(),
+        work.canonicalize().unwrap()
+    );
+    assert!(stdout.contains("ENV:sentinel"), "{stdout}");
+}
+
+#[cfg(windows)]
+#[test]
+fn process_spawn_rejects_unrepresentable_batch_args() {
+    let f = Fixture::new();
+    let stub = f.root.join("argvtool.cmd");
+    fs::write(&stub, "@echo off\r\nexit /b 0\r\n").unwrap();
+    // Embedded newlines cannot be represented in a cmd command line; the
+    // runtime refuses the spawn instead of re-parsing the argument.
+    let err = guard::adapters::run_process(
+        &stub,
+        &["line1\nline2".to_string()],
+        &f.root,
+        std::time::Duration::from_secs(10),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("batch file arguments are invalid"), "{err}");
+}
+
+// ---------- issue #89: command adapter on Windows batch shims ----------
+
+#[cfg(windows)]
+fn stub_cmd_tool(f: &Fixture, name: &str, body: &str) -> PathBuf {
+    let dir = f.root.join("stub-bin");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("{name}.cmd")),
+        format!("@echo off\r\n{body}\r\n"),
+    )
+    .unwrap();
+    dir
+}
+
+#[cfg(windows)]
+fn command_fixture_with_shim(shim_body: &str) -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    f.stage("src/a.ts", "x");
+    let reg = registry_json(
+        r#"{"id":"shim","argv":["shimtool","a&b","100%","q\"q"],"outputs":[],"timeout_seconds":30}"#,
+    );
+    f.stage(".guard/commands.json", &reg);
+    write_ext_rule(
+        &f,
+        "hygiene",
+        "gen.json",
+        "command",
+        r#"{"contracts":["shim"]}"#,
+    );
+    // The rule's default scope is **/*.ts; widen it so the contract runs.
+    fs::write(
+        f.rules.join("hygiene/gen.json"),
+        r#"{
+  "schema_version": 1, "title": "t", "summary": "s",
+  "scope": {"include": ["**"]},
+  "checks": [{"engine": "external", "adapter": "command", "granularity": "project-global", "config": {"contracts": ["shim"]}}],
+  "examples": {"valid": [], "invalid": []},
+  "message": "{path}: generated drift"
+}"#,
+    )
+    .unwrap();
+    let bin = stub_cmd_tool(&f, "shimtool", shim_body);
+    (f, bin)
+}
+
+#[test]
+#[cfg(windows)]
+fn command_contract_runs_cmd_shim_with_metachar_args() {
+    // exit /b 0 plus a marker file proving the shim actually ran with cwd
+    // set to the materialized index.
+    let (f, bin) = command_fixture_with_shim("cd > ran.txt& exit /b 0");
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+#[cfg(windows)]
+fn command_contract_cmd_shim_exit_status_propagates() {
+    let (f, bin) = command_fixture_with_shim("exit /b 7");
+    let (v, d) = f.check_with_path(Some(path_with(&bin)));
+    assert!(v.is_empty(), "{v:?}");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("exited"), "{}", d[0].message);
 }
 
 // ---------- conformance cache (issue #11) ----------

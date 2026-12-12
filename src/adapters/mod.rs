@@ -352,13 +352,17 @@ impl<'a> ExternalRunner<'a> {
                     self.path_env.as_deref(),
                 )
             }
-            AdapterId::AstGrep => tools::run_ast_grep(
-                &binary,
-                config,
-                &index_dir,
-                spec.timeout,
-                self.path_env.as_deref(),
-            ),
+            AdapterId::AstGrep => {
+                let cfg = self.config_dir()?;
+                tools::run_ast_grep(
+                    &binary,
+                    config,
+                    &index_dir,
+                    &cfg,
+                    spec.timeout,
+                    self.path_env.as_deref(),
+                )
+            }
             AdapterId::Clippy => tools::run_clippy(
                 &binary,
                 config,
@@ -564,7 +568,19 @@ fn fingerprint(binary: &Path) -> Option<String> {
     let canonical = std::fs::canonicalize(binary).ok()?;
     if canonical != binary {
         let target_name = canonical.file_name()?.to_str()?;
-        if !target_name.contains(name) {
+        // Windows resolves tool names through PATHEXT, so the invoked path
+        // may carry the PATHEXT extension's casing (`tool.CMD`) while
+        // canonicalize reports the on-disk casing (`tool.cmd`). The
+        // filesystem is case-insensitive, so the dispatcher-shim check must
+        // compare case-insensitively or every PATHEXT-resolved binary would
+        // look like a shim and force a version probe on every run.
+        #[cfg(windows)]
+        let name_matches = target_name
+            .to_ascii_lowercase()
+            .contains(&name.to_ascii_lowercase());
+        #[cfg(not(windows))]
+        let name_matches = target_name.contains(name);
+        if !name_matches {
             return None;
         }
     }
@@ -605,6 +621,8 @@ fn run_process_with_env(
     path_env: Option<&std::ffi::OsStr>,
     extra_env: &[(&str, &str)],
 ) -> Result<Output, String> {
+    // `Command::new` handles `.bat`/`.cmd` shims on Windows through the
+    // runtime's validated batch escaping; guard adds no shell of its own.
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(work_dir)
@@ -1108,6 +1126,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, override_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fingerprint_tolerates_pathext_extension_casing() {
+        // PATHEXT resolution produces `tool.CMD` while canonicalize reports
+        // the on-disk `tool.cmd`; the dispatcher-shim check must not treat
+        // the casing difference as a shim (issue #96).
+        let dir = std::env::temp_dir().join(format!("guard-fp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let on_disk = dir.join("tool.cmd");
+        std::fs::write(&on_disk, b"@echo off\r\n").unwrap();
+        let invoked = dir.join("tool.CMD");
+        assert!(super::fingerprint(&invoked).is_some());
+        // A genuine dispatcher shim still fingerprints as None: the
+        // canonical target's name must contain the invoked name.
+        let shim = dir.join("shimtool");
+        std::os::windows::fs::symlink_file(&on_disk, &shim).unwrap();
+        assert!(super::fingerprint(&shim).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -9,7 +9,10 @@
 use super::{Finding, run_process, run_process_with_env};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+static AST_GREP_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn stdout_string(out: &std::process::Output) -> Result<String, String> {
     String::from_utf8(out.stdout.clone()).map_err(|_| "tool produced non-UTF-8 output".to_string())
@@ -296,14 +299,24 @@ fn item_label(item: &Value) -> String {
 
 // ---------- ast-grep ----------
 
-/// `ast-grep scan --inline-rules <yaml> --json=stream <index_dir>`
+/// `ast-grep scan -c <sgconfig> --json=stream <index_dir>`
 ///
-/// Rule objects from the catalog are serialized to YAML documents separated
-/// by `---`, which is the only multi-rule input ast-grep accepts.
+/// Rule objects from the catalog are written as individual YAML files under
+/// a generated `sgconfig.yml` `ruleDirs` project. They are not passed via
+/// `--inline-rules`: the inline payload is a multi-line YAML string, and
+/// argv transport through the runtime's batch-file handling on Windows
+/// rejects arguments it cannot represent. File paths are always safe argv
+/// on every platform.
+///
+/// `cfg_dir` is the runner's per-run scratch config dir; the generated
+/// project lives in a uniquely named subdirectory that is removed on every
+/// exit path, so parallel batches and crashed predecessors never share or
+/// leak rule files.
 pub fn run_ast_grep(
     binary: &Path,
     config: &Value,
     index_dir: &Path,
+    cfg_dir: &Path,
     timeout: Duration,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<Finding>, String> {
@@ -311,8 +324,15 @@ pub fn run_ast_grep(
         .get("rules")
         .and_then(Value::as_array)
         .ok_or_else(|| "ast-grep config requires rules array".to_string())?;
-    let mut docs = Vec::new();
-    for rule in rules {
+    let work = cfg_dir.join(format!(
+        "ast-grep-{}-{}",
+        std::process::id(),
+        AST_GREP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _cleanup = ScratchDir::create(&work)?;
+    let rules_dir = work.join("rules");
+    std::fs::create_dir_all(&rules_dir).map_err(|e| format!("ast-grep rules dir create: {e}"))?;
+    for (i, rule) in rules.iter().enumerate() {
         let mut doc = rule.clone();
         // Ensure every rule reports at error severity so `--min-severity` is
         // never needed; matches are violations regardless of severity.
@@ -320,26 +340,41 @@ pub fn run_ast_grep(
             obj.entry("severity".to_string())
                 .or_insert(Value::String("error".into()));
         }
-        docs.push(serde_yml::to_string(&doc).map_err(|e| format!("ast-grep rule yaml: {e}"))?);
+        let yaml = serde_yml::to_string(&doc).map_err(|e| format!("ast-grep rule yaml: {e}"))?;
+        std::fs::write(rules_dir.join(format!("rule-{i}.yml")), yaml)
+            .map_err(|e| format!("ast-grep rule write: {e}"))?;
     }
-    // serde_yml output has no trailing newline; without the separator
-    // newline the last scalar of one document fuses with `---` and the
-    // whole inline-rules payload fails YAML parsing (ast-grep exit 8).
-    let inline = docs.join("\n---\n");
+    let config_path = work.join("sgconfig.yml");
+    std::fs::write(&config_path, generated_sgconfig(index_dir)?)
+        .map_err(|e| format!("ast-grep config write: {e}"))?;
     let args = vec![
         "scan".to_string(),
-        "--inline-rules".to_string(),
-        inline,
+        "-c".to_string(),
+        config_path.to_string_lossy().into_owned(),
+        // Project scans also report `unused-suppression` hints for
+        // `ast-grep-ignore` comments that name rules outside this partial
+        // rule set. Those suppressions may be valid for the repository's
+        // own ast-grep project, so the diagnostic is not a guard finding.
+        "--off=unused-suppression".to_string(),
         "--json=stream".to_string(),
         ".".to_string(),
     ];
     let out = run_process(binary, &args, index_dir, timeout, path_env)?;
-    if !out.status.success() && out.stdout.is_empty() {
-        return Err(format!(
-            "ast-grep failed (exit {}): {}",
-            out.status,
-            stderr_tail(&out)
-        ));
+    // ast-grep's exit contract: 0 = clean, 1 = error-level findings reported
+    // on stdout as a JSON stream, every other status (6, 8, ...) is a tool
+    // failure. Diagnostics or partial output on a failure exit must never be
+    // mistaken for findings, and a findings exit without a parseable report
+    // fails closed rather than passing silently.
+    match out.status.code() {
+        Some(0) | Some(1) => {}
+        code => {
+            return Err(format!(
+                "ast-grep failed (exit {}): {}",
+                code.map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into()),
+                stderr_tail(&out)
+            ));
+        }
     }
     let text = stdout_string(&out)?;
     let mut findings = Vec::new();
@@ -351,11 +386,10 @@ pub fn run_ast_grep(
         let v: Value = serde_json::from_str(line)
             .map_err(|e| format!("ast-grep output line unparseable: {e}; line: {line:.120}"))?;
         findings.push(Finding {
-            path: v.get("file").and_then(Value::as_str).map(|f| {
-                f.trim_start_matches("./")
-                    .trim_start_matches(&format!("{}/", index_dir.display()))
-                    .to_string()
-            }),
+            path: v
+                .get("file")
+                .and_then(Value::as_str)
+                .map(|f| relativize_reported_path(f, index_dir)),
             code: v
                 .get("ruleId")
                 .and_then(Value::as_str)
@@ -371,7 +405,121 @@ pub fn run_ast_grep(
                 .to_string(),
         });
     }
+    if out.status.code() == Some(1) && findings.is_empty() {
+        return Err("ast-grep reported a findings exit without any report entries".to_string());
+    }
     Ok(findings)
+}
+
+/// Serialize the generated `sgconfig.yml`: our `ruleDirs` project plus the
+/// index's own `languageGlobs` and `utilDirs`, if any.
+///
+/// `-c` replaces the project configuration ast-grep would otherwise
+/// discover, so project settings from the materialized index's
+/// `sgconfig.yml`/`sgconfig.yaml` must be carried over explicitly —
+/// without `languageGlobs`, files with custom extensions silently leave
+/// the scan set, and without `utilDirs`, rules referencing utility rules
+/// via `matches:` fail to parse and the whole scan errors out (the
+/// former `--inline-rules` path still read the project config). Only the
+/// index is consulted, never the working tree. An existing but
+/// unparseable project config fails closed: it indicates repository
+/// configuration rot that the old code path would also have surfaced.
+fn generated_sgconfig(index_dir: &Path) -> Result<String, String> {
+    let mut doc = serde_yml::Mapping::new();
+    doc.insert(
+        "ruleDirs".to_string(),
+        serde_yml::to_value(vec!["rules"]).map_err(|e| format!("ast-grep sgconfig: {e}"))?,
+    );
+    for name in ["sgconfig.yml", "sgconfig.yaml"] {
+        let path = index_dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("ast-grep project config read {}: {e}", path.display()))?;
+        let project: serde_yml::Value = serde_yml::from_str(&text).map_err(|e| {
+            format!(
+                "ast-grep project config {} unparseable: {e}",
+                path.display()
+            )
+        })?;
+        if let Some(globs) = project.get("languageGlobs") {
+            doc.insert("languageGlobs".to_string(), globs.clone());
+        }
+        if let Some(util_dirs) = project
+            .get("utilDirs")
+            .and_then(serde_yml::Value::as_sequence)
+        {
+            // utilDirs are project-root-relative; the generated config
+            // lives in the runner scratch, so rewrite each entry to an
+            // absolute path under the materialized index. `..` segments
+            // keep their meaning (resolved against index_dir exactly as
+            // the project config resolved them against its own root).
+            let resolved: Vec<serde_yml::Value> = util_dirs
+                .iter()
+                .map(|entry| match entry.as_str() {
+                    Some(dir) => {
+                        serde_yml::Value::String(index_dir.join(dir).to_string_lossy().into_owned())
+                    }
+                    None => entry.clone(),
+                })
+                .collect();
+            doc.insert("utilDirs".to_string(), serde_yml::Value::Sequence(resolved));
+        }
+        break;
+    }
+    serde_yml::to_string(&serde_yml::Value::Mapping(doc))
+        .map_err(|e| format!("ast-grep sgconfig serialize: {e}"))
+}
+
+/// A scratch directory removed on drop, on every exit path including early
+/// `?` returns and timeouts.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create(path: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(path).map_err(|e| format!("ast-grep scratch create: {e}"))?;
+        Ok(Self(path.to_path_buf()))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Normalize a tool-reported path to a `/`-separated index-relative path.
+/// Reports may be `./`-prefixed, absolute under the materialized index, or
+/// OS-separated. On Windows `\` is a path separator (and `\\?\` verbatim
+/// prefixes may appear); on Unix a backslash is a legal filename character
+/// and is preserved verbatim so distinct index entries never merge.
+fn relativize_reported_path(file: &str, index_dir: &Path) -> String {
+    #[cfg(windows)]
+    let p = {
+        let mut p = file.replace('\\', "/");
+        for prefix in ["//?/", "//./"] {
+            if let Some(rest) = p.strip_prefix(prefix) {
+                p = rest.to_string();
+                break;
+            }
+        }
+        p
+    };
+    #[cfg(not(windows))]
+    let p = file.to_string();
+    let mut p = p.trim_start_matches("./").to_string();
+    #[cfg(windows)]
+    let index = index_dir.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    let index = index_dir.to_string_lossy().into_owned();
+    let index = index.trim_end_matches('/');
+    if let Some(rest) = p.strip_prefix(index)
+        && let Some(rel) = rest.strip_prefix('/')
+    {
+        p = rel.to_string();
+    }
+    p
 }
 
 // ---------- clippy ----------
@@ -697,3 +845,185 @@ pub fn rule_matches(requested: &str, code: &str) -> bool {
 /// Unused import guard for PathBuf in older layouts.
 #[allow(dead_code)]
 fn _pathbuf(_: PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Unique scratch dir under the OS temp dir, removed on drop.
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new(tag: &str) -> Self {
+            let p =
+                std::env::temp_dir().join(format!("guard-tools-test-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Write an `ast-grep` stub: `body` is the whole script/batch file that
+    /// `scan ...` invocations execute.
+    fn stub_ast_grep(dir: &Path, body_unix: &str, body_win: &str) -> PathBuf {
+        let _ = (body_unix, body_win);
+        #[cfg(unix)]
+        {
+            let p = dir.join("ast-grep");
+            std::fs::write(&p, format!("#!/bin/sh\n{body_unix}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        }
+        #[cfg(windows)]
+        {
+            let p = dir.join("ast-grep.cmd");
+            std::fs::write(&p, format!("@echo off\r\n{body_win}\r\n")).unwrap();
+            p
+        }
+    }
+
+    fn ast_grep_config() -> Value {
+        json!({"rules":[{"id":"r1","language":"TypeScript","rule":{"kind":"program"}}]})
+    }
+
+    /// Leftover `ast-grep-*` projects under `cfg_dir` must be empty after
+    /// every run, including error exits.
+    fn assert_no_scratch_leftovers(cfg_dir: &Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(cfg_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("ast-grep-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "scratch leftovers: {leftovers:?}");
+    }
+
+    #[test]
+    fn ast_grep_scratch_project_is_removed_on_every_exit_path() {
+        let tmp = Tmp::new("scratch");
+        let index = tmp.0.join("index");
+        std::fs::create_dir_all(&index).unwrap();
+        let cfg_dir = tmp.0.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let bin_dir = tmp.0.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // (unix body, windows body, expected result kind)
+        let cases: &[(&str, &str, &str)] = &[
+            ("exit 0", "exit /b 0", "ok-empty"),
+            (
+                "printf '%s\n' '{\"file\":\"src/a.ts\",\"ruleId\":\"r1\",\"text\":\"hit\"}'; exit 1",
+                "echo {\"file\":\"src/a.ts\",\"ruleId\":\"r1\",\"text\":\"hit\"}& exit /b 1",
+                "ok-findings",
+            ),
+            ("echo boom >&2; exit 8", "echo boom 1>&2& exit /b 8", "err"),
+            (
+                "printf '%s\n' '{\"file\":\"src/a.ts\",\"ruleId\":\"r1\",\"text\":\"hit\"}'; echo boom >&2; exit 8",
+                "echo {\"file\":\"src/a.ts\",\"ruleId\":\"r1\",\"text\":\"hit\"}& echo boom 1>&2& exit /b 8",
+                "err-partial-stdout",
+            ),
+            ("exit 1", "exit /b 1", "err-empty-report"),
+            (
+                "echo 'not json'; exit 0",
+                "echo not-json& exit /b 0",
+                "err-unparseable",
+            ),
+        ];
+        for (i, (body_u, body_w, expect)) in cases.iter().enumerate() {
+            // Overwrite the same stub path per case; each run_ast_grep call
+            // spawns it fresh.
+            let bin = stub_ast_grep(&bin_dir, body_u, body_w);
+            let res = run_ast_grep(
+                &bin,
+                &ast_grep_config(),
+                &index,
+                &cfg_dir,
+                Duration::from_secs(10),
+                None,
+            );
+            assert_no_scratch_leftovers(&cfg_dir);
+            match *expect {
+                "ok-empty" => assert!(res.unwrap().is_empty(), "case {i}"),
+                "ok-findings" => {
+                    let findings = res.unwrap_or_else(|e| panic!("case {i}: {e}"));
+                    assert_eq!(findings.len(), 1, "case {i}");
+                    assert_eq!(findings[0].path.as_deref(), Some("src/a.ts"), "case {i}");
+                }
+                "err" | "err-partial-stdout" | "err-empty-report" | "err-unparseable" => {
+                    assert!(res.is_err(), "case {i} expected error, got {res:?}");
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // A config without a rules array fails before any scratch use.
+        let bin = stub_ast_grep(&bin_dir, "exit 0", "exit /b 0");
+        let err = run_ast_grep(
+            &bin,
+            &json!({}),
+            &index,
+            &cfg_dir,
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("rules"), "{err}");
+        assert_no_scratch_leftovers(&cfg_dir);
+    }
+
+    #[test]
+    fn relativize_reported_path_handles_tool_path_shapes() {
+        #[cfg(unix)]
+        {
+            let idx = Path::new("/tmp/guard-idx");
+            assert_eq!(relativize_reported_path("./src/a.ts", idx), "src/a.ts");
+            assert_eq!(
+                relativize_reported_path("/tmp/guard-idx/src/a.ts", idx),
+                "src/a.ts"
+            );
+            // `\` is a legal Unix filename character and must be preserved.
+            assert_eq!(
+                relativize_reported_path("dir/weird\\name.ts", idx),
+                "dir/weird\\name.ts"
+            );
+            // Prefix boundary: a sibling dir sharing the index prefix must
+            // not be relativized.
+            assert_eq!(
+                relativize_reported_path("/tmp/guard-idx2/a.ts", idx),
+                "/tmp/guard-idx2/a.ts"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let idx = Path::new("C:/repo/index");
+            assert_eq!(relativize_reported_path("./src/a.ts", idx), "src/a.ts");
+            assert_eq!(
+                relativize_reported_path("src\\sub\\a.ts", idx),
+                "src/sub/a.ts"
+            );
+            assert_eq!(
+                relativize_reported_path("C:\\repo\\index\\src\\a.ts", idx),
+                "src/a.ts"
+            );
+            // Verbatim prefixes collapse to the repo-relative path.
+            assert_eq!(
+                relativize_reported_path("\\\\?\\C:\\repo\\index\\src\\a.ts", idx),
+                "src/a.ts"
+            );
+            assert_eq!(
+                relativize_reported_path("\\\\.\\C:\\repo\\index\\src\\a.ts", idx),
+                "src/a.ts"
+            );
+        }
+    }
+}

@@ -805,12 +805,19 @@ mod tests {
         // `polluted/Cargo.toml` above it is caught.
         assert!(state.markers.iter().any(|p| p.ends_with("mise.toml")));
 
-        // A clean tree reports no markers and a stable fingerprint.
+        // A tree with no project markers reports none of its own; ambient
+        // user-level markers (e.g. ~/.config/mise) may legitimately sit
+        // above the temp dir, so assert none are inside the scratch tree
+        // and that the fingerprint is stable across calls.
         let clean = tmp.join("clean").join("scratch");
         std::fs::create_dir_all(&clean).unwrap();
         let c1 = ambient_state(&clean);
         let c2 = ambient_state(&clean);
-        assert!(c1.is_clean(), "{:?}", c1.markers);
+        assert!(
+            c1.markers.iter().all(|m| !m.starts_with(&clean)),
+            "{:?}",
+            c1.markers
+        );
         assert_eq!(c1.fingerprint, c2.fingerprint);
 
         // Editing the marker changes the fingerprint (mtime-based invalidation).

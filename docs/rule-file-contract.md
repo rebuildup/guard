@@ -27,7 +27,7 @@
 | `rationale` | string | 任意。存在理由の背景。 |
 | `scope` | object | `include` (必須、index path への glob の非空配列) と `exclude` (任意)。評価対象 path の絞り込み。 |
 | `checks` | array | 1 件以上の check。各 check が engine・granularity・config を持つ。 |
-| `exceptions` | array | 任意。`{path, reason, contract?}`。`path` は具体的な glob、`reason` は必須、`contract` は外部契約・framework 規定・仕様への pointer。repository 全体を覆う例外は認めない。 |
+| `exceptions` | array | 任意。`{path, reason, contract?, attestation?}`。`path` は具体的な glob、`reason` は必須、`contract` は外部契約・framework 規定・仕様への pointer。`attestation` は provenance に結び付く抑制条件 (後述)。repository 全体を覆う例外は認めない。 |
 | `examples` | object | `valid` / `invalid` の配列。各要素は文字列 (path または snippet) または `{path?, content?, note?}`。check 種別ごとの解釈は後述。 |
 | `message` | string | 違反 message の template。`{path}`・`{rule}` を参照できる。 |
 | `required` | boolean | 既定 `true`。`false` の規約は違反を warning として報告する。ただし実行不能な required 規約は常に fail closed。 |
@@ -50,7 +50,7 @@ built-in checker は path・Git index metadata・最小限の file content marke
 | `path.token` | path の token (basename・directory 名を区切り文字と camelCase で分割した単位) に対する辞書規則 | `map`: `{ "denied-token": "canonical-token" }` の object。denied token が path に現れたら違反。`match`: `"basename"` (既定) または `"any-segment"`。 |
 | `path.pattern` | 明示 pattern による path 判定 | `pattern`: Rust regex。`target`: `"basename"` / `"path"` / `"any-segment"`。 |
 | `path.hierarchy` | 親子 directory・leaf の token 関係 | `relation`: `"parent-child-shared-token"` (親 directory 名の token が子 entry の token と 1 つ以上一致する階層を拒否)。token 分割は既定規則 (区切り文字と camelCase) を使う。framework 規定名の除外は `exceptions` で行う。 |
-| `path.sibling` | 同一 directory 内の正規化名衝突 | `aliases`: `{ "variant": "canonical" }` の object (省略時は大小文字・区切り文字の正規化のみ)。同一 directory で正規化後に同名となる entry を拒否。 |
+| `path.sibling` | 同一 directory 内の正規化名衝突 | `aliases`: `{ "variant": "canonical" }` の object (省略時は大小文字・区切り文字の正規化のみ)。同一 directory で正規化後に同名となる file 同士・directory 同士を拒否し、両者は混同しない。`numbered_directories`: boolean (既定 `false`)。有効時は無番号の兄弟 directory が存在する場合に限り、同じ正規化基底名に数字 suffix を付けた directory を拒否する。`v1/` と `v2/` のように無番号の兄弟がない場合は対象外。directory の違反 path と例外は末尾 `/` を持つ。 |
 | `path.placement` | 配置規則 | `rules`: `[{ "paths": [glob], "require_prefix": "..." または "forbid_tracked": true }]` の配列。`forbid_tracked` は index に存在すること自体を違反とする。 |
 | `tree.child-count` | directory の直下の子数 | `child_count`: 非負整数（等値で拒否）または `max_children`: 非負整数（上限超過で拒否）のどちらか一方。`count_files` / `count_directories`: 既定 `true`、両方 `false` は不可。`include_root`: 既定 `false`、`true` のとき root の scope path は `.`、違反 path は `./`。tracked leaf（symlink / gitlink を含む）は file として一度だけ数える。単一 child 拒否は `child_count: 1`、直下 file 10 件超過の拒否は `max_children: 10, count_files: true, count_directories: false`。上限判定または root 評価は cache の正当性のため `project-global` として実行する。 |
 | `tree.evidence` | 機械可読な証跡の要求 | `evidence`: 証跡を示す glob (例: 同一 directory の `*.status.json`)。`/` を含まない glob は同一 directory 内の basename に、含む glob は repo 相対 path に適用する。対象 path と同じ directory に証跡が存在しない場合を違反とする。frontmatter key 形式は v1 未対応。 |
@@ -89,6 +89,7 @@ external check は既存解析器へ委譲する。adapter は解析規則を実
 
 - `scope.include` / `exclude` は Git index 上の path に対する glob で評価する。glob は `*`・`**`・`?`・`[...]`・`{a,b}` の brace 展開をサポートし、OS 依存の path 表記差を吸収するため `/` 区切りに正規化して比較する。`*` と `?` は `/` を跨がず、`**` は任意の深さに一致する。
 - `exceptions` は `scope` 適用後の path に対して評価し、適用された違反を抑制する。例外自体も規約 file の一部として hash に含まれる。
+- `exceptions[].attestation` (`{kind, manifest}`) は例外を provenance に結び付ける。`kind: "sha256-manifest"` では `manifest` (index path への glob) が指す manifest file 群 (`{"version":1,"files":{"<repo-relative-path>":"<sha256 hex>"}}`) を読み、違反 path が登録済みかつ index blob content の sha256 が一致する場合にのみ抑制する。未登録・hash 不一致・manifest 不在/ malformed・manifest 間の hash 衝突は全て fail closed で抑制しない。manifest の問題は owning rule の diagnostic になる。manifest blob identity は conformance cache の rule fingerprint に畳み込まれ、manifest 編集で再評価が強制される。attestation なしの例外は従来どおり無条件に抑制する。
 - 規約の判定入力には rule file の内容 hash、schema version、checker/adapter の identity と version、対象 index blob identity、関連設定 hash が含まれる (#11 の cache key)。
 - adapter の engine identity は次の順で決まる。解決した binary が version manager の shim/proxy (mise shims、rustup proxy) の場合は manager の機械固有状態 (install・toolchain・global config・選択 env) の複合 filesystem fingerprint、実体 binary の場合は binary 自身の fingerprint、判定不能な dispatcher の場合のみ `--version` probe を使う。mise 管理下の binary (shims・`installs/<plugin>/<version>/` 配下・`rust-proxies`) の場合、version dir 直下だけでなく `node_modules` 等に深く nest した実行 payload まで再帰的に stat する payload fingerprint を engine identity に畳み込み、同一 version 内での executable の in-place 書換えも cache を無効化する。payload walk はその binary を供給し得る plugin に scope され、rust backend の proxy は rustup 状態 fingerprint も併記する。読取り不能な状態は error kind として fingerprint に記録し、欠落・空 tree と区別する (fail closed)。project-local の toolchain 設定 (`mise.toml`・`rust-toolchain.toml`・`mise.lock`・`.tool-versions`・`.cargo/config.toml` 等) は index content であり、cache の設定 file 監視 glob で変更を検出する。fingerprint 経路では cache hit 時に外部 process を一切起動しない。manager 状態のいずれかが変化すれば identity が変わり安全に再検査される。すべての external identity には materialized index 祖先の ambient marker fingerprint が付随し、`command` adapter はこの ambient identity のみを持つ。
 - 規約の追加・変更・削除は次回のローカル検査から有効であり、CLI の再ビルドを要求しない。
