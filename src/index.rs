@@ -128,6 +128,20 @@ pub fn git_dir(cwd: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(out.trim()))
 }
 
+/// Absolute path of the repository's common git dir — the main worktree's
+/// `.git`, shared by every linked worktree (`git rev-parse
+/// --git-common-dir`). Machine-local state that all of a repo's worktrees
+/// may share — e.g. the clippy build cache (issue #115) — belongs here,
+/// never in the working tree.
+pub fn common_dir(cwd: &Path) -> Result<PathBuf, String> {
+    let out = git(
+        cwd,
+        OsStr::new("git"),
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Ok(PathBuf::from(out.trim()))
+}
+
 /// Load the index snapshot for the repository containing `cwd`.
 pub fn load_snapshot(cwd: &Path) -> Result<IndexSnapshot, String> {
     load_snapshot_and_git_dir(cwd).map(|(snapshot, _)| snapshot)
@@ -572,6 +586,30 @@ mod tests {
         assert!(!has_path(&snapshot, "a.txt"));
         assert!(has_path(&snapshot, "b.txt"));
         assert!(snapshot.index_unchanged());
+    }
+
+    /// Issue #115: `common_dir` resolves the git dir shared by every
+    /// linked worktree, while `git_dir` stays per-worktree. The clippy
+    /// build cache keys off the common dir so N worktrees share one
+    /// cargo target dir instead of N private copies.
+    #[test]
+    fn common_dir_is_shared_across_linked_worktrees() {
+        let (t, repo) = staged_repo("common-dir");
+        real_git(&repo, &["commit", "-qm", "init"]);
+        let linked = t.path().join("linked");
+        real_git(
+            &repo,
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
+        );
+        // For the main worktree the common dir is the git dir itself;
+        // for a linked worktree it is the main worktree's `.git`. Git
+        // resolves both to physical paths, so compare git outputs rather
+        // than joining onto the (possibly symlinked) tempdir path.
+        assert_eq!(common_dir(&repo).unwrap(), git_dir(&repo).unwrap());
+        assert_eq!(common_dir(&linked).unwrap(), git_dir(&repo).unwrap());
+        // The per-worktree git dir must still differ — common_dir is not
+        // a substitute for it.
+        assert_ne!(git_dir(&linked).unwrap(), git_dir(&repo).unwrap());
     }
 
     /// An index that keeps changing during every read exhausts the retry

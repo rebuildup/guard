@@ -23,9 +23,9 @@ external adapter (oxlint / biome / knip / ast-grep / clippy / command) の findi
 
 ### clippy の cargo target cache
 
-`cargo clippy` を実行する external check は、index を run ごとの一時 directory へ materialize するため path が毎回変わる。依存 artifact を `CARGO_TARGET_DIR` なしで置くと registry 依存を毎回再 compile し、大きい workspace では tool timeout を超える (issue #59)。そのため clippy には worktree ごとに安定した target dir を `CARGO_TARGET_DIR` として渡す。
+`cargo clippy` を実行する external check は、index を run ごとの一時 directory へ materialize するため path が毎回変わる。依存 artifact を `CARGO_TARGET_DIR` なしで置くと registry 依存を毎回再 compile し、大きい workspace では tool timeout を超える (issue #59)。そのため clippy には repository ごとに安定した target dir を `CARGO_TARGET_DIR` として渡す。
 
-解決順は `GUARD_CLIPPY_TARGET_DIR` 環境変数 → `<git-dir>/guard/clippy-target` である。worktree 自身の git dir 配下に置くため機械ローカル・worktree ごとに分離され、commit 対象にはならない。worktree の `target/` は使わない — check artifact と利用者自身の build 出力を混ぜないためである。cache は pure cache であり、toolchain・manifest 変更は cargo の fingerprint が dir 内で rebuild を起こし、directory ごと削除しても安全である。
+解決順は `GUARD_CLIPPY_TARGET_DIR` 環境変数 → `<common-git-dir>/guard/clippy-target` である。common git dir は linked worktree を含む全 worktree が共有する main worktree の `.git` であり、cache は repository 単位で1つに集約される (issue #115)。機械ローカルであり commit 対象にはならない。cargo は target dir の lock で同時 build を直列化し、artifact を rustc version・features・dependency identity で fingerprint するため、worktree 間で共有しても衝突しない。path scoped workspace member は各 worktree で rebuild されるが、checkout された code が異なる以上それが正しい動作である。worktree の `target/` は使わない — check artifact と利用者自身の build 出力を混ぜないためである。cache は pure cache であり、toolchain・manifest 変更は cargo の fingerprint が dir 内で rebuild を起こし、directory ごと削除しても安全である。
 
 `check` は完了後にローカル運用記録を1件書く。macOS は `~/Library/Logs/guard/invocations/`、Linux/WSL は `$XDG_STATE_HOME/guard/invocations/`（未設定なら `~/.local/state/guard/invocations/`）、Windows は `%LOCALAPPDATA%/guard/logs/invocations/` を使う。各 `.json` は時刻、machine/repository/worktree、`allow` / `deny` / `diagnostic`、rule ID、index 内の相対 path、binary SHA-256、catalog SHA-256、version、CLI/hook の起動元を含む。source content、checker output、environment dump、network送信は含まない。最大512件を保持し、各 record は64 KiB以下とする。記録失敗は判定を変えず、stderrへ warning を出す。
 
