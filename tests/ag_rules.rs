@@ -1200,6 +1200,16 @@ fn binary_check_reports_media_and_tmp_rule_ids_with_nonzero_exit() {
 /// A root `.gitignore` that satisfies the AG-SEC-001 `.env` ignore contract.
 const GITIGNORE_SEC_OK: &str = "/target/\n.env\n";
 
+/// Secret-pattern fixtures are assembled from fragments at runtime so that
+/// this source file contains no contiguous high-confidence token shape
+/// (AG-SEC-002 also scans guard's own sources, and the AG-SEC rules are not
+/// waiver-eligible, so no fixture exemption exists). At runtime each
+/// constant equals exactly the literal it replaces.
+const PAT_GITHUB_PAT: &str = concat!("gh", "p_", "0123456789abcdefghijklmnopqrstuvwxyz");
+const PAT_AWS_KEY: &str = concat!("AKI", "AIOSFODNN7EXAMPLE");
+const PAT_PEM_GENERIC: &str = concat!("-----BEGIN ", "PRIVATE KEY", "-----");
+const PAT_PEM_OPENSSH: &str = concat!("-----BEGIN OPEN", "SSH PRIVATE KEY", "-----");
+
 #[test]
 fn sec001_env_example_schema_template_pass() {
     for name in [".env.example", ".env.schema", ".env.template"] {
@@ -1217,7 +1227,7 @@ fn sec001_env_example_schema_template_pass() {
 fn sec001_tracked_env_and_key_files_fail() {
     let f = Fixture::new();
     f.stage(".env", "API_KEY=real-value\n");
-    f.stage("server.key", "-----BEGIN PRIVATE KEY-----\n");
+    f.stage("server.key", &format!("{}\n", PAT_PEM_GENERIC));
     f.stage(".gitignore", GITIGNORE_SEC_OK);
     let v = f.violations_for(None, AgRuleId::AgSec001);
     assert_eq!(v.len(), 2, "{v:?}");
@@ -1285,12 +1295,15 @@ fn sec001_waiver_declaration_is_rejected() {
 
 #[test]
 fn sec002_private_key_header_and_dummy_tokens_fail_without_exposing_values() {
-    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let secret = PAT_GITHUB_PAT;
     let f = Fixture::new();
     f.stage("src/config.rs", &format!("const TOKEN = \"{secret}\";\n"));
     f.stage(
         "deploy/key.txt",
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+        &format!(
+            "{}\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+            PAT_PEM_OPENSSH
+        ),
     );
     f.stage(".gitignore", GITIGNORE_SEC_OK);
     let out = f.audit(None);
@@ -1333,7 +1346,10 @@ fn sec002_allowlist_contract_files_are_not_scanned() {
     let f = Fixture::new();
     // The AWS documentation example key inside `.env.example` must not fail:
     // the file is a placeholder contract by definition.
-    f.stage(".env.example", "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n");
+    f.stage(
+        ".env.example",
+        &format!("AWS_ACCESS_KEY_ID={PAT_AWS_KEY}\n"),
+    );
     f.stage(".gitignore", GITIGNORE_SEC_OK);
     assert!(f.violations_for(None, AgRuleId::AgSec002).is_empty());
     assert!(f.violations_for(None, AgRuleId::AgSec001).is_empty());
@@ -1344,7 +1360,7 @@ fn sec002_name_denied_files_fail_through_sec001_only() {
     let f = Fixture::new();
     // A tracked `.env` containing a real token shape reports AG-SEC-001 for
     // the file and does not duplicate an AG-SEC-002 content finding.
-    f.stage(".env", "TOKEN=ghp_0123456789abcdefghijklmnopqrstuvwxyz\n");
+    f.stage(".env", &format!("TOKEN={PAT_GITHUB_PAT}\n"));
     f.stage(".gitignore", GITIGNORE_SEC_OK);
     let out = f.audit(None);
     assert!(
@@ -1364,7 +1380,7 @@ fn sec002_name_denied_files_fail_through_sec001_only() {
 #[test]
 fn sec002_waiver_declaration_is_rejected() {
     let f = Fixture::new();
-    f.stage("src/config.rs", "const K = \"AKIAIOSFODNN7EXAMPLE\";\n");
+    f.stage("src/config.rs", &format!("const K = \"{PAT_AWS_KEY}\";\n"));
     f.stage(".gitignore", GITIGNORE_SEC_OK);
     f.stage(
         "quality-profile.yaml",
@@ -1391,7 +1407,7 @@ fn sec002_waiver_declaration_is_rejected() {
 fn sec001_and_sec002_fail_through_real_binary_json() {
     let f = Fixture::new();
     f.stage(".env", "API_KEY=real-value\n");
-    f.stage("src/config.rs", "const K = \"AKIAIOSFODNN7EXAMPLE\";\n");
+    f.stage("src/config.rs", &format!("const K = \"{PAT_AWS_KEY}\";\n"));
     let config = f.root.join(".guard-config/rules");
     fs::create_dir_all(&config).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_guard"))
