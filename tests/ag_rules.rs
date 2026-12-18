@@ -644,6 +644,7 @@ fn py001_non_python_to_python_rename_fails() {
 #[test]
 fn py001_modified_existing_python_passes() {
     let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
     f.stage("existing.py", "print('old')\n");
     f.commit("base");
     f.stage("existing.py", "print('new')\n");
@@ -670,6 +671,7 @@ fn py001_python_to_python_rename_passes() {
 #[test]
 fn py001_markdown_named_python_passes() {
     let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
     f.stage("docs/python-policy.md", "Python scripts are prohibited.\n");
     let out = f.audit(None);
     assert!(out.violations.is_empty(), "{:?}", out.violations);
@@ -726,6 +728,7 @@ fn py001_non_ascii_path_is_handled() {
 #[test]
 fn py001_valid_exception_manifest_and_accepted_adr_pass() {
     let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
     f.stage("docs/adr/ADR-9001.md", ACCEPTED_ADR);
     f.stage(
         ".config/python-exceptions.json",
