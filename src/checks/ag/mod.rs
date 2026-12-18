@@ -30,6 +30,7 @@
 
 pub mod ci;
 pub mod docs;
+pub mod quality;
 pub mod repo;
 pub mod waiver;
 
@@ -39,6 +40,7 @@ pub mod waiver;
 // matching subgroup's `pub use` list here.
 pub use ci::{gate_diff, profile, workflow, workflow_honesty};
 pub use docs::{doc_budget, doc_placement};
+pub use quality::{gate_false_green, test_smells};
 pub use repo::{
     gate_surface, media, portability, python, scratch, secrets, skill_lock, sot, worktree_hygiene,
 };
@@ -466,6 +468,18 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     // AG-PORT-001: machine/user-specific absolute paths in tracked source,
     // config, workflow, and test content.
     for v in portability::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
+    // AG-GATE-003: false-green / exit-swallow syntax in workflows, shell
+    // scripts, mise.toml, and test files (quality-gate §14). Waiver-eligible.
+    for v in gate_false_green::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
+    // AG-TEST-001: test-quality hints for integration / e2e / contract test
+    // files. Advisory warnings: they never fail the run (exit stays 0).
+    for v in test_smells::check(input.snapshot, cwd) {
         out.push_violation(v);
     }
 

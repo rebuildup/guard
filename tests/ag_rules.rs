@@ -2708,3 +2708,375 @@ fn port001_binary_reports_structured_violation_and_nonzero_exit() {
         "{parsed}"
     );
 }
+
+// ---- AG-GATE-003 / AG-TEST-001 (issue #123) ----
+//
+// Trigger literals are assembled from fragments at runtime so that this
+// test file — itself an AG-GATE-003 scan target (it lives under `tests/`) —
+// contains no contiguous false-green pattern (same rationale as
+// PAT_GITHUB_PAT above).
+
+const PAT_OR_TRUE: &str = concat!("|| ", "true");
+const PAT_OR_COLON: &str = concat!("|| ", ":");
+const PAT_SEMI_EXIT0: &str = concat!("; ", "exit 0");
+const PAT_PASS_NO_TESTS: &str = concat!("--passWithNo", "Tests");
+const PAT_DOT_ONLY: &str = concat!(".on", "ly(");
+
+/// A minimal PR workflow whose validation step swallows failures.
+fn gate003_workflow(tail: &str) -> String {
+    format!(
+        "name: validate\non:\n  pull_request:\njobs:\n  r:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mise run validate:fast{tail}\n"
+    )
+}
+
+#[test]
+fn gate003_workflow_exit_swallow_fails_with_line() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        &gate003_workflow(&format!(" {PAT_OR_TRUE}")),
+    );
+    let v = f.violations_of(AgRuleId::AgGate003);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, ".github/workflows/ci.yml");
+    assert_eq!(v[0].line, Some(8));
+    assert_eq!(v[0].severity.as_str(), "error");
+    assert!(v[0].required());
+    assert!(v[0].remediation_ref.contains("gate-honesty"), "{v:?}");
+}
+
+#[test]
+fn gate003_yaml_extension_workflows_are_scanned_too() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yaml",
+        &gate003_workflow(&format!(" {PAT_OR_TRUE}")),
+    );
+    assert_eq!(f.violations_of(AgRuleId::AgGate003).len(), 1);
+}
+
+#[test]
+fn gate003_shell_and_mise_patterns_fail_with_lines() {
+    let f = Fixture::new();
+    f.stage(
+        "scripts/ci.sh",
+        &format!("make check{PAT_SEMI_EXIT0}\nupload {PAT_OR_COLON}\n"),
+    );
+    f.stage(
+        "mise.toml",
+        &format!("[tasks.ci]\nrun = \"mise run build{PAT_SEMI_EXIT0}\"\n"),
+    );
+    let v = f.violations_of(AgRuleId::AgGate003);
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert!(
+        v.iter()
+            .any(|v| v.file == "scripts/ci.sh" && v.line == Some(1))
+    );
+    assert!(
+        v.iter()
+            .any(|v| v.file == "scripts/ci.sh" && v.line == Some(2))
+    );
+    assert!(v.iter().any(|v| v.file == "mise.toml" && v.line == Some(2)));
+}
+
+#[test]
+fn gate003_pass_with_no_tests_and_focused_leftovers_fail() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/e2e/app.spec.ts",
+        &format!(
+            "exec(\"vitest {PAT_PASS_NO_TESTS}\")\nit{PAT_DOT_ONLY}\"only this\", () => {{}});\n"
+        ),
+    );
+    let v = f.violations_of(AgRuleId::AgGate003);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().all(|v| v.file == "tests/e2e/app.spec.ts"));
+    assert_eq!(v[0].line, Some(1));
+    assert_eq!(v[1].line, Some(2));
+}
+
+#[test]
+fn gate003_comment_lines_and_unrelated_prose_pass() {
+    let f = Fixture::new();
+    f.stage(
+        "scripts/ci.sh",
+        &format!("# {PAT_OR_TRUE} is forbidden\nupload && verify\n"),
+    );
+    f.stage(
+        "README.md",
+        &format!("The phrase {PAT_OR_TRUE} appears in prose.\n"),
+    );
+    assert!(f.violations_of(AgRuleId::AgGate003).is_empty());
+}
+
+#[test]
+fn gate003_semi_exit0_is_not_flagged_inside_test_files() {
+    // Documented narrow reading: the `exit 0`-suffix pattern is flagged only
+    // on the validation-step carriers (workflows, shell scripts, mise.toml);
+    // test files hold fixture stub scripts that legitimately end with
+    // explicit exit codes.
+    let f = Fixture::new();
+    f.stage(
+        "tests/stub.sh.rs",
+        &format!("echo Version: 9.9.9{PAT_SEMI_EXIT0}\n"),
+    );
+    assert!(f.violations_of(AgRuleId::AgGate003).is_empty());
+}
+
+#[test]
+fn gate003_or_colon_fails_in_workflow() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        &gate003_workflow(&format!(" {PAT_OR_COLON}")),
+    );
+    assert_eq!(f.violations_of(AgRuleId::AgGate003).len(), 1);
+}
+
+#[test]
+fn gate003_valid_waiver_suppresses_and_expired_does_not() {
+    let waiver = |expires: &str| {
+        format!(
+            "  - rule_id: \"AG-GATE-003\"\n    reason: legacy release script swallows failures\n    issue: \"rebuildup/guard#123\"\n    expires: \"{expires}\"\n"
+        )
+    };
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        &gate003_workflow(&format!(" {PAT_OR_TRUE}")),
+    );
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, &waiver("2027-03-31")),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgGate003),
+        "{:?}",
+        out.violations
+    );
+
+    let f2 = Fixture::new();
+    f2.stage(
+        ".github/workflows/ci.yml",
+        &gate003_workflow(&format!(" {PAT_OR_TRUE}")),
+    );
+    f2.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, &waiver("2026-12-17")),
+    );
+    f2.stage("mise.toml", MISE_TOML);
+    let out2 = f2.audit(None);
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgGate003)
+    );
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
+    );
+}
+
+// ---- AG-TEST-001 (advisory warnings, issue #123) ----
+
+#[test]
+fn test001_mock_heavy_integration_file_warns_without_boundary_evidence() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/integration/api.spec.ts",
+        "import { vi } from 'vitest';\nvi.mock('@/api', () => ({ get: jest.fn() }));\nconst srv = await import('@/api');\n",
+    );
+    let out = f.audit(None);
+    let w: Vec<_> = out
+        .violations
+        .iter()
+        .filter(|v| v.rule_id == AgRuleId::AgTest001)
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", out.violations);
+    assert_eq!(w[0].severity.as_str(), "warning");
+    assert!(!w[0].required());
+    assert_eq!(w[0].file, "tests/integration/api.spec.ts");
+    assert_eq!(w[0].line, None);
+    assert_eq!(
+        w[0].remediation_ref,
+        "aude-skills/skills/quality-gate/SKILL.md"
+    );
+}
+
+#[test]
+fn test001_mock_heavy_with_boundary_call_evidence_passes() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/integration/api.spec.ts",
+        "import { vi } from 'vitest';\nvi.mock('@/auth');\nconst res = await fetch('/api/health');\n",
+    );
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgTest001),
+        "{:?}",
+        out.violations
+    );
+}
+
+#[test]
+fn test001_out_of_scope_test_files_are_not_hinted() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/unit/api.spec.ts",
+        "import { vi } from 'vitest';\nvi.mock('@/api');\n",
+    );
+    assert!(
+        f.audit(None)
+            .violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgTest001)
+    );
+}
+
+#[test]
+fn test001_assertionless_block_warns_at_declaration_line() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/e2e/flow.spec.ts",
+        "it('loads without crashing', async () => {\n  const out = await load();\n  log(out);\n});\n\nit('asserts the result', () => {\n  expect(1).toBe(1);\n});\n",
+    );
+    let out = f.audit(None);
+    let w: Vec<_> = out
+        .violations
+        .iter()
+        .filter(|v| v.rule_id == AgRuleId::AgTest001)
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", out.violations);
+    assert_eq!(w[0].line, Some(1));
+    assert!(w[0].message.contains("no assertion"));
+}
+
+#[test]
+fn test001_rust_test_without_assertion_warns() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/contract/quiet.rs",
+        "#[test]\nfn quiet_case() {\n  log(1);\n}\n\n#[test]\nfn loud_case() {\n  assert_eq!(1, 1);\n}\n",
+    );
+    let w = f.violations_of(AgRuleId::AgTest001);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0].line, Some(1));
+}
+
+#[test]
+fn test001_empty_catch_warns_with_line() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/contract/api.test.ts",
+        "try {\n  run();\n} catch (e) {}\n",
+    );
+    let w = f.violations_of(AgRuleId::AgTest001);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0].line, Some(3));
+    assert!(w[0].message.contains("catch"));
+}
+
+#[test]
+fn test001_waiver_is_not_allowed() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/integration/api.spec.ts",
+        "import { vi } from 'vitest';\nvi.mock('@/api');\n",
+    );
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-TEST-001\"\n    reason: mock-only legacy suite\n    issue: \"rebuildup/guard#123\"\n    expires: \"2027-03-31\"\n",
+        ),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    // The hint itself is still reported: warnings are not waiver-eligible.
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgTest001),
+        "{:?}",
+        out.violations
+    );
+    // Declaring the waiver is an AG-WAIVER-001 violation.
+    assert!(out.violations.iter().any(
+        |v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("does not allow waivers")
+    ));
+}
+
+// ---- structured output through the real binary (issue #123) ----
+
+#[test]
+fn binary_check_reports_gate003_error_with_nonzero_exit() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        &gate003_workflow(&format!(" {PAT_OR_TRUE}")),
+    );
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must exit non-zero");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-GATE-003"
+            && v["severity"] == "error"
+            && v["file"] == ".github/workflows/ci.yml"
+            && v["line"] == 8
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("gate-honesty")),
+        "{parsed}"
+    );
+}
+
+#[test]
+fn binary_check_reports_test001_warning_with_zero_exit() {
+    let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage(
+        "tests/integration/api.spec.ts",
+        "import { vi } from 'vitest';\nvi.mock('@/api');\n",
+    );
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "warnings must keep exit 0");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-TEST-001"
+            && v["severity"] == "warning"
+            && v["file"] == "tests/integration/api.spec.ts"
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("quality-gate/SKILL.md")),
+        "{parsed}"
+    );
+}
