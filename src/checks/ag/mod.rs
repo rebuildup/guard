@@ -40,7 +40,7 @@ pub mod waiver;
 // matching subgroup's `pub use` list here.
 pub use ci::{gate_diff, profile, workflow, workflow_honesty};
 pub use docs::{doc_budget, doc_placement};
-pub use quality::{gate_false_green, test_smells};
+pub use quality::{dep_pinning, gate_false_green, sec_hints, test_smells};
 pub use repo::{
     gate_surface, media, portability, python, scratch, secrets, skill_lock, sot, worktree_hygiene,
 };
@@ -480,6 +480,17 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     // AG-TEST-001: test-quality hints for integration / e2e / contract test
     // files. Advisory warnings: they never fail the run (exit stays 0).
     for v in test_smells::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
+    // AG-DEP-001: dependency pinning & supply-chain hints (warnings only;
+    // never waiver-eligible, so the suppression pass below never applies).
+    for v in dep_pinning::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
+    // AG-SEC-003: high-risk code pattern security hints (warnings only).
+    for v in sec_hints::check(input.snapshot, cwd) {
         out.push_violation(v);
     }
 
