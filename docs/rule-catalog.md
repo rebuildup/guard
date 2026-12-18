@@ -33,6 +33,8 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 | `AG-CI-002` | `quality-profile.yaml` | 必須レーン (`fast`, `integration`) 未宣言、または参照先 task / script がリポジトリに存在しない (`mise.toml` / `package.json` / `scripts/`) | 不可 | 同上 |
 | `AG-CI-003` | `.github/workflows/*.yml` | PR トリガー workflow に `concurrency` + `cancel-in-progress: true` がない | 可 (issue + 期限) | 同上 |
 | `AG-GATE-001` | diff (`base..HEAD`) / 設定 / test | 必須チェック削除、CI 対象からの無根拠な除外 (`paths-ignore` 等)、根拠コメントのない test `skip` / lint 無効化 directive の新規追加 | 不可（項目ごとの根拠コメントのみ） | [gate-honesty.md](https://github.com/rebuildup/aude-skills/blob/main/skills/quality-gate/references/gate-honesty.md) |
+| `AG-MEDIA-001` | 追跡対象リポジトリファイル | `.config/media-exceptions.json` に理由つきで明示許可されていない `.png` / `.bmp` / `.tif` / `.tiff` / `.gif` のコミット（既定の恒久形式: `.webp` / `.svg` / `.avif` / `.mp4` / `.webm`） | 不可（`.config/media-exceptions.json` の path / prefix + reason を使用） | [evidence-and-media-lifecycle.md](https://github.com/rebuildup/aude-skills/blob/main/skills/quality-gate/references/evidence-and-media-lifecycle.md) |
+| `AG-TMP-001` | 追跡対象ファイルと `.gitignore` | `.tmp/**`、ルート直下のアドホック一時ディレクトリ (`evidence/` / `verification/` / `logs/` / `smoke/` / `eval/` / `captures/`)、日付付き plan/sprint メモのコミット。またはルート `.gitignore` に `.tmp/` がない | 可 (issue + 期限) | [temporary-artifacts.md](https://github.com/rebuildup/aude-skills/blob/main/skills/onboarding/references/temporary-artifacts.md) |
 | `AG-WAIVER-001` | `waivers` 宣言 | `rule_id` / `reason` / `issue` / `expires` の欠落、不正・期限切れの `expires`、Waiver 不可ルールへの適用 | 不可 | [ADR-0038](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0038.md) |
 
 ### 実装上の適用条件
@@ -40,7 +42,9 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 - `AG-CI-001` / `AG-CI-003` は `on: pull_request` を持つ workflow だけを対象にする。diff scope の受理根拠は、workflow 本文の `base_ref` 参照、`validate:fast` / `--changed` / changed-files 検出、`pull_request.paths` フィルタ、または reusable workflow (`uses:` に `.github/workflows/` を含む) への委譲である。
 - `AG-CI-002` は `quality-profile.yaml` が index に存在するときだけ評価する。未追跡のときは NOT_RUN を warning として報告し、黙って pass にはしない。
 - `AG-GATE-001` は `--base <ref>`（未指定時は `GITHUB_BASE_REF`）で diff を計算できるときだけ評価する。基底を解決できない・指定がない場合は NOT_RUN を warning として報告する。基底解決失敗は fail-closed である。
-- 未読・不正な workflow / profile / waiver 設定は黙って無視されず、required diagnostic として run を失敗させる。
+- `AG-MEDIA-001` は `.config/media-exceptions.json` を正規ゲート実装 (`check-media-assets.mts`) と同じ意味論で検証する。`.png` / `.bmp` / `.tif` / `.tiff` / `.gif` が既定拒否で、例外は `path`（完全一致）または `prefix`（前方一致）と空でない `reason` を持つエントリでのみ有効。設定が正規ローダーが拒否する形（JSON でない、`reason` 欠落など）の場合は例外を一切適用せず、required diagnostic で run を失敗させる。サイズ上限 (`maxImageBytes` / `maxVideoBytes`) は検証するが、本 issue では強制しない。
+- `AG-TMP-001` の「日付付き plan/sprint メモ」は、正本がファイル名パターンを定めないため、ルート直下のファイルのうちベース名に `plan` / `sprint` を含み、暦日付 (`YYYY-MM-DD` / `YYYYMMDD` / `YYYY-MM`) またはスプリント週 (`YYYY-Www` / `YYYYww`) を持つものと解釈する。日付のないメモと、正規ディレクトリ配下の日付付きファイル (durable 昇格) は対象外。ルート `.gitignore` は `.tmp/` / `.tmp` / `.tmp/**`（先頭の `/` によるルート固定も等価として受理）のいずれかの行で `.tmp/` を無視していなければならない。
+- 未読・不正な workflow / profile / waiver / media-exception / `.gitignore` 設定は黙って無視されず、required diagnostic として run を失敗させる。
 
 ## engine 判定の根拠
 
