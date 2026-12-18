@@ -96,6 +96,14 @@ waivers:
       implemented yet.
     issue: "rebuildup/guard#117"
     expires: "2027-03-31"
+  - rule_id: "AG-DOC-002"
+    reason: >-
+      This repository's docs/adr/ filenames (ADR-0001-rule-engine-... etc.)
+      predate the strict `ADR-<number>.md` contract and carry descriptive
+      slugs; renaming them would break existing references. New ADRs follow
+      the canonical number-only shape.
+    issue: "rebuildup/guard#124"
+    expires: "2027-03-31"
 
 ci:
   workflow: .github/workflows/ci.yml

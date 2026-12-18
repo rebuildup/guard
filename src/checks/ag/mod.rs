@@ -11,15 +11,15 @@
 //! 1. Add one variant to [`AgRuleId`] (and `as_str` / `waiver_eligible` /
 //!    `remediation_ref` arms).
 //! 2. Add one new module under `src/checks/ag/ci/` (CI / workflow / gate
-//!    rules), `src/checks/ag/quality/` (quality & security hint rules), or
-//!    `src/checks/ag/repo/` (repository-content rules) with a
-//!    `check(...) -> Vec<AgViolation>` function, plus one `pub mod` row in
-//!    that subgroup's `mod.rs`.
+//!    rules), `src/checks/ag/repo/` (repository-content rules), or
+//!    `src/checks/ag/docs/` (documentation placement / context-budget
+//!    rules) with a `check(...) -> Vec<AgViolation>` function, plus one
+//!    `pub mod` row in that subgroup's `mod.rs`.
 //! 3. Add one dispatch arm in [`run_audit`].
 //! 4. Add a row to `docs/rule-catalog.md` (and the waiver-eligibility table
 //!    in the module docs here if waivers apply).
 //!
-//! All subgroups count against the personal/structure file-limit rule, so
+//! Both subgroups count against the personal/structure file-limit rule, so
 //! a subgroup that approaches ten direct files is split further instead of
 //! dropping new modules at the `ag/` top level.
 //!
@@ -29,6 +29,7 @@
 //! `quality-profile.yaml` `waivers:` list (AG-WAIVER-001).
 
 pub mod ci;
+pub mod docs;
 pub mod quality;
 pub mod repo;
 pub mod waiver;
@@ -38,8 +39,11 @@ pub mod waiver;
 // know which subgroup a checker lives in. New checkers are added to the
 // matching subgroup's `pub use` list here.
 pub use ci::{gate_diff, profile, workflow, workflow_honesty};
-pub use quality::{dep_pinning, sec_hints};
-pub use repo::{gate_surface, media, python, scratch, secrets, skill_lock, sot, worktree_hygiene};
+pub use docs::{doc_budget, doc_placement};
+pub use quality::{dep_pinning, gate_false_green, sec_hints, test_smells};
+pub use repo::{
+    gate_surface, media, portability, python, scratch, secrets, skill_lock, sot, worktree_hygiene,
+};
 
 use crate::checks::CheckDiagnostic;
 use crate::index::IndexSnapshot;
@@ -65,6 +69,13 @@ pub enum AgRuleId {
     AgMedia001,
     AgTmp001,
     AgWaiver001,
+    AgGate003,
+    AgTest001,
+    AgDoc001,
+    AgDoc002,
+    AgPort001,
+    AgHarness001,
+    AgExec001,
     AgDep001,
     AgSec003,
 }
@@ -87,6 +98,13 @@ impl AgRuleId {
             Self::AgMedia001 => "AG-MEDIA-001",
             Self::AgTmp001 => "AG-TMP-001",
             Self::AgWaiver001 => "AG-WAIVER-001",
+            Self::AgGate003 => "AG-GATE-003",
+            Self::AgTest001 => "AG-TEST-001",
+            Self::AgDoc001 => "AG-DOC-001",
+            Self::AgDoc002 => "AG-DOC-002",
+            Self::AgPort001 => "AG-PORT-001",
+            Self::AgHarness001 => "AG-HARNESS-001",
+            Self::AgExec001 => "AG-EXEC-001",
             Self::AgDep001 => "AG-DEP-001",
             Self::AgSec003 => "AG-SEC-003",
         }
@@ -110,6 +128,13 @@ impl AgRuleId {
             "AG-MEDIA-001" => Self::AgMedia001,
             "AG-TMP-001" => Self::AgTmp001,
             "AG-WAIVER-001" => Self::AgWaiver001,
+            "AG-GATE-003" => Self::AgGate003,
+            "AG-TEST-001" => Self::AgTest001,
+            "AG-DOC-001" => Self::AgDoc001,
+            "AG-DOC-002" => Self::AgDoc002,
+            "AG-PORT-001" => Self::AgPort001,
+            "AG-HARNESS-001" => Self::AgHarness001,
+            "AG-EXEC-001" => Self::AgExec001,
             "AG-DEP-001" => Self::AgDep001,
             "AG-SEC-003" => Self::AgSec003,
             _ => return None,
@@ -125,13 +150,12 @@ impl AgRuleId {
     /// `AG-GATE-001` only allows per-item justification comments, which the
     /// check itself evaluates, and `AG-MEDIA-001` uses
     /// `.config/media-exceptions.json` with justification instead of
-    /// waivers.
-    ///
-    /// Warning rules (severity `warning`, `required: false`) are never
-    /// waiver-eligible — the registry marks their Waiver column
-    /// "N/A (warning)"; in this batch that covers `AG-DEP-001` and
-    /// `AG-SEC-003`. Declaring a waiver for any warning or other
-    /// non-eligible rule is an AG-WAIVER-001 violation.
+    /// waivers. Among the warning (`required: false, hint`) rules —
+    /// `AG-GATE-003`'s sibling hints `AG-TEST-001`, `AG-DOC-001`,
+    /// `AG-DEP-001`, `AG-SEC-003` and `AG-EXEC-001` — waivers are `N/A
+    /// (warning)`: they are never waiver-eligible. The batch's new error
+    /// rules `AG-GATE-003`, `AG-DOC-002`, `AG-PORT-001` and
+    /// `AG-HARNESS-001` allow issue+expiry waivers.
     ///
     /// `AG-PY-001` suppressions do not go through the waiver contract at all:
     /// the only accepted exemption is an entry in
@@ -148,6 +172,10 @@ impl AgRuleId {
                 | Self::AgTmp001
                 | Self::AgSkill001
                 | Self::AgSot001
+                | Self::AgGate003
+                | Self::AgDoc002
+                | Self::AgPort001
+                | Self::AgHarness001
         )
     }
 
@@ -172,16 +200,25 @@ impl AgRuleId {
             }
             Self::AgTmp001 => "aude-skills/skills/onboarding/references/temporary-artifacts.md",
             Self::AgWaiver001 => "aude-skills/docs/adr/ADR-0038.md",
+            Self::AgGate003 => "aude-skills/skills/quality-gate/references/gate-honesty.md",
+            Self::AgTest001 => "aude-skills/skills/quality-gate/SKILL.md",
+            Self::AgDoc001 => "aude-skills/skills/policy-evaluation/SKILL.md",
+            Self::AgDoc002 | Self::AgPort001 => "aude-skills/skills/onboarding/SKILL.md",
+            Self::AgHarness001 => {
+                "aude-skills/skills/quality-gate/references/harness-enforcement.md"
+            }
+            Self::AgExec001 => "aude-skills/skills/debug-execution/SKILL.md",
             Self::AgDep001 => "aude-skills/skills/security-maintenance/SKILL.md",
             Self::AgSec003 => "aude-skills/skills/security-audit/SKILL.md",
         }
     }
 }
 
-/// Severity per the structured output contract, mirroring the
-/// `guard-rules.md` registry column: `error` ("error (required: true)")
-/// rules fail the run; `warning` ("warning (required: false, hint)") rules
-/// are pre-commit hints that keep exit code 0 (`--all` escalates them).
+/// Severity per the structured output contract. The value mirrors the
+/// `guard-rules.md` registry column verbatim: `"error (required: true)"`
+/// rules are fail-closed and always fail the run, `"warning (required:
+/// false, hint)"` findings are advisory hints that keep the exit code 0
+/// unless `--all` escalates them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -417,19 +454,49 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
         out.push_violation(v);
     }
 
+    // AG-DOC-002: canonical documentation and configuration placement
+    // (ADR naming, duplicated root docs, ad-hoc root config files).
+    for v in doc_placement::check(input.snapshot) {
+        out.push_violation(v);
+    }
+
+    // AG-DOC-001: always-on context-budget hints (advisory warnings; they
+    // are not waiver-eligible and never fail the run on their own).
+    for v in doc_budget::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+    // AG-PORT-001: machine/user-specific absolute paths in tracked source,
+    // config, workflow, and test content.
+    for v in portability::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
+    // AG-GATE-003: false-green / exit-swallow syntax in workflows, shell
+    // scripts, mise.toml, and test files (quality-gate §14). Waiver-eligible.
+    for v in gate_false_green::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
+    // AG-TEST-001: test-quality hints for integration / e2e / contract test
+    // files. Advisory warnings: they never fail the run (exit stays 0).
+    for v in test_smells::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
     // AG-DEP-001: dependency pinning & supply-chain hints (warnings only;
     // never waiver-eligible, so the suppression pass below never applies).
-    for v in quality::dep_pinning::check(input.snapshot, cwd) {
+    for v in dep_pinning::check(input.snapshot, cwd) {
         out.push_violation(v);
     }
 
     // AG-SEC-003: high-risk code pattern security hints (warnings only).
-    for v in quality::sec_hints::check(input.snapshot, cwd) {
+    for v in sec_hints::check(input.snapshot, cwd) {
         out.push_violation(v);
     }
 
     // Waiver suppression: only waiver-eligible rules with a fully valid
-    // waiver are exempt. AG-WAIVER-001 violations are never suppressed.
+    // waiver are exempt. AG-WAIVER-001 violations are never suppressed, and
+    // warning findings (never waiver-eligible) always stay in the report.
     out.violations.retain(|v| !waived.contains(&v.rule_id));
     out
 }
@@ -527,6 +594,13 @@ mod tests {
             AgRuleId::AgTmp001,
             AgRuleId::AgPy001,
             AgRuleId::AgWaiver001,
+            AgRuleId::AgGate003,
+            AgRuleId::AgTest001,
+            AgRuleId::AgDoc001,
+            AgRuleId::AgDoc002,
+            AgRuleId::AgPort001,
+            AgRuleId::AgHarness001,
+            AgRuleId::AgExec001,
             AgRuleId::AgDep001,
             AgRuleId::AgSec003,
         ]
@@ -551,6 +625,13 @@ mod tests {
                 "AG-TMP-001",
                 "AG-PY-001",
                 "AG-WAIVER-001",
+                "AG-GATE-003",
+                "AG-TEST-001",
+                "AG-DOC-001",
+                "AG-DOC-002",
+                "AG-PORT-001",
+                "AG-HARNESS-001",
+                "AG-EXEC-001",
                 "AG-DEP-001",
                 "AG-SEC-003"
             ]
@@ -574,8 +655,13 @@ mod tests {
         assert!(!AgRuleId::AgMedia001.waiver_eligible());
         assert!(AgRuleId::AgTmp001.waiver_eligible());
         assert!(!AgRuleId::AgWaiver001.waiver_eligible());
-        // Warning rules ("N/A (warning)" in the registry) are never
-        // waiver-eligible.
+        assert!(AgRuleId::AgGate003.waiver_eligible());
+        assert!(!AgRuleId::AgTest001.waiver_eligible());
+        assert!(!AgRuleId::AgDoc001.waiver_eligible());
+        assert!(AgRuleId::AgDoc002.waiver_eligible());
+        assert!(AgRuleId::AgPort001.waiver_eligible());
+        assert!(AgRuleId::AgHarness001.waiver_eligible());
+        assert!(!AgRuleId::AgExec001.waiver_eligible());
         assert!(!AgRuleId::AgDep001.waiver_eligible());
         assert!(!AgRuleId::AgSec003.waiver_eligible());
     }
