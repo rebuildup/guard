@@ -33,6 +33,8 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 | `AG-CI-002` | `quality-profile.yaml` | 必須レーン (`fast`, `integration`) 未宣言、または参照先 task / script がリポジトリに存在しない (`mise.toml` / `package.json` / `scripts/`) | 不可 | 同上 |
 | `AG-CI-003` | `.github/workflows/*.yml` | PR トリガー workflow に `concurrency` + `cancel-in-progress: true` がない | 可 (issue + 期限) | 同上 |
 | `AG-GATE-001` | diff (`base..HEAD`) / 設定 / test | 必須チェック削除、CI 対象からの無根拠な除外 (`paths-ignore` 等)、根拠コメントのない test `skip` / lint 無効化 directive の新規追加 | 不可（項目ごとの根拠コメントのみ） | [gate-honesty.md](https://github.com/rebuildup/aude-skills/blob/main/skills/quality-gate/references/gate-honesty.md) |
+| `AG-SEC-001` | 追跡ファイル & `.gitignore` | 平文シークレットファイル (`.env`, `.env.local`, `.env.*.local`, `*.pem`, `*.key`, `id_rsa`, `credentials.json`。`.env.example` / `.env.schema` / `.env.template` を除く) の追跡、または `.gitignore` に `.env` 除外 rule がない | 不可 | [secrets-management](https://github.com/rebuildup/aude-skills/blob/main/skills/secrets-management/SKILL.md) |
+| `AG-SEC-002` | 追跡ファイル（staged 内容） | 秘密鍵 header (`-----BEGIN ... PRIVATE KEY-----`) や主要 API トークン形式 (GitHub PAT / AWS key 等) の高信頼パターンが追跡対象ファイルの内容に検出 | 不可 | 同上 |
 | `AG-WAIVER-001` | `waivers` 宣言 | `rule_id` / `reason` / `issue` / `expires` の欠落、不正・期限切れの `expires`、Waiver 不可ルールへの適用 | 不可 | [ADR-0038](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0038.md) |
 
 ### 実装上の適用条件
@@ -40,6 +42,9 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 - `AG-CI-001` / `AG-CI-003` は `on: pull_request` を持つ workflow だけを対象にする。diff scope の受理根拠は、workflow 本文の `base_ref` 参照、`validate:fast` / `--changed` / changed-files 検出、`pull_request.paths` フィルタ、または reusable workflow (`uses:` に `.github/workflows/` を含む) への委譲である。
 - `AG-CI-002` は `quality-profile.yaml` が index に存在するときだけ評価する。未追跡のときは NOT_RUN を warning として報告し、黙って pass にはしない。
 - `AG-GATE-001` は `--base <ref>`（未指定時は `GITHUB_BASE_REF`）で diff を計算できるときだけ評価する。基底を解決できない・指定がない場合は NOT_RUN を warning として報告する。基底解決失敗は fail-closed である。
+- `AG-SEC-001` の secret ファイル判定は basename を index の任意の深さで比較する（`config/.env` も対象）。`.gitignore` 契約は root の `.gitignore` のみを評価し、未追跡のときも違反とする。コメント行・空行・否定 (`!`) rule は契約を満たさない。
+- `AG-SEC-002` は高信頼パターン（秘密鍵 header、GitHub PAT、AWS key、Slack / Google / Stripe / npm / OpenAI トークン等の固定 prefix 形式）のみを使用し、entropy 推定や汎用 keyword 推測は行わない。AG-SEC-001 で名前により拒否されるファイルと契約用 placeholder ファイル (`.env.example` 等) は内容スキャン対象外とする。非 UTF-8（binary）内容はスキャンしない。
+- `AG-SEC-001` / `AG-SEC-002` の違反メッセージは path・行番号・種別のみを含み、secret 値そのものは出力しない (FR-3)。`quality-profile.yaml` にこれらの rule への waiver を宣言した場合は AG-WAIVER-001 違反になる。
 - 未読・不正な workflow / profile / waiver 設定は黙って無視されず、required diagnostic として run を失敗させる。
 
 ## engine 判定の根拠

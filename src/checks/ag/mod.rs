@@ -23,6 +23,7 @@
 
 pub mod gate_diff;
 pub mod profile;
+pub mod secrets;
 pub mod waiver;
 pub mod workflow;
 
@@ -39,6 +40,8 @@ pub enum AgRuleId {
     AgCi002,
     AgCi003,
     AgGate001,
+    AgSec001,
+    AgSec002,
     AgWaiver001,
 }
 
@@ -49,6 +52,8 @@ impl AgRuleId {
             Self::AgCi002 => "AG-CI-002",
             Self::AgCi003 => "AG-CI-003",
             Self::AgGate001 => "AG-GATE-001",
+            Self::AgSec001 => "AG-SEC-001",
+            Self::AgSec002 => "AG-SEC-002",
             Self::AgWaiver001 => "AG-WAIVER-001",
         }
     }
@@ -60,16 +65,18 @@ impl AgRuleId {
             "AG-CI-002" => Self::AgCi002,
             "AG-CI-003" => Self::AgCi003,
             "AG-GATE-001" => Self::AgGate001,
+            "AG-SEC-001" => Self::AgSec001,
+            "AG-SEC-002" => Self::AgSec002,
             "AG-WAIVER-001" => Self::AgWaiver001,
             _ => return None,
         })
     }
 
     /// AG-WAIVER-001 eligibility (`guard-rules.md` registry table):
-    /// `AG-CI-001` and `AG-CI-003` allow issue+expiry waivers. `AG-CI-002`
-    /// and `AG-WAIVER-001` never allow waivers, and `AG-GATE-001` does not
-    /// allow a repo-level (per-rule) waiver — only per-item justification
-    /// comments, which the check itself evaluates.
+    /// `AG-CI-001` and `AG-CI-003` allow issue+expiry waivers. `AG-CI-002`,
+    /// `AG-GATE-001`, `AG-SEC-001`, `AG-SEC-002` and `AG-WAIVER-001` never
+    /// allow waivers (`AG-GATE-001` only allows per-item justification
+    /// comments, which the check itself evaluates).
     pub fn waiver_eligible(self) -> bool {
         matches!(self, Self::AgCi001 | Self::AgCi003)
     }
@@ -82,6 +89,7 @@ impl AgRuleId {
                 "aude-skills/skills/quality-gate/references/verification-stage-placement.md"
             }
             Self::AgGate001 => "aude-skills/skills/quality-gate/references/gate-honesty.md",
+            Self::AgSec001 | Self::AgSec002 => "aude-skills/skills/secrets-management/SKILL.md",
             Self::AgWaiver001 => "aude-skills/docs/adr/ADR-0038.md",
         }
     }
@@ -246,6 +254,16 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
         }),
     }
 
+    // AG-SEC-001 / AG-SEC-002: plaintext secret files, the `.gitignore`
+    // ignore contract, and high-confidence secret tokens. Both rules are
+    // never waiver-eligible, so the suppression pass below never applies.
+    for v in secrets::check_files(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+    for v in secrets::check_tokens(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
     // Waiver suppression: only waiver-eligible rules with a fully valid
     // waiver are exempt. AG-WAIVER-001 violations are never suppressed.
     out.violations.retain(|v| !waived.contains(&v.rule_id));
@@ -283,6 +301,8 @@ mod tests {
             AgRuleId::AgCi002,
             AgRuleId::AgCi003,
             AgRuleId::AgGate001,
+            AgRuleId::AgSec001,
+            AgRuleId::AgSec002,
             AgRuleId::AgWaiver001,
         ]
         .iter()
@@ -295,6 +315,8 @@ mod tests {
                 "AG-CI-002",
                 "AG-CI-003",
                 "AG-GATE-001",
+                "AG-SEC-001",
+                "AG-SEC-002",
                 "AG-WAIVER-001"
             ]
         );
@@ -306,6 +328,8 @@ mod tests {
         assert!(!AgRuleId::AgCi002.waiver_eligible());
         assert!(AgRuleId::AgCi003.waiver_eligible());
         assert!(!AgRuleId::AgGate001.waiver_eligible());
+        assert!(!AgRuleId::AgSec001.waiver_eligible());
+        assert!(!AgRuleId::AgSec002.waiver_eligible());
         assert!(!AgRuleId::AgWaiver001.waiver_eligible());
     }
 }

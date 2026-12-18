@@ -2182,6 +2182,10 @@ fn cache_directory_local_rule_observes_root_level_sibling_removal() {
 #[test]
 fn external_check_fallback_scratch_is_not_cached_under_predicted_ambient() {
     let f = Fixture::new();
+    // The real-binary run also executes the always-on AG-* audit; satisfy
+    // the AG-SEC-001 `.env` and AG-TMP-001 `.tmp/` ignore contracts so the
+    // run can succeed.
+    f.stage(".gitignore", "/target/\n.env\n.tmp/\n");
     f.stage("src/a.ts", "x");
     let reg = registry_json(r#"{"id":"noop","argv":["git","--version"],"outputs":[]}"#);
     f.stage(".guard/commands.json", &reg);

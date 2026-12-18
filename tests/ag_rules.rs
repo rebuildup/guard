@@ -464,6 +464,7 @@ fn ci002_unparseable_profile_fails_closed() {
 #[test]
 fn ci002_untracked_profile_is_reported_not_run() {
     let f = Fixture::new();
+    f.stage(".gitignore", "/target/\n.env\n");
     let out = f.audit(None);
     assert!(out.violations.is_empty(), "{:?}", out.violations);
     assert!(
@@ -509,6 +510,7 @@ fn gate001_unresolvable_base_fails_closed() {
 #[test]
 fn gate001_env_base_that_is_not_fetched_reports_not_run() {
     let f = Fixture::new();
+    f.stage(".gitignore", "/target/\n.env\n");
     let out = f.audit_with(Some("no-such-ref"), false);
     assert!(out.violations.is_empty());
     assert!(
@@ -521,6 +523,7 @@ fn gate001_env_base_that_is_not_fetched_reports_not_run() {
 #[test]
 fn gate001_without_base_reports_not_run_as_warning() {
     let f = Fixture::new();
+    f.stage(".gitignore", "/target/\n.env\n");
     let out = f.audit(None);
     assert!(
         out.diagnostics
@@ -574,4 +577,226 @@ fn binary_check_reports_violation_with_rule_id_and_nonzero_exit() {
         violations.iter().any(|v| v["rule_id"] == "AG-CI-003"),
         "{parsed}"
     );
+}
+
+// ---- AG-SEC-001 / AG-SEC-002 (issue #120) ----
+
+/// A root `.gitignore` that satisfies the AG-SEC-001 `.env` ignore contract.
+const GITIGNORE_SEC_OK: &str = "/target/\n.env\n";
+
+#[test]
+fn sec001_env_example_schema_template_pass() {
+    for name in [".env.example", ".env.schema", ".env.template"] {
+        let f = Fixture::new();
+        f.stage(name, "API_KEY=placeholder\n");
+        f.stage(".gitignore", GITIGNORE_SEC_OK);
+        assert!(
+            f.violations_for(None, AgRuleId::AgSec001).is_empty(),
+            "{name} must pass"
+        );
+    }
+}
+
+#[test]
+fn sec001_tracked_env_and_key_files_fail() {
+    let f = Fixture::new();
+    f.stage(".env", "API_KEY=real-value\n");
+    f.stage("server.key", "-----BEGIN PRIVATE KEY-----\n");
+    f.stage(".gitignore", GITIGNORE_SEC_OK);
+    let v = f.violations_for(None, AgRuleId::AgSec001);
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+#[test]
+fn sec001_nested_and_local_env_shapes_fail() {
+    let f = Fixture::new();
+    f.stage("config/.env", "X=1\n");
+    f.stage(".env.production.local", "X=1\n");
+    f.stage("certs/leaf.pem", "cert\n");
+    f.stage("serviceaccount/credentials.json", "{}\n");
+    f.stage(".ssh/id_rsa", "key\n");
+    f.stage(".gitignore", GITIGNORE_SEC_OK);
+    let v = f.violations_for(None, AgRuleId::AgSec001);
+    assert_eq!(v.len(), 5, "{v:?}");
+}
+
+#[test]
+fn sec001_missing_env_ignore_rule_fails() {
+    let f = Fixture::new();
+    f.stage(".gitignore", "/target/\n*.log\n");
+    assert_eq!(f.violations_for(None, AgRuleId::AgSec001).len(), 1);
+}
+
+#[test]
+fn sec001_untracked_gitignore_fails() {
+    let f = Fixture::new();
+    // No .gitignore staged at all.
+    assert_eq!(f.violations_for(None, AgRuleId::AgSec001).len(), 1);
+}
+
+#[test]
+fn sec001_negation_alone_does_not_satisfy_gitignore_contract() {
+    let f = Fixture::new();
+    f.stage(".gitignore", "!.env\n.env.example\n");
+    assert_eq!(f.violations_for(None, AgRuleId::AgSec001).len(), 1);
+}
+
+#[test]
+fn sec001_waiver_declaration_is_rejected() {
+    let f = Fixture::new();
+    f.stage(".env", "API_KEY=real-value\n");
+    f.stage(".gitignore", GITIGNORE_SEC_OK);
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-SEC-001\"\n    reason: legacy bootstrap\n    issue: \"rebuildup/guard#120\"\n    expires: \"2027-03-31\"\n",
+        ),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    // The violation still fails the run: AG-SEC-001 is not waiver-eligible.
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgSec001 && v.file == ".env")
+    );
+    // Declaring the waiver is itself an AG-WAIVER-001 violation.
+    assert!(out.violations.iter().any(
+        |v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("does not allow waivers")
+    ));
+}
+
+#[test]
+fn sec002_private_key_header_and_dummy_tokens_fail_without_exposing_values() {
+    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let f = Fixture::new();
+    f.stage("src/config.rs", &format!("const TOKEN = \"{secret}\";\n"));
+    f.stage(
+        "deploy/key.txt",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+    );
+    f.stage(".gitignore", GITIGNORE_SEC_OK);
+    let out = f.audit(None);
+    let v: Vec<_> = out
+        .violations
+        .iter()
+        .filter(|v| v.rule_id == AgRuleId::AgSec002)
+        .collect();
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(
+        v.iter()
+            .any(|v| v.file == "src/config.rs" && v.line == Some(1))
+    );
+    assert!(
+        v.iter()
+            .any(|v| v.file == "deploy/key.txt" && v.line == Some(1))
+    );
+    // Masking: no violation message contains the secret value itself.
+    for v in &out.violations {
+        assert!(!v.message.contains("0123456789abcdef"), "{}", v.message);
+    }
+    for d in &out.diagnostics {
+        assert!(!d.message.contains("0123456789abcdef"), "{}", d.message);
+    }
+}
+
+#[test]
+fn sec002_low_confidence_content_passes() {
+    let f = Fixture::new();
+    f.stage(
+        "src/config.rs",
+        "password: hunter2\napi_key = short\nAWS_ROLE_ARN=arn:aws:iam::123456789012:role/x\n",
+    );
+    f.stage(".gitignore", GITIGNORE_SEC_OK);
+    assert!(f.violations_for(None, AgRuleId::AgSec002).is_empty());
+}
+
+#[test]
+fn sec002_allowlist_contract_files_are_not_scanned() {
+    let f = Fixture::new();
+    // The AWS documentation example key inside `.env.example` must not fail:
+    // the file is a placeholder contract by definition.
+    f.stage(".env.example", "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n");
+    f.stage(".gitignore", GITIGNORE_SEC_OK);
+    assert!(f.violations_for(None, AgRuleId::AgSec002).is_empty());
+    assert!(f.violations_for(None, AgRuleId::AgSec001).is_empty());
+}
+
+#[test]
+fn sec002_name_denied_files_fail_through_sec001_only() {
+    let f = Fixture::new();
+    // A tracked `.env` containing a real token shape reports AG-SEC-001 for
+    // the file and does not duplicate an AG-SEC-002 content finding.
+    f.stage(".env", "TOKEN=ghp_0123456789abcdefghijklmnopqrstuvwxyz\n");
+    f.stage(".gitignore", GITIGNORE_SEC_OK);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgSec001)
+    );
+    assert!(
+        !out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgSec002),
+        "{:?}",
+        out.violations
+    );
+}
+
+#[test]
+fn sec002_waiver_declaration_is_rejected() {
+    let f = Fixture::new();
+    f.stage("src/config.rs", "const K = \"AKIAIOSFODNN7EXAMPLE\";\n");
+    f.stage(".gitignore", GITIGNORE_SEC_OK);
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-SEC-002\"\n    reason: demo key\n    issue: \"rebuildup/guard#120\"\n    expires: \"2027-03-31\"\n",
+        ),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgSec002)
+    );
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("AG-SEC-002"))
+    );
+}
+
+#[test]
+fn sec001_and_sec002_fail_through_real_binary_json() {
+    let f = Fixture::new();
+    f.stage(".env", "API_KEY=real-value\n");
+    f.stage("src/config.rs", "const K = \"AKIAIOSFODNN7EXAMPLE\";\n");
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must exit non-zero");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let violations = parsed["violations"].as_array().unwrap();
+    let rule_of = |file: &str| {
+        violations
+            .iter()
+            .find(|v| v["file"] == file)
+            .map(|v| v["rule_id"].clone())
+            .unwrap_or_else(|| panic!("no violation for {file}: {parsed}"))
+    };
+    assert_eq!(rule_of(".env"), "AG-SEC-001");
+    assert_eq!(rule_of("src/config.rs"), "AG-SEC-002");
+    // Masking through the structured output: the never-shown value check.
+    assert!(!stdout.contains("real-value"));
 }
