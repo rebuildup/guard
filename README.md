@@ -33,7 +33,7 @@
 ```toml
 # mise.toml / mise.global.toml
 [tools]
-"github:rebuildup/guard" = "0.1.3"
+"github:rebuildup/guard" = "0.1.4"
 ```
 
 ```sh
