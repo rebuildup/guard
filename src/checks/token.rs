@@ -40,6 +40,7 @@ pub fn run(config: &TokenConfig, ctx: &RuleContext, snapshot: &IndexSnapshot) ->
                         ),
                         message: ctx.rule.file.message.replace("{path}", path),
                         suggestion: Some(format!("use `{canonical}` instead of `{token}`")),
+                ..Default::default()
                     });
                     break; // one violation per segment is enough
                 }

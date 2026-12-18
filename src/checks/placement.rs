@@ -84,5 +84,6 @@ fn violation(ctx: &RuleContext, path: &str, condition: &str) -> Violation {
         condition: condition.to_string(),
         message: ctx.rule.file.message.replace("{path}", path),
         suggestion: Some("move the entry to the required location or untrack it".to_string()),
+        ..Default::default()
     }
 }

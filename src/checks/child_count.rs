@@ -121,6 +121,7 @@ pub fn run(
             condition,
             message: ctx.rule.file.message.replace("{path}", &pseudo),
             suggestion: Some(suggestion.to_string()),
+            ..Default::default()
         });
     }
     out
