@@ -353,15 +353,16 @@ fn run_check_inner(
     };
     let audit = checks::ag::run_audit(&audit_input);
     for v in audit.violations {
+        let required = v.required();
         violations.push(crate::checks::Violation {
             rule_id: v.rule_id.as_str().to_string(),
             rule_title: v.rule_id.as_str().to_string(),
             check: "ag".to_string(),
             path: v.file,
             condition: v.message.clone(),
-            message: v.message,
             suggestion: None,
-            required: true,
+            required,
+            message: v.message,
             line: v.line,
             remediation_ref: Some(v.remediation_ref.to_string()),
         });
