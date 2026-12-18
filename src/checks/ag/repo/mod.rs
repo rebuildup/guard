@@ -10,6 +10,7 @@
 
 pub mod gate_surface;
 pub mod media;
+pub mod portability;
 pub mod python;
 pub mod scratch;
 pub mod secrets;
