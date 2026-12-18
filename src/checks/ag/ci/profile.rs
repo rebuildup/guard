@@ -187,7 +187,7 @@ fn looks_like_path(token: &str) -> bool {
 
 /// Task names defined in a `mise.toml` document: `[tasks."name"]` /
 /// `[tasks.name]` table headers and top-level `name = "cmd"` assignments.
-fn mise_toml_tasks(text: &str) -> Vec<String> {
+pub(crate) fn mise_toml_tasks(text: &str) -> Vec<String> {
     let mut tasks = Vec::new();
     let mut in_root = true;
     for raw in text.lines() {

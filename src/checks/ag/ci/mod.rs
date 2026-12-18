@@ -10,5 +10,6 @@
 pub mod gate_diff;
 pub mod profile;
 pub mod workflow;
+pub mod workflow_honesty;
 
-pub(crate) use super::{AgRuleId, AgViolation, AuditOutcome, read_index_text};
+pub(crate) use super::{AgRuleId, AgViolation, AuditOutcome, read_index_text, resolve_base};
