@@ -58,7 +58,7 @@ struct DiffEntry {
 }
 
 pub fn check(
-    snapshot: &super::IndexSnapshot,
+    snapshot: &crate::index::IndexSnapshot,
     cwd: &Path,
     base: Option<&str>,
     base_strict: bool,
@@ -509,7 +509,7 @@ pub fn has_python_shebang(first_line: &str) -> bool {
 /// defect is pushed as an AG-PY-001 violation. A missing manifest is not a
 /// defect.
 fn load_exceptions(
-    snapshot: &super::IndexSnapshot,
+    snapshot: &crate::index::IndexSnapshot,
     cwd: &Path,
     violations: &mut Vec<AgViolation>,
 ) -> std::collections::BTreeSet<String> {
