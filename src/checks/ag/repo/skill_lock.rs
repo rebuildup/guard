@@ -113,9 +113,9 @@ pub fn check(
                 .iter()
                 .any(|loc| ignored.contains(&format!("{loc}{name}/")));
             if !covered {
-                let line = lock_text
-                    .as_ref()
-                    .map(|text| super::profile::find_line(text, &format!("\"{name}\"")));
+                let line = lock_text.as_ref().map(|text| {
+                    crate::checks::ag::profile::find_line(text, &format!("\"{name}\""))
+                });
                 let mut v = AgViolation::new(
                     AgRuleId::AgSkill001,
                     LOCK_PATH,
@@ -159,19 +159,19 @@ fn parse_lock(text: &str, violations: &mut Vec<AgViolation>) -> BTreeSet<String>
         && !version.is_number()
     {
         violations.push(lock_violation(
-            Some(super::profile::find_line(text, "\"version\"")),
+            Some(crate::checks::ag::profile::find_line(text, "\"version\"")),
             "`version` must be a number",
         ));
     }
     let Some(skills) = obj.get("skills").and_then(Value::as_object) else {
         violations.push(lock_violation(
-            Some(super::profile::find_line(text, "\"skills\"")),
+            Some(crate::checks::ag::profile::find_line(text, "\"skills\"")),
             "skills-lock.json must have a `skills` object mapping skill names to their lock entries",
         ));
         return recorded;
     };
     for (name, entry) in skills {
-        let line = super::profile::find_line(text, &format!("\"{name}\""));
+        let line = crate::checks::ag::profile::find_line(text, &format!("\"{name}\""));
         let Some(entry) = entry.as_object() else {
             violations.push(lock_violation(
                 Some(line),

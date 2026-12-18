@@ -10,23 +10,33 @@
 //!
 //! 1. Add one variant to [`AgRuleId`] (and `as_str` / `waiver_eligible` /
 //!    `remediation_ref` arms).
-//! 2. Add one new module under `src/checks/ag/` with a
-//!    `check(...) -> Vec<AgViolation>` function.
+//! 2. Add one new module under `src/checks/ag/ci/` (CI / workflow / gate
+//!    rules) or `src/checks/ag/repo/` (repository-content rules) with a
+//!    `check(...) -> Vec<AgViolation>` function, plus one `pub mod` row in
+//!    that subgroup's `mod.rs`.
 //! 3. Add one dispatch arm in [`run_audit`].
 //! 4. Add a row to `docs/rule-catalog.md` (and the waiver-eligibility table
 //!    in the module docs here if waivers apply).
+//!
+//! Both subgroups count against the personal/structure file-limit rule, so
+//! a subgroup that approaches ten direct files is split further instead of
+//! dropping new modules at the `ag/` top level.
 //!
 //! AG-* rules always run as part of `guard check`; they are not declared in
 //! rule files because their semantics are fixed by `aude-skills`, not by the
 //! adopting repository. Waivers come from the target repository's
 //! `quality-profile.yaml` `waivers:` list (AG-WAIVER-001).
 
-pub mod gate_diff;
-pub mod profile;
-pub mod skill_lock;
-pub mod sot;
+pub mod ci;
+pub mod repo;
 pub mod waiver;
-pub mod workflow;
+
+// Flat-path re-exports: every check module keeps its historical
+// `crate::checks::ag::<module>` path so tests and callers do not have to
+// know which subgroup a checker lives in. New checkers are added to the
+// matching subgroup's `pub use` list here.
+pub use ci::{gate_diff, profile, workflow};
+pub use repo::{media, python, scratch, secrets, skill_lock, sot};
 
 use crate::checks::CheckDiagnostic;
 use crate::index::IndexSnapshot;
@@ -43,6 +53,11 @@ pub enum AgRuleId {
     AgGate001,
     AgSkill001,
     AgSot001,
+    AgSec001,
+    AgSec002,
+    AgPy001,
+    AgMedia001,
+    AgTmp001,
     AgWaiver001,
 }
 
@@ -55,6 +70,11 @@ impl AgRuleId {
             Self::AgGate001 => "AG-GATE-001",
             Self::AgSkill001 => "AG-SKILL-001",
             Self::AgSot001 => "AG-SOT-001",
+            Self::AgSec001 => "AG-SEC-001",
+            Self::AgSec002 => "AG-SEC-002",
+            Self::AgPy001 => "AG-PY-001",
+            Self::AgMedia001 => "AG-MEDIA-001",
+            Self::AgTmp001 => "AG-TMP-001",
             Self::AgWaiver001 => "AG-WAIVER-001",
         }
     }
@@ -68,22 +88,34 @@ impl AgRuleId {
             "AG-GATE-001" => Self::AgGate001,
             "AG-SKILL-001" => Self::AgSkill001,
             "AG-SOT-001" => Self::AgSot001,
+            "AG-SEC-001" => Self::AgSec001,
+            "AG-SEC-002" => Self::AgSec002,
+            "AG-PY-001" => Self::AgPy001,
+            "AG-MEDIA-001" => Self::AgMedia001,
+            "AG-TMP-001" => Self::AgTmp001,
             "AG-WAIVER-001" => Self::AgWaiver001,
             _ => return None,
         })
     }
 
     /// AG-WAIVER-001 eligibility (`guard-rules.md` registry table):
-    /// `AG-CI-001`, `AG-CI-003`, `AG-SKILL-001` and `AG-SOT-001` allow
-    /// issue+expiry waivers (`AG-SOT-001` waivers are intended for
-    /// intentional broken-link fixture files). `AG-CI-002` and
-    /// `AG-WAIVER-001` never allow waivers, and `AG-GATE-001` does not
-    /// allow a repo-level (per-rule) waiver — only per-item justification
-    /// comments, which the check itself evaluates.
+    /// `AG-CI-001`, `AG-CI-003`, `AG-TMP-001`, `AG-SKILL-001` and
+    /// `AG-SOT-001` allow issue+expiry waivers (`AG-SOT-001` waivers are
+    /// intended for intentional broken-link fixture files). `AG-CI-002`,
+    /// `AG-GATE-001`, `AG-SEC-001`, `AG-SEC-002`, `AG-PY-001` and
+    /// `AG-WAIVER-001` never allow waivers; `AG-GATE-001` only allows
+    /// per-item justification comments, which the check itself evaluates,
+    /// and `AG-MEDIA-001` uses `.config/media-exceptions.json` with
+    /// justification instead of waivers.
+    ///
+    /// `AG-PY-001` suppressions do not go through the waiver contract at all:
+    /// the only accepted exemption is an entry in
+    /// `.config/python-exceptions.json` backed by an Accepted project-local
+    /// ADR, which the check itself validates fail-closed.
     pub fn waiver_eligible(self) -> bool {
         matches!(
             self,
-            Self::AgCi001 | Self::AgCi003 | Self::AgSkill001 | Self::AgSot001
+            Self::AgCi001 | Self::AgCi003 | Self::AgTmp001 | Self::AgSkill001 | Self::AgSot001
         )
     }
 
@@ -97,6 +129,12 @@ impl AgRuleId {
             Self::AgGate001 => "aude-skills/skills/quality-gate/references/gate-honesty.md",
             Self::AgSkill001 => "aude-skills/skills/skill-selection/SKILL.md",
             Self::AgSot001 => "aude-skills/skills/github-delivery/SKILL.md",
+            Self::AgSec001 | Self::AgSec002 => "aude-skills/skills/secrets-management/SKILL.md",
+            Self::AgPy001 => "aude-skills/skills/quality-gate/references/python-guard.md",
+            Self::AgMedia001 => {
+                "aude-skills/skills/quality-gate/references/evidence-and-media-lifecycle.md"
+            }
+            Self::AgTmp001 => "aude-skills/skills/onboarding/references/temporary-artifacts.md",
             Self::AgWaiver001 => "aude-skills/docs/adr/ADR-0038.md",
         }
     }
@@ -271,6 +309,36 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
         out.push_violation(v);
     }
 
+    // AG-PY-001: newly introduced Python files / shebangs. The staged index
+    // diff (HEAD..index) is always audited; the committed base..HEAD diff
+    // only when a base ref is available (same semantics as AG-GATE-001).
+    {
+        let (vs, ds) = python::check(input.snapshot, cwd, input.base, input.base_strict);
+        out.violations.extend(vs);
+        out.diagnostics.extend(ds);
+    }
+
+    // AG-MEDIA-001: durable media asset format contract.
+    for v in media::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
+    // AG-TMP-001: temporary evidence and `.tmp/` placement contract,
+    // including the `.gitignore` alignment (FR-3).
+    for v in scratch::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
+    // AG-SEC-001 / AG-SEC-002: plaintext secret files, the `.gitignore`
+    // ignore contract, and high-confidence secret tokens. Both rules are
+    // never waiver-eligible, so the suppression pass below never applies.
+    for v in secrets::check_files(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+    for v in secrets::check_tokens(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
     // Waiver suppression: only waiver-eligible rules with a fully valid
     // waiver are exempt. AG-WAIVER-001 violations are never suppressed.
     out.violations.retain(|v| !waived.contains(&v.rule_id));
@@ -310,6 +378,11 @@ mod tests {
             AgRuleId::AgGate001,
             AgRuleId::AgSkill001,
             AgRuleId::AgSot001,
+            AgRuleId::AgSec001,
+            AgRuleId::AgSec002,
+            AgRuleId::AgMedia001,
+            AgRuleId::AgTmp001,
+            AgRuleId::AgPy001,
             AgRuleId::AgWaiver001,
         ]
         .iter()
@@ -324,6 +397,11 @@ mod tests {
                 "AG-GATE-001",
                 "AG-SKILL-001",
                 "AG-SOT-001",
+                "AG-SEC-001",
+                "AG-SEC-002",
+                "AG-MEDIA-001",
+                "AG-TMP-001",
+                "AG-PY-001",
                 "AG-WAIVER-001"
             ]
         );
@@ -337,6 +415,11 @@ mod tests {
         assert!(!AgRuleId::AgGate001.waiver_eligible());
         assert!(AgRuleId::AgSkill001.waiver_eligible());
         assert!(AgRuleId::AgSot001.waiver_eligible());
+        assert!(!AgRuleId::AgSec001.waiver_eligible());
+        assert!(!AgRuleId::AgSec002.waiver_eligible());
+        assert!(!AgRuleId::AgPy001.waiver_eligible());
+        assert!(!AgRuleId::AgMedia001.waiver_eligible());
+        assert!(AgRuleId::AgTmp001.waiver_eligible());
         assert!(!AgRuleId::AgWaiver001.waiver_eligible());
     }
 }
