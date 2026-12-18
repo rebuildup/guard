@@ -2297,3 +2297,414 @@ fn wt001_valid_waiver_suppresses_and_expired_does_not() {
             .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
     );
 }
+
+// ---- AG-DOC-002 (issue #124) ----
+
+const VALID_WAIVER_DOC002: &str = "  - rule_id: \"AG-DOC-002\"\n    reason: ADR filenames predate the strict number-only contract\n    issue: \"rebuildup/guard#124\"\n    expires: \"2027-03-31\"\n";
+const EXPIRED_WAIVER_DOC002: &str = "  - rule_id: \"AG-DOC-002\"\n    reason: ADR filenames predate the strict number-only contract\n    issue: \"rebuildup/guard#124\"\n    expires: \"2026-12-17\"\n";
+
+#[test]
+fn doc002_malformed_adr_filename_fails() {
+    let f = Fixture::new();
+    f.stage("docs/adr/notes.md", "# notes\n");
+    f.stage("docs/adr/ADR-0009-design.md", "# ADR-0009\n");
+    f.stage("docs/adr/adr-0010.md", "# ADR-0010\n");
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 3, "{v:?}");
+    for violation in &v {
+        assert_eq!(violation.severity, ag::Severity::Error);
+        assert!(violation.required());
+    }
+    assert!(v.iter().any(|x| x.file == "docs/adr/notes.md"));
+    assert!(v.iter().any(|x| x.file == "docs/adr/ADR-0009-design.md"));
+    assert!(v.iter().any(|x| x.file == "docs/adr/adr-0010.md"));
+}
+
+#[test]
+fn doc002_canonical_adr_filename_and_shape_passes() {
+    let f = Fixture::new();
+    f.stage("docs/adr/ADR-0009.md", "# ADR-0009\n");
+    f.stage("docs/adr/ADR-0010.md", "# ADR-0010\n");
+    f.stage("docs/architecture.md", "# Architecture\n");
+    assert!(f.violations_of(AgRuleId::AgDoc002).is_empty());
+}
+
+#[test]
+fn doc002_duplicated_root_docs_fail() {
+    let f = Fixture::new();
+    f.stage("README.md", "# Project\n");
+    f.stage("docs/README.md", "# Project\n");
+    f.stage("packages/app/AGENTS.md", "# Agent Contract\n");
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().all(|x| x.severity == ag::Severity::Error));
+    assert!(v.iter().any(|x| x.file == "docs/README.md"));
+    assert!(v.iter().any(|x| x.file == "packages/app/AGENTS.md"));
+}
+
+#[test]
+fn doc002_root_documents_at_root_pass() {
+    let f = Fixture::new();
+    f.stage("README.md", "# Project\n");
+    f.stage("AGENTS.md", "# Agent Contract\n");
+    f.stage("docs/guide.md", "# Guide\n");
+    assert!(f.violations_of(AgRuleId::AgDoc002).is_empty());
+}
+
+#[test]
+fn doc002_ad_hoc_root_config_fails_and_native_configs_pass() {
+    let f = Fixture::new();
+    f.stage("settings.yaml", "key: value\n");
+    f.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+    f.stage(".config/tools.json", "{}\n");
+    f.stage("mise.toml", MISE_TOML);
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, "settings.yaml");
+    assert!(v[0].message.contains(".config/<capability>.json"));
+}
+
+#[test]
+fn doc002_valid_waiver_suppresses() {
+    let f = Fixture::new();
+    f.stage("docs/adr/notes.md", "# notes\n");
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, VALID_WAIVER_DOC002),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgDoc002),
+        "{:?}",
+        out.violations
+    );
+}
+
+#[test]
+fn doc002_expired_waiver_does_not_suppress_and_violates() {
+    let f = Fixture::new();
+    f.stage("docs/adr/notes.md", "# notes\n");
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, EXPIRED_WAIVER_DOC002),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgDoc002)
+    );
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
+    );
+}
+
+#[test]
+fn doc002_binary_reports_structured_violation_and_nonzero_exit() {
+    let f = Fixture::new();
+    f.stage("docs/adr/notes.md", "# notes\n");
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must exit non-zero");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-DOC-002"
+            && v["severity"] == "error"
+            && v["file"] == "docs/adr/notes.md"
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("onboarding")),
+        "{parsed}"
+    );
+}
+
+// ---- AG-DOC-001 (issue #124) ----
+
+/// Baseline pointer-style AGENTS.md (33 bytes).
+const AGENTS_BASE: &str = "# Agent Contract\n\nPointers only.\n";
+
+/// ~600 bytes of always-on prose growth, above the norm's regression
+/// threshold max(10% of baseline, 512 bytes).
+fn over_budget_agents() -> String {
+    format!(
+        "{AGENTS_BASE}\n## Extra always-on prose\n\n{}\n",
+        "Always-on context should stay pointer-sized. ".repeat(12)
+    )
+}
+
+#[test]
+fn doc001_growth_over_threshold_hints_as_warning() {
+    let f = Fixture::new();
+    f.stage("AGENTS.md", AGENTS_BASE);
+    f.commit_all("base");
+    f.stage("AGENTS.md", &over_budget_agents());
+    let v = f.violations_of(AgRuleId::AgDoc001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].severity, ag::Severity::Warning);
+    assert!(!v[0].required());
+    assert!(v[0].message.contains("context budget hint"), "{v:?}");
+}
+
+#[test]
+fn doc001_small_growth_and_unchanged_files_pass() {
+    // Unchanged vs HEAD.
+    let f = Fixture::new();
+    f.stage("AGENTS.md", AGENTS_BASE);
+    f.commit_all("base");
+    f.stage("AGENTS.md", AGENTS_BASE);
+    assert!(f.violations_of(AgRuleId::AgDoc001).is_empty());
+    // Small growth stays below max(10% of baseline, 512 bytes).
+    let grown = format!("{AGENTS_BASE}{}", "x".repeat(100));
+    f.stage("AGENTS.md", &grown);
+    assert!(f.violations_of(AgRuleId::AgDoc001).is_empty());
+}
+
+#[test]
+fn doc001_new_always_on_file_follows_the_norms_growth_model() {
+    // A newly tracked always-on file has a 0-byte HEAD baseline, so its
+    // whole size is growth per the norm's formula.
+    let over = Fixture::new();
+    over.stage("AGENTS.md", &format!("{AGENTS_BASE}{}", "y".repeat(600)));
+    assert_eq!(over.violations_of(AgRuleId::AgDoc001).len(), 1);
+    // Below the 512-byte quantum: no hint.
+    let under = Fixture::new();
+    under.stage("AGENTS.md", &format!("{AGENTS_BASE}{}", "y".repeat(400)));
+    assert!(under.violations_of(AgRuleId::AgDoc001).is_empty());
+}
+
+#[test]
+fn doc001_hand_maintained_file_index_hints_with_line() {
+    let f = Fixture::new();
+    // Under the byte threshold, but a five-item repo-path index section.
+    f.stage(
+        "AGENTS.md",
+        "# Agent Contract\n\n## Files\n\n- docs/architecture.md\n- docs/development.md\n- docs/troubleshooting.md\n- docs/security.md\n- docs/recovery.md\n",
+    );
+    let v = f.violations_of(AgRuleId::AgDoc001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].severity, ag::Severity::Warning);
+    assert_eq!(v[0].line, Some(5), "{v:?}");
+    assert!(v[0].message.contains("file-index"), "{v:?}");
+}
+
+#[test]
+fn doc001_capability_table_and_pointer_links_pass() {
+    let f = Fixture::new();
+    // guard's own AGENTS.md shape: a table of capability -> Skill pointers
+    // and isolated canonical-doc links are not a hand-maintained index.
+    f.stage(
+        "AGENTS.md",
+        "# Agent Contract\n\n## Skills\n\n| delivery | `.agents/skills/github-delivery/SKILL.md` | Issue / PR |\n| recovery | `.agents/skills/agent-recovery/SKILL.md` | recovery |\n| quality | `.agents/skills/quality-gate/SKILL.md` | gates |\n| naming | `.agents/skills/code-naming/SKILL.md` | naming |\n| onboarding | `.agents/skills/onboarding/SKILL.md` | docs |\n\n## Pointers\n\n- implementation table: `docs/rule-catalog.md`\n",
+    );
+    assert!(f.violations_of(AgRuleId::AgDoc001).is_empty());
+}
+
+#[test]
+fn doc001_waiver_declaration_for_warning_rule_violates() {
+    let f = Fixture::new();
+    f.stage("AGENTS.md", &over_budget_agents());
+    f.stage("mise.toml", MISE_TOML);
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-DOC-001\"\n    reason: hint is advisory\n    issue: \"rebuildup/guard#124\"\n    expires: \"2027-03-31\"\n",
+        ),
+    );
+    let out = f.audit(None);
+    // Warning rules are N/A (warning): declaring the waiver is a violation
+    // and the hint is not suppressed.
+    assert!(out.violations.iter().any(
+        |v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("does not allow waivers")
+    ));
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgDoc001)
+    );
+}
+
+#[test]
+fn doc001_binary_reports_warning_with_zero_exit() {
+    let f = Fixture::new();
+    f.stage("AGENTS.md", &over_budget_agents());
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage("mise.toml", MISE_TOML);
+    f.stage("quality-profile.yaml", &profile(LANES_OK, ""));
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "advisory hints keep exit code 0");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-DOC-001"
+            && v["severity"] == "warning"
+            && v["file"] == "AGENTS.md"
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("policy-evaluation")),
+        "{parsed}"
+    );
+}
+
+// ---- AG-PORT-001 (issue #124) ----
+
+const FIX_HOME_PATH: &str = concat!("/ho", "me/alice/dev/leaked.txt");
+const FIX_USERS_PATH: &str = concat!("/Us", "ers/bob/work/leaked.rs");
+const FIX_WINDOWS_PATH: &str = concat!("C:", "\\Us", "ers\\carol\\leaked.cfg");
+
+const VALID_WAIVER_PORT001: &str = "  - rule_id: \"AG-PORT-001\"\n    reason: intentional fixture string in a portability test\n    issue: \"rebuildup/guard#124\"\n    expires: \"2027-03-31\"\n";
+const EXPIRED_WAIVER_PORT001: &str = "  - rule_id: \"AG-PORT-001\"\n    reason: intentional fixture string in a portability test\n    issue: \"rebuildup/guard#124\"\n    expires: \"2026-12-17\"\n";
+
+#[test]
+fn port001_personal_absolute_paths_fail() {
+    let f = Fixture::new();
+    f.stage(
+        "src/config.rs",
+        &format!("// config\nroot = {FIX_HOME_PATH}\n"),
+    );
+    f.stage("scripts/run.sh", &format!("cd {FIX_USERS_PATH}\n"));
+    f.stage(
+        ".github/workflows/ci.yml",
+        &format!("jobs:\n  x:\n    steps:\n      - run: dir {FIX_WINDOWS_PATH}\n"),
+    );
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert!(v.iter().all(|x| x.severity == ag::Severity::Error));
+    assert!(v.iter().all(|x| x.required()));
+    let by_file = |name: &str| {
+        v.iter()
+            .find(|x| x.file == name)
+            .unwrap_or_else(|| panic!("missing {name} in {v:?}"))
+    };
+    assert_eq!(by_file("src/config.rs").line, Some(2));
+    assert_eq!(by_file("scripts/run.sh").line, Some(1));
+    assert_eq!(by_file(".github/workflows/ci.yml").line, Some(4));
+    // Masked reporting: the matched path text never appears in messages.
+    assert!(v.iter().all(|x| !x.message.contains("alice")));
+    assert!(v.iter().all(|x| !x.message.contains("carol")));
+}
+
+#[test]
+fn port001_portable_and_system_paths_pass() {
+    let f = Fixture::new();
+    f.stage(
+        "src/main.rs",
+        "bin = /usr/local/bin\nshrug = /homeless/shelter\ntilde = ~/notes\nanchor = /Users\nhome = /home\n",
+    );
+    f.stage(
+        ".github/workflows/ci.yml",
+        "jobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mise run validate:fast\n",
+    );
+    assert!(f.violations_of(AgRuleId::AgPort001).is_empty());
+}
+
+#[test]
+fn port001_markdown_documentation_is_out_of_scope() {
+    let f = Fixture::new();
+    // Registry target: "Tracked source, configs, workflows, tests". Prose
+    // documentation must be able to name the pattern shapes (see this
+    // repository's docs/rule-catalog.md).
+    f.stage(
+        "docs/guide.md",
+        &format!("never write {FIX_HOME_PATH} in code\n"),
+    );
+    f.stage("AGENTS.md", &format!("no {FIX_USERS_PATH} here\n"));
+    assert!(f.violations_of(AgRuleId::AgPort001).is_empty());
+}
+
+#[test]
+fn port001_valid_waiver_suppresses() {
+    let f = Fixture::new();
+    f.stage("src/config.rs", &format!("root = {FIX_HOME_PATH}\n"));
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, VALID_WAIVER_PORT001),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgPort001),
+        "{:?}",
+        out.violations
+    );
+}
+
+#[test]
+fn port001_expired_waiver_does_not_suppress_and_violates() {
+    let f = Fixture::new();
+    f.stage("src/config.rs", &format!("root = {FIX_HOME_PATH}\n"));
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, EXPIRED_WAIVER_PORT001),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgPort001)
+    );
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
+    );
+}
+
+#[test]
+fn port001_binary_reports_structured_violation_and_nonzero_exit() {
+    let f = Fixture::new();
+    f.stage("src/config.rs", &format!("root = {FIX_HOME_PATH}\n"));
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must exit non-zero");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-PORT-001"
+            && v["severity"] == "error"
+            && v["file"] == "src/config.rs"
+            && v["line"] == 1
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("onboarding")),
+        "{parsed}"
+    );
+}
