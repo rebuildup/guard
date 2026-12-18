@@ -35,8 +35,8 @@ pub mod waiver;
 // `crate::checks::ag::<module>` path so tests and callers do not have to
 // know which subgroup a checker lives in. New checkers are added to the
 // matching subgroup's `pub use` list here.
-pub use ci::{gate_diff, profile, workflow};
-pub use repo::{media, python, scratch, secrets, skill_lock, sot};
+pub use ci::{gate_diff, profile, workflow, workflow_honesty};
+pub use repo::{gate_surface, media, python, scratch, secrets, skill_lock, sot, worktree_hygiene};
 
 use crate::checks::CheckDiagnostic;
 use crate::index::IndexSnapshot;
@@ -50,7 +50,10 @@ pub enum AgRuleId {
     AgCi001,
     AgCi002,
     AgCi003,
+    AgCi004,
     AgGate001,
+    AgGate002,
+    AgWt001,
     AgSkill001,
     AgSot001,
     AgSec001,
@@ -67,7 +70,10 @@ impl AgRuleId {
             Self::AgCi001 => "AG-CI-001",
             Self::AgCi002 => "AG-CI-002",
             Self::AgCi003 => "AG-CI-003",
+            Self::AgCi004 => "AG-CI-004",
             Self::AgGate001 => "AG-GATE-001",
+            Self::AgGate002 => "AG-GATE-002",
+            Self::AgWt001 => "AG-WT-001",
             Self::AgSkill001 => "AG-SKILL-001",
             Self::AgSot001 => "AG-SOT-001",
             Self::AgSec001 => "AG-SEC-001",
@@ -85,7 +91,10 @@ impl AgRuleId {
             "AG-CI-001" => Self::AgCi001,
             "AG-CI-002" => Self::AgCi002,
             "AG-CI-003" => Self::AgCi003,
+            "AG-CI-004" => Self::AgCi004,
             "AG-GATE-001" => Self::AgGate001,
+            "AG-GATE-002" => Self::AgGate002,
+            "AG-WT-001" => Self::AgWt001,
             "AG-SKILL-001" => Self::AgSkill001,
             "AG-SOT-001" => Self::AgSot001,
             "AG-SEC-001" => Self::AgSec001,
@@ -99,14 +108,15 @@ impl AgRuleId {
     }
 
     /// AG-WAIVER-001 eligibility (`guard-rules.md` registry table):
-    /// `AG-CI-001`, `AG-CI-003`, `AG-TMP-001`, `AG-SKILL-001` and
-    /// `AG-SOT-001` allow issue+expiry waivers (`AG-SOT-001` waivers are
-    /// intended for intentional broken-link fixture files). `AG-CI-002`,
-    /// `AG-GATE-001`, `AG-SEC-001`, `AG-SEC-002`, `AG-PY-001` and
-    /// `AG-WAIVER-001` never allow waivers; `AG-GATE-001` only allows
-    /// per-item justification comments, which the check itself evaluates,
-    /// and `AG-MEDIA-001` uses `.config/media-exceptions.json` with
-    /// justification instead of waivers.
+    /// `AG-CI-001`, `AG-CI-003`, `AG-CI-004`, `AG-GATE-002`, `AG-WT-001`,
+    /// `AG-TMP-001`, `AG-SKILL-001` and `AG-SOT-001` allow issue+expiry
+    /// waivers (`AG-SOT-001` waivers are intended for intentional
+    /// broken-link fixture files). `AG-CI-002`, `AG-GATE-001`, `AG-SEC-001`,
+    /// `AG-SEC-002`, `AG-PY-001` and `AG-WAIVER-001` never allow waivers;
+    /// `AG-GATE-001` only allows per-item justification comments, which the
+    /// check itself evaluates, and `AG-MEDIA-001` uses
+    /// `.config/media-exceptions.json` with justification instead of
+    /// waivers.
     ///
     /// `AG-PY-001` suppressions do not go through the waiver contract at all:
     /// the only accepted exemption is an entry in
@@ -115,7 +125,14 @@ impl AgRuleId {
     pub fn waiver_eligible(self) -> bool {
         matches!(
             self,
-            Self::AgCi001 | Self::AgCi003 | Self::AgTmp001 | Self::AgSkill001 | Self::AgSot001
+            Self::AgCi001
+                | Self::AgCi003
+                | Self::AgCi004
+                | Self::AgGate002
+                | Self::AgWt001
+                | Self::AgTmp001
+                | Self::AgSkill001
+                | Self::AgSot001
         )
     }
 
@@ -126,7 +143,11 @@ impl AgRuleId {
             Self::AgCi001 | Self::AgCi002 | Self::AgCi003 => {
                 "aude-skills/skills/quality-gate/references/verification-stage-placement.md"
             }
-            Self::AgGate001 => "aude-skills/skills/quality-gate/references/gate-honesty.md",
+            Self::AgCi004 | Self::AgGate001 => {
+                "aude-skills/skills/quality-gate/references/gate-honesty.md"
+            }
+            Self::AgGate002 => "aude-skills/skills/quality-gate/references/harness-enforcement.md",
+            Self::AgWt001 => "aude-skills/skills/worktree-workflow/SKILL.md",
             Self::AgSkill001 => "aude-skills/skills/skill-selection/SKILL.md",
             Self::AgSot001 => "aude-skills/skills/github-delivery/SKILL.md",
             Self::AgSec001 | Self::AgSec002 => "aude-skills/skills/secrets-management/SKILL.md",
@@ -234,8 +255,8 @@ impl AuditOutcome {
 
 /// Run every AG-* rule against the snapshot. Unreadable or invalid workflow /
 /// profile / waiver configuration fails closed with a required diagnostic.
-/// Valid AG-CI-001 / AG-CI-003 waivers (AG-WAIVER-001) suppress matching
-/// violations.
+/// Valid AG-CI-001 / AG-CI-003 / AG-CI-004 / AG-GATE-002 / AG-WT-001 waivers
+/// (AG-WAIVER-001) suppress matching violations.
 pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     let mut out = AuditOutcome::empty();
     let cwd = Path::new(&input.snapshot.root);
@@ -285,18 +306,40 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
         out.push_violation(v);
     }
 
-    // AG-GATE-001: gate weakening on the base..HEAD diff.
+    // AG-CI-004: workflow honesty (checkout ref / timeout-minutes /
+    // duplicate push+pull_request triggers).
+    for v in workflow_honesty::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
+    // AG-GATE-001 / AG-GATE-002: gate weakening and unapproved gate-defining
+    // surface modification on the base..HEAD diff.
     match input.base {
         Some(base) => {
             let (vs, ds) = gate_diff::check(cwd, base, input.base_strict);
             out.violations.extend(vs);
             out.diagnostics.extend(ds);
+            let (vs, ds) = gate_surface::check(cwd, base, input.base_strict);
+            out.violations.extend(vs);
+            out.diagnostics.extend(ds);
         }
-        None => out.diagnostics.push(CheckDiagnostic {
-            rule_id: AgRuleId::AgGate001.as_str().to_string(),
-            message: "no diff base ref (--base); AG-GATE-001 diff scan NOT_RUN".to_string(),
-            required: false,
-        }),
+        None => {
+            out.diagnostics.push(CheckDiagnostic {
+                rule_id: AgRuleId::AgGate001.as_str().to_string(),
+                message: "no diff base ref (--base); AG-GATE-001 diff scan NOT_RUN".to_string(),
+                required: false,
+            });
+            out.diagnostics.push(CheckDiagnostic {
+                rule_id: AgRuleId::AgGate002.as_str().to_string(),
+                message: "no diff base ref (--base); AG-GATE-002 diff scan NOT_RUN".to_string(),
+                required: false,
+            });
+        }
+    }
+
+    // AG-WT-001: worktree / Cargo hygiene.
+    for v in worktree_hygiene::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
     }
 
     // AG-SKILL-001: skills-lock / external skill hygiene.
@@ -345,6 +388,57 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     out
 }
 
+/// Resolve the `base..HEAD` diff base commit for a diff-based AG-* rule.
+/// Returns `None` and pushes a diagnostic when the base cannot be resolved
+/// or the repository has no HEAD commit: an explicitly requested base must
+/// resolve (caller error, fail closed); an environment-provided base that
+/// was not fetched only reports NOT_RUN, so CI runs never break on checkout
+/// scope. A repository without any commit has no base..HEAD diff to audit.
+pub(crate) fn resolve_base(
+    cwd: &Path,
+    base: &str,
+    strict: bool,
+    rule: AgRuleId,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) -> Option<String> {
+    let resolved = gate_diff::git_out(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{base}^{{commit}}"),
+        ],
+    );
+    let Ok(commit) = resolved.map(|s| s.trim().to_string()) else {
+        diagnostics.push(CheckDiagnostic {
+            rule_id: rule.as_str().to_string(),
+            message: if strict {
+                format!("diff base `{base}` does not resolve to a commit")
+            } else {
+                format!(
+                    "diff base `{base}` is not available; {} diff scan NOT_RUN",
+                    rule.as_str()
+                )
+            },
+            required: strict,
+        });
+        return None;
+    };
+    if gate_diff::git_out(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
+        diagnostics.push(CheckDiagnostic {
+            rule_id: rule.as_str().to_string(),
+            message: format!(
+                "repository has no HEAD commit; {} diff scan NOT_RUN",
+                rule.as_str()
+            ),
+            required: false,
+        });
+        return None;
+    }
+    Some(commit)
+}
+
 /// Read a text file's staged content from the index. `None` when the path is
 /// not in the index; `Some(Err(..))` when the blob exists but is not UTF-8.
 pub(crate) fn read_index_text(
@@ -375,7 +469,10 @@ mod tests {
             AgRuleId::AgCi001,
             AgRuleId::AgCi002,
             AgRuleId::AgCi003,
+            AgRuleId::AgCi004,
             AgRuleId::AgGate001,
+            AgRuleId::AgGate002,
+            AgRuleId::AgWt001,
             AgRuleId::AgSkill001,
             AgRuleId::AgSot001,
             AgRuleId::AgSec001,
@@ -394,7 +491,10 @@ mod tests {
                 "AG-CI-001",
                 "AG-CI-002",
                 "AG-CI-003",
+                "AG-CI-004",
                 "AG-GATE-001",
+                "AG-GATE-002",
+                "AG-WT-001",
                 "AG-SKILL-001",
                 "AG-SOT-001",
                 "AG-SEC-001",
@@ -412,7 +512,10 @@ mod tests {
         assert!(AgRuleId::AgCi001.waiver_eligible());
         assert!(!AgRuleId::AgCi002.waiver_eligible());
         assert!(AgRuleId::AgCi003.waiver_eligible());
+        assert!(AgRuleId::AgCi004.waiver_eligible());
         assert!(!AgRuleId::AgGate001.waiver_eligible());
+        assert!(AgRuleId::AgGate002.waiver_eligible());
+        assert!(AgRuleId::AgWt001.waiver_eligible());
         assert!(AgRuleId::AgSkill001.waiver_eligible());
         assert!(AgRuleId::AgSot001.waiver_eligible());
         assert!(!AgRuleId::AgSec001.waiver_eligible());

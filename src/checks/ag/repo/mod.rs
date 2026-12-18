@@ -8,11 +8,13 @@
 //! `crate::checks::ag::<module>` paths stay valid via the `pub use`
 //! re-exports in `ag/mod.rs`.
 
+pub mod gate_surface;
 pub mod media;
 pub mod python;
 pub mod scratch;
 pub mod secrets;
 pub mod skill_lock;
 pub mod sot;
+pub mod worktree_hygiene;
 
-pub(crate) use super::{AgRuleId, AgViolation, AuditOutcome, read_index_text};
+pub(crate) use super::{AgRuleId, AgViolation, AuditOutcome, read_index_text, resolve_base};

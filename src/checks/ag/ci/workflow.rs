@@ -115,7 +115,7 @@ pub fn check(
 
 /// Whether the workflow triggers on `pull_request`. The `on:` key may parse
 /// as a plain string or (YAML 1.1) as boolean `true`.
-fn is_pr_triggered(value: &Value) -> bool {
+pub(crate) fn is_pr_triggered(value: &Value) -> bool {
     let Some(on) = top_event(value) else {
         return false;
     };
@@ -127,7 +127,7 @@ fn is_pr_triggered(value: &Value) -> bool {
     }
 }
 
-fn top_event(value: &Value) -> Option<&Value> {
+pub(crate) fn top_event(value: &Value) -> Option<&Value> {
     value
         .as_mapping()?
         .iter()
@@ -189,7 +189,7 @@ fn concurrency_cancels(value: &Value) -> bool {
     }
 }
 
-fn find_key<'a>(map: &'a serde_yml::Mapping, key: &str) -> Option<&'a Value> {
+pub(crate) fn find_key<'a>(map: &'a serde_yml::Mapping, key: &str) -> Option<&'a Value> {
     map.iter()
         .find_map(|(k, v)| if k.as_str() == key { Some(v) } else { None })
 }

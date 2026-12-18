@@ -35,6 +35,12 @@ impl Fixture {
         git(&root, &["init", "-q"]);
         git(&root, &["config", "user.email", "test@example.com"]);
         git(&root, &["config", "user.name", "test"]);
+        // Isolate the fixture from the developer machine's git environment:
+        // a globally installed guard pre-commit hook would audit (and could
+        // block) fixture commits.
+        let hooks = root.join(".test-hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        git(&root, &["config", "core.hooksPath", ".test-hooks"]);
         Self { root }
     }
 
@@ -84,6 +90,27 @@ impl Fixture {
             .into_iter()
             .filter(|v| v.rule_id == rule)
             .collect()
+    }
+
+    /// Commit everything staged so far (for `base..HEAD` diff fixtures).
+    /// `--allow-empty` so a bare "base" commit works in fixtures that only
+    /// stage files later.
+    fn commit_all(&self, message: &str) {
+        git(&self.root, &["add", "-A"]);
+        git(
+            &self.root,
+            &["commit", "-q", "--allow-empty", "-m", message],
+        );
+    }
+
+    /// Current HEAD commit SHA (for use as a diff base).
+    fn head_sha(&self) -> String {
+        let out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 }
 
@@ -1851,4 +1878,422 @@ fn binary_check_reports_skill_and_sot_violations_with_rule_ids() {
         .find(|v| v["rule_id"] == "AG-SOT-001" && v["file"] == "docs/guide.md")
         .expect("broken link violation");
     assert_eq!(sot["line"], 1);
+}
+
+// ---- AG-CI-004 (issue #122) ----
+
+/// PR workflow referencing GITHUB_HEAD_REF with an explicit checkout ref,
+/// a timeout-minutes on the job, and no duplicate triggers: honest.
+const HONEST_CI: &str = "\
+name: validate
+on:
+  pull_request:
+concurrency:
+  group: ci
+  cancel-in-progress: true
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: echo \"${GITHUB_HEAD_REF}\"
+";
+
+const VALID_WAIVER_CI004: &str = "  - rule_id: \"AG-CI-004\"\n    reason: legacy workflow, migration tracked\n    issue: \"rebuildup/guard#122\"\n    expires: \"2027-03-31\"\n";
+const EXPIRED_WAIVER_CI004: &str = "  - rule_id: \"AG-CI-004\"\n    reason: legacy workflow, migration tracked\n    issue: \"rebuildup/guard#122\"\n    expires: \"2026-12-17\"\n";
+
+#[test]
+fn ci004_honest_workflow_passes() {
+    let f = Fixture::new();
+    f.stage(".github/workflows/ci.yml", HONEST_CI);
+    assert!(f.violations_for(None, AgRuleId::AgCi004).is_empty());
+}
+
+#[test]
+fn ci004_checkout_without_ref_while_referencing_head_ref_fails() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        "name: validate\non:\n  pull_request:\njobs:\n  rust:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo \"branch ${GITHUB_HEAD_REF}\"\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgCi004);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("actions/checkout"), "{v:?}");
+}
+
+#[test]
+fn ci004_checkout_with_explicit_ref_passes() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        "name: validate\non:\n  pull_request:\njobs:\n  rust:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.head_ref }}\n      - run: echo \"${GITHUB_HEAD_REF}\"\n",
+    );
+    assert!(f.violations_for(None, AgRuleId::AgCi004).is_empty());
+}
+
+#[test]
+fn ci004_job_without_timeout_minutes_fails() {
+    let f = Fixture::new();
+    f.stage(".github/workflows/ci.yml", FULL_INLINE_CI);
+    let v = f.violations_for(None, AgRuleId::AgCi004);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("timeout-minutes"), "{v:?}");
+}
+
+#[test]
+fn ci004_reusable_workflow_caller_job_is_exempt_from_timeout() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        "name: validate\non:\n  pull_request:\nconcurrency:\n  group: ci\n  cancel-in-progress: true\njobs:\n  router:\n    uses: ./.github/workflows/ci-router.yml\n",
+    );
+    f.stage(
+        ".github/workflows/ci-router.yml",
+        "name: router\non: [workflow_call]\njobs:\n  fast:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: mise run validate:fast\n",
+    );
+    assert!(f.violations_for(None, AgRuleId::AgCi004).is_empty());
+}
+
+#[test]
+fn ci004_unscoped_push_and_pull_request_duplicates_fail() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        "name: validate\non:\n  push:\n  pull_request:\njobs:\n  rust:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: mise run validate:fast\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgCi004);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("push"), "{v:?}");
+}
+
+#[test]
+fn ci004_push_scoped_to_branches_passes() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        "name: validate\non:\n  push:\n    branches: [main]\n  pull_request:\njobs:\n  rust:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: mise run validate:fast\n",
+    );
+    assert!(f.violations_for(None, AgRuleId::AgCi004).is_empty());
+}
+
+#[test]
+fn ci004_valid_waiver_suppresses_and_expired_does_not() {
+    let f = Fixture::new();
+    f.stage(".github/workflows/ci.yml", FULL_INLINE_CI);
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, VALID_WAIVER_CI004),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgCi004),
+        "{:?}",
+        out.violations
+    );
+
+    let f2 = Fixture::new();
+    f2.stage(".github/workflows/ci.yml", FULL_INLINE_CI);
+    f2.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, EXPIRED_WAIVER_CI004),
+    );
+    f2.stage("mise.toml", MISE_TOML);
+    let out2 = f2.audit(None);
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgCi004)
+    );
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
+    );
+}
+
+// ---- AG-GATE-002 (issue #122) ----
+
+const VALID_WAIVER_GATE002: &str = "  - rule_id: \"AG-GATE-002\"\n    reason: approved gate change, tracked\n    issue: \"rebuildup/guard#122\"\n    expires: \"2027-03-31\"\n";
+const EXPIRED_WAIVER_GATE002: &str = "  - rule_id: \"AG-GATE-002\"\n    reason: approved gate change, tracked\n    issue: \"rebuildup/guard#122\"\n    expires: \"2026-12-17\"\n";
+
+#[test]
+fn gate002_protected_surface_modification_fails() {
+    let f = Fixture::new();
+    f.stage("REVIEW.md", "# Review instructions\n");
+    f.commit_all("base");
+    let base = f.head_sha();
+    f.stage("REVIEW.md", "# Review instructions, weakened\n");
+    f.commit_all("weaken review criteria");
+    let v = f.violations_for(Some(&base), AgRuleId::AgGate002);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("gate-defining"), "{v:?}");
+}
+
+#[test]
+fn gate002_unrelated_change_passes() {
+    let f = Fixture::new();
+    f.stage("REVIEW.md", "# Review instructions\n");
+    f.commit_all("base");
+    let base = f.head_sha();
+    f.stage("src/main.rs", "fn main() {}\n");
+    assert!(
+        f.violations_for(Some(&base), AgRuleId::AgGate002)
+            .is_empty()
+    );
+}
+
+#[test]
+fn gate002_protected_surface_deletion_and_addition_fail() {
+    let f = Fixture::new();
+    f.stage("quality-profile.yaml", &profile(LANES_OK, ""));
+    f.stage("mise.toml", MISE_TOML);
+    f.commit_all("base");
+    let base = f.head_sha();
+    f.stage(".github/workflows/ci.yml", "name: ci\non:\n  push:\n    branches: [main]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: echo hi\n");
+    f.commit_all("add ci workflow");
+    let v = f.violations_for(Some(&base), AgRuleId::AgGate002);
+    assert_eq!(v.len(), 1, "{v:?}");
+}
+
+#[test]
+fn gate002_all_protected_surface_kinds_fail() {
+    let f = Fixture::new();
+    f.commit_all("base");
+    let base = f.head_sha();
+    f.stage(".github/workflows/ci.yml", "name: ci\non:\n  push:\n    branches: [main]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: echo hi\n");
+    f.stage("quality-profile.yaml", &profile(LANES_OK, ""));
+    f.stage("REVIEW.md", "# Review instructions\n");
+    f.stage(".claude/settings.json", "{}\n");
+    // `.claude/settings.local.json` is in the machine's global gitignore on
+    // developer setups; force-add keeps the fixture environment-independent.
+    let p = f.root.join(".claude/settings.local.json");
+    fs::write(&p, "{}\n").unwrap();
+    git(&f.root, &["add", "-f", "--", ".claude/settings.local.json"]);
+    f.stage("CODEOWNERS", "* @owner\n");
+    f.commit_all("touch every gate surface");
+    let v = f.violations_for(Some(&base), AgRuleId::AgGate002);
+    assert_eq!(v.len(), 6, "{v:?}");
+}
+
+#[test]
+fn gate002_codeowners_canonical_locations_all_fail() {
+    // Git/GitHub recognize CODEOWNERS in the repo root, `.github/`, and
+    // `docs/`; all three are protected, anything else is not.
+    let f = Fixture::new();
+    f.commit_all("base");
+    let base = f.head_sha();
+    f.stage("docs/CODEOWNERS", "* @owner\n");
+    f.commit_all("add docs codeowners");
+    assert_eq!(f.violations_for(Some(&base), AgRuleId::AgGate002).len(), 1);
+    let f2 = Fixture::new();
+    f2.commit_all("base");
+    let base2 = f2.head_sha();
+    f2.stage(".github/CODEOWNERS", "* @owner\n");
+    f2.commit_all("add github codeowners");
+    assert_eq!(
+        f2.violations_for(Some(&base2), AgRuleId::AgGate002).len(),
+        1
+    );
+    let f3 = Fixture::new();
+    f3.commit_all("base");
+    let base3 = f3.head_sha();
+    f3.stage("src/CODEOWNERS", "* @owner\n");
+    f3.commit_all("add src codeowners");
+    assert!(
+        f3.violations_for(Some(&base3), AgRuleId::AgGate002)
+            .is_empty()
+    );
+}
+
+#[test]
+fn gate002_valid_waiver_suppresses_and_expired_does_not() {
+    let f = Fixture::new();
+    f.commit_all("base");
+    let base = f.head_sha();
+    f.stage("REVIEW.md", "# Review instructions\n");
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, VALID_WAIVER_GATE002),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    f.commit_all("modify review criteria with waiver");
+    let out = f.audit(Some(&base));
+    // AG-GATE-002 is suppressed; the waiver-suppressed run still flags the
+    // staged but unrelated things under their own rules only.
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgGate002),
+        "{:?}",
+        out.violations
+    );
+
+    let f2 = Fixture::new();
+    f2.commit_all("base");
+    let base2 = f2.head_sha();
+    f2.stage("REVIEW.md", "# Review instructions\n");
+    f2.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, EXPIRED_WAIVER_GATE002),
+    );
+    f2.stage("mise.toml", MISE_TOML);
+    f2.commit_all("modify review criteria with expired waiver");
+    let out2 = f2.audit(Some(&base2));
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgGate002)
+    );
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
+    );
+}
+
+#[test]
+fn gate002_without_base_reports_not_run_as_warning() {
+    let f = Fixture::new();
+    f.stage("REVIEW.md", "# Review instructions\n");
+    let out = f.audit(None);
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.rule_id == "AG-GATE-002" && !d.required)
+    );
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgGate002)
+    );
+}
+
+// ---- AG-WT-001 (issue #122) ----
+
+const VALID_WAIVER_WT001: &str = "  - rule_id: \"AG-WT-001\"\n    reason: sanctioned seed layout, tracked\n    issue: \"rebuildup/guard#122\"\n    expires: \"2027-03-31\"\n";
+const EXPIRED_WAIVER_WT001: &str = "  - rule_id: \"AG-WT-001\"\n    reason: sanctioned seed layout, tracked\n    issue: \"rebuildup/guard#122\"\n    expires: \"2026-12-17\"\n";
+
+#[test]
+fn wt001_env_and_key_entries_fail() {
+    let f = Fixture::new();
+    f.stage(".worktreeinclude", "target/\n.env\nkeys/id_rsa\n");
+    let v = f.violations_for(None, AgRuleId::AgWt001);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().any(|m| m.contains("`.env`")));
+    assert!(v.iter().any(|m| m.contains("id_rsa")));
+}
+
+#[test]
+fn wt001_broad_glob_entries_fail_but_target_seed_passes() {
+    let f = Fixture::new();
+    f.stage(
+        ".worktreeinclude",
+        "target/**\n**/.env.local\n*.pem\ndocs/*\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgWt001);
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert!(v.iter().any(|m| m.contains("broad unsafe glob")));
+}
+
+#[test]
+fn wt001_literal_target_seed_and_example_env_pass() {
+    let f = Fixture::new();
+    f.stage(
+        ".worktreeinclude",
+        "target/\n.env.example\nconfig/app.env.example\n",
+    );
+    assert!(f.violations_for(None, AgRuleId::AgWt001).is_empty());
+}
+
+#[test]
+fn wt001_rust_repo_with_tooling_but_no_entrypoints_fails() {
+    let f = Fixture::new();
+    f.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+    f.stage(".config/wt.toml", "[pre-start]\nsetup = \"echo\"\n");
+    f.stage("mise.toml", MISE_TOML);
+    let v = f.violations_for(None, AgRuleId::AgWt001);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().all(|m| m.contains("worktree:")));
+}
+
+#[test]
+fn wt001_rust_repo_with_entrypoints_passes() {
+    let f = Fixture::new();
+    f.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+    f.stage(".worktreeinclude", "target/\n");
+    f.stage(
+        "mise.toml",
+        &format!("{MISE_TOML}\n[tasks.\"worktree:setup\"]\nrun = \"bash scripts/worktree/setup.sh\"\n\n[tasks.\"worktree:teardown\"]\nrun = \"bash scripts/worktree/teardown.sh\"\n"),
+    );
+    assert!(f.violations_for(None, AgRuleId::AgWt001).is_empty());
+}
+
+#[test]
+fn wt001_shared_cargo_target_dir_fails() {
+    let f = Fixture::new();
+    f.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+    f.stage(".worktreeinclude", "target/\n");
+    f.stage(
+        "mise.toml",
+        &format!("{MISE_TOML}\n[tasks.\"worktree:setup\"]\nrun = \"true\"\n\n[tasks.\"worktree:teardown\"]\nrun = \"true\"\n"),
+    );
+    f.stage(
+        ".cargo/config.toml",
+        "[build]\ntarget-dir = \"/tmp/shared-rust-target\"\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgWt001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("shared across worktrees"), "{v:?}");
+}
+
+#[test]
+fn wt001_non_rust_repo_with_tooling_is_not_lifecycle_targeted() {
+    let f = Fixture::new();
+    f.stage(".config/wt.toml", "[pre-start]\nsetup = \"echo\"\n");
+    f.stage("package.json", "{\"name\": \"x\"}");
+    assert!(f.violations_for(None, AgRuleId::AgWt001).is_empty());
+}
+
+#[test]
+fn wt001_valid_waiver_suppresses_and_expired_does_not() {
+    let f = Fixture::new();
+    f.stage(".worktreeinclude", ".env\n");
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, VALID_WAIVER_WT001),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgWt001),
+        "{:?}",
+        out.violations
+    );
+
+    let f2 = Fixture::new();
+    f2.stage(".worktreeinclude", ".env\n");
+    f2.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, EXPIRED_WAIVER_WT001),
+    );
+    f2.stage("mise.toml", MISE_TOML);
+    let out2 = f2.audit(None);
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWt001)
+    );
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
+    );
 }

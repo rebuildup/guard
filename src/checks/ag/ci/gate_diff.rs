@@ -88,40 +88,11 @@ pub fn check(
 ) -> (Vec<AgViolation>, Vec<crate::checks::CheckDiagnostic>) {
     let mut violations = Vec::new();
     let mut diagnostics = Vec::new();
-    let resolved = git_out(
-        cwd,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{base}^{{commit}}"),
-        ],
-    );
-    let Ok(base_commit) = resolved.map(|s| s.trim().to_string()) else {
-        // An explicitly requested base must resolve (caller error); an
-        // environment-provided base that was not fetched only reports
-        // NOT_RUN, so CI runs never break on checkout scope.
-        diagnostics.push(crate::checks::CheckDiagnostic {
-            rule_id: AgRuleId::AgGate001.as_str().to_string(),
-            message: if strict {
-                format!("diff base `{base}` does not resolve to a commit")
-            } else {
-                format!("diff base `{base}` is not available; AG-GATE-001 diff scan NOT_RUN")
-            },
-            required: strict,
-        });
+    let Some(base_commit) =
+        super::resolve_base(cwd, base, strict, AgRuleId::AgGate001, &mut diagnostics)
+    else {
         return (violations, diagnostics);
     };
-    if git_out(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
-        // A repository without any commit has no base..HEAD diff to audit;
-        // nothing can have been weakened yet.
-        diagnostics.push(crate::checks::CheckDiagnostic {
-            rule_id: AgRuleId::AgGate001.as_str().to_string(),
-            message: "repository has no HEAD commit; AG-GATE-001 diff scan NOT_RUN".to_string(),
-            required: false,
-        });
-        return (violations, diagnostics);
-    }
     // Deleted gate-defining files.
     let name_status =
         git_out(cwd, &["diff", "--name-status", "-z", &base_commit, "HEAD"]).unwrap_or_default();
@@ -148,7 +119,7 @@ fn is_gate_defining(path: &str) -> bool {
 
 /// Parse `--name-status -z` output: NUL-separated `status`, `path` (and a
 /// second path for renames/copies).
-fn parse_name_status(raw: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_name_status(raw: &str) -> Vec<(String, String)> {
     let mut parts = raw.split('\0').filter(|p| !p.is_empty());
     let mut out = Vec::new();
     while let Some(status) = parts.next() {
@@ -248,7 +219,7 @@ fn audit_unified_diff(diff: &str, violations: &mut Vec<AgViolation>) {
     }
 }
 
-fn git_out(cwd: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git_out(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
