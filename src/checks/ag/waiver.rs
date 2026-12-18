@@ -8,6 +8,11 @@
 //! - `reason`: concrete technical justification (non-empty)
 //! - `issue`: tracking GitHub issue reference (`owner/repo#number`)
 //! - `expires`: ISO-8601 date (`YYYY-MM-DD`); expired dates fail closed
+//! - `files`: optional list of repo-relative POSIX paths scoping the
+//!   exemption. `AG-SOT-001` waivers are "for intentional fixture files"
+//!   (`guard-rules.md` registry), so an `AG-SOT-001` waiver MUST declare
+//!   `files`; its exemption applies only to findings on those paths and
+//!   never suppresses the rule for the rest of the repository.
 //!
 //! An expired waiver is itself a violation, and the exemption it declares
 //! does not apply.
@@ -115,6 +120,10 @@ pub struct Waiver {
     pub reason: String,
     pub issue: String,
     pub expires: IsoDate,
+    /// Repo-relative POSIX paths scoping the exemption. Empty means the
+    /// exemption is rule-wide (never the case for `AG-SOT-001`, whose
+    /// waivers are scoped to declared fixture files).
+    pub files: Vec<String>,
 }
 
 /// Load and validate every `waivers:` entry from a `quality-profile.yaml`
@@ -222,19 +231,74 @@ pub fn load_waivers(
                 }
             },
         };
+        let files = match parse_waiver_files(map, line, out) {
+            Ok(files) => files,
+            Err(()) => continue, // malformed scope: the entry suppresses nothing
+        };
+        let scoped_to_fixture_files = rule_id == Some(AgRuleId::AgSot001);
+        if scoped_to_fixture_files && files.is_empty() {
+            out.push_violation(waiver_violation(
+                line,
+                "waiver targets AG-SOT-001, whose exemptions are scoped to intentional fixture \
+                 files; declare the fixture paths in `files`",
+            ));
+        }
         if let (Some(rule_id), Some(expires)) = (rule_id, expires)
             && !reason.is_empty()
             && !issue.is_empty()
+            && !(scoped_to_fixture_files && files.is_empty())
         {
             valid.push(Waiver {
                 rule_id: Some(rule_id),
                 reason,
                 issue,
                 expires,
+                files,
             });
         }
     }
     valid
+}
+
+/// Parse the optional `files` scoping list of one waiver entry. `Err(())`
+/// marks a malformed declaration (an AG-WAIVER-001 violation is pushed): the
+/// entry suppresses nothing.
+fn parse_waiver_files(
+    map: &serde_yml::Mapping,
+    line: Option<u32>,
+    out: &mut super::AuditOutcome,
+) -> Result<Vec<String>, ()> {
+    const MALFORMED: &str = "waiver `files` must be a list of repo-relative POSIX paths";
+    let Some((_, value)) = map.iter().find(|(k, _)| k.as_str() == "files") else {
+        return Ok(Vec::new());
+    };
+    let Value::Sequence(seq) = value else {
+        out.push_violation(waiver_violation(line, MALFORMED));
+        return Err(());
+    };
+    let mut paths = Vec::with_capacity(seq.len());
+    for item in seq {
+        match item.as_str() {
+            Some(p) if is_waiver_file_scope(p) => paths.push(p.to_string()),
+            _ => {
+                out.push_violation(waiver_violation(line, MALFORMED));
+                return Err(());
+            }
+        }
+    }
+    if paths.is_empty() {
+        out.push_violation(waiver_violation(line, MALFORMED));
+        return Err(());
+    }
+    Ok(paths)
+}
+
+/// Whether one `files` entry is a well-formed repo-relative POSIX path scope.
+fn is_waiver_file_scope(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.split('/').any(|segment| segment == "..")
 }
 
 /// Read a top-level field of the profile document regardless of whether the
@@ -405,5 +469,65 @@ mod tests {
         let text = "lanes:\n  fast: x\nwaivers:\n  - rule_id: \"AG-CI-001\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n  - rule_id: \"AG-CI-003\"\n    reason: r\n    issue: \"o/r#2\"\n    expires: \"2027-01-01\"\n";
         let lines = waiver_entry_lines(text);
         assert_eq!(lines, vec![Some(4), Some(8)]);
+    }
+
+    #[test]
+    fn files_scope_is_parsed_when_well_formed() {
+        let profile = "waivers:\n  - rule_id: \"AG-SOT-001\"\n    reason: intentional broken-link fixture\n    issue: \"rebuildup/guard#121\"\n    expires: \"2027-03-31\"\n    files:\n      - \"tests/fixtures/broken-links.md\"\n";
+        let (violations, valid) = audit(profile);
+        assert!(violations.is_empty(), "{violations:?}");
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].files, vec!["tests/fixtures/broken-links.md"]);
+    }
+
+    #[test]
+    fn sot001_waiver_without_files_violates_and_suppresses_nothing() {
+        let profile = "waivers:\n  - rule_id: \"AG-SOT-001\"\n    reason: intentional broken-link fixture\n    issue: \"rebuildup/guard#121\"\n    expires: \"2027-03-31\"\n";
+        let (violations, valid) = audit(profile);
+        assert!(valid.is_empty());
+        assert_eq!(violations.len(), 1);
+        assert!(
+            violations[0].message.contains("AG-SOT-001"),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_files_scope_violates_fail_closed() {
+        let base = "    reason: r\n    issue: \"rebuildup/guard#1\"\n    expires: \"2027-01-01\"\n";
+        let cases = [
+            "waivers:\n  - rule_id: \"AG-SOT-001\"\n".to_string()
+                + base
+                + "    files: broken-links.md\n",
+            "waivers:\n  - rule_id: \"AG-SOT-001\"\n".to_string()
+                + base
+                + "    files:\n      - \"\"\n",
+            "waivers:\n  - rule_id: \"AG-SOT-001\"\n".to_string()
+                + base
+                + "    files:\n      - \"/absolute/path.md\"\n",
+            "waivers:\n  - rule_id: \"AG-SOT-001\"\n".to_string()
+                + base
+                + "    files:\n      - \"../outside.md\"\n",
+            "waivers:\n  - rule_id: \"AG-CI-001\"\n".to_string() + base + "    files: not-a-list\n",
+        ];
+        for profile in &cases {
+            let (violations, valid) = audit(profile);
+            assert!(valid.is_empty(), "{profile}: {valid:?}");
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| v.message.contains("`files` must be a list")),
+                "{profile}: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_files_scope_on_other_rules_stays_valid() {
+        let profile = "waivers:\n  - rule_id: \"AG-CI-001\"\n    reason: single crate, full suite under 15s\n    issue: \"rebuildup/guard#117\"\n    expires: \"2027-03-31\"\n    files:\n      - \".github/workflows/ci.yml\"\n";
+        let (violations, valid) = audit(profile);
+        assert!(violations.is_empty(), "{violations:?}");
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].files, vec![".github/workflows/ci.yml"]);
     }
 }

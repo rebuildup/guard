@@ -1804,7 +1804,7 @@ fn sot001_valid_waiver_suppresses_and_expired_does_not() {
         "quality-profile.yaml",
         &profile(
             LANES_OK,
-            "  - rule_id: \"AG-SOT-001\"\n    reason: intentional broken-link fixture\n    issue: \"rebuildup/guard#121\"\n    expires: \"2027-03-31\"\n",
+            "  - rule_id: \"AG-SOT-001\"\n    reason: intentional broken-link fixture\n    issue: \"rebuildup/guard#121\"\n    expires: \"2027-03-31\"\n    files:\n      - \"docs/guide.md\"\n",
         ),
     );
     f.stage("mise.toml", MISE_TOML);
@@ -1823,7 +1823,7 @@ fn sot001_valid_waiver_suppresses_and_expired_does_not() {
         "quality-profile.yaml",
         &profile(
             LANES_OK,
-            "  - rule_id: \"AG-SOT-001\"\n    reason: intentional broken-link fixture\n    issue: \"rebuildup/guard#121\"\n    expires: \"2026-12-17\"\n",
+            "  - rule_id: \"AG-SOT-001\"\n    reason: intentional broken-link fixture\n    issue: \"rebuildup/guard#121\"\n    expires: \"2026-12-17\"\n    files:\n      - \"docs/guide.md\"\n",
         ),
     );
     f2.stage("mise.toml", MISE_TOML);
@@ -1837,6 +1837,56 @@ fn sot001_valid_waiver_suppresses_and_expired_does_not() {
         out2.violations
             .iter()
             .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
+    );
+}
+
+#[test]
+fn sot001_waiver_is_scoped_to_declared_fixture_files() {
+    // The waiver declares one fixture file; broken links in OTHER files and
+    // retired tracker configs elsewhere stay reported.
+    let f = Fixture::new();
+    f.stage("docs/guide.md", "See [missing](missing.md).\n");
+    f.stage("docs/other.md", "See [gone](gone.md).\n");
+    f.stage("orca.yaml", "editor: orca\n");
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-SOT-001\"\n    reason: intentional broken-link fixture\n    issue: \"rebuildup/guard#121\"\n    expires: \"2027-03-31\"\n    files:\n      - \"docs/guide.md\"\n",
+        ),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    let sot = out
+        .violations
+        .iter()
+        .filter(|v| v.rule_id == AgRuleId::AgSot001)
+        .collect::<Vec<_>>();
+    assert_eq!(sot.len(), 2, "{0:?}", out.violations);
+    assert!(sot.iter().all(|v| v.file != "docs/guide.md"), "{sot:?}");
+
+    // Without `files`, the waiver itself is an AG-WAIVER-001 violation and
+    // suppresses nothing (fail closed).
+    let f2 = Fixture::new();
+    f2.stage("docs/guide.md", "See [missing](missing.md).\n");
+    f2.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-SOT-001\"\n    reason: intentional broken-link fixture\n    issue: \"rebuildup/guard#121\"\n    expires: \"2027-03-31\"\n",
+        ),
+    );
+    f2.stage("mise.toml", MISE_TOML);
+    let out2 = f2.audit(None);
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgSot001)
+    );
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("AG-SOT-001"))
     );
 }
 

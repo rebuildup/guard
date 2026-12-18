@@ -69,7 +69,7 @@ fn load_exceptions(snapshot: &IndexSnapshot, cwd: &Path) -> Result<Vec<MediaExce
     match read_index_text(snapshot, cwd, EXCEPTIONS_PATH) {
         // Absent from the index: the default policy (no exceptions).
         None => Ok(Vec::new()),
-        Some(Err(e)) => Err(e),
+        Some(Err(e)) => Err(e.to_string()),
         Some(Ok(text)) => parse_exceptions_text(&text),
     }
 }

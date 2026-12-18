@@ -483,11 +483,6 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
             Vec::new()
         }
     };
-    let waived: std::collections::BTreeSet<AgRuleId> = waivers
-        .iter()
-        .filter_map(|w| w.rule_id)
-        .filter(|r| r.waiver_eligible())
-        .collect();
 
     // AG-CI-002: repository declaration contract. The rule targets
     // `quality-profile.yaml`; a repository that has not adopted the
@@ -642,9 +637,27 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     }
 
     // Waiver suppression: only waiver-eligible rules with a fully valid
-    // waiver are exempt. AG-WAIVER-001 violations are never suppressed, and
-    // warning findings (never waiver-eligible) always stay in the report.
-    out.violations.retain(|v| !waived.contains(&v.rule_id));
+    // waiver are exempt, scoped to the waiver's declared `files` when it has
+    // one (AG-SOT-001 waivers are always file-scoped to intentional fixture
+    // files). AG-WAIVER-001 violations are never suppressed, and warning
+    // findings (never waiver-eligible) always stay in the report.
+    let mut waived: std::collections::BTreeMap<AgRuleId, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for w in &waivers {
+        if let Some(rule_id) = w.rule_id
+            && rule_id.waiver_eligible()
+        {
+            waived
+                .entry(rule_id)
+                .or_default()
+                .extend(w.files.iter().cloned());
+        }
+    }
+    out.violations.retain(|v| {
+        !waived
+            .get(&v.rule_id)
+            .is_some_and(|files| files.is_empty() || files.iter().any(|f| f == &v.file))
+    });
     out
 }
 
@@ -699,23 +712,57 @@ pub(crate) fn resolve_base(
     Some(commit)
 }
 
-/// Read a text file's staged content from the index. `None` when the path is
-/// not in the index; `Some(Err(..))` when the blob exists but is not UTF-8.
+/// Why a tracked path's staged content could not be read as text. The kinds
+/// are distinguished so callers can fail closed on unreadable tracked state
+/// (non-regular entries, unfetchable blobs) while skipping binary content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IndexTextError {
+    /// Tracked path is a symlink or gitlink, not a regular file: the staged
+    /// content guard audits cannot be read without following the link.
+    NonRegular,
+    /// The blob could not be fetched from the object store.
+    Fetch(String),
+    /// The blob was fetched but is not valid UTF-8 (binary content).
+    NotUtf8(String),
+}
+
+impl std::fmt::Display for IndexTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonRegular => write!(
+                f,
+                "tracked path is a symlink or gitlink, not a regular file"
+            ),
+            Self::Fetch(e) => write!(f, "{e}"),
+            Self::NotUtf8(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<IndexTextError> for String {
+    fn from(e: IndexTextError) -> String {
+        e.to_string()
+    }
+}
+
+/// Read a text file's staged content from the index. `None` only when the
+/// path is not in the index; `Some(Err(..))` for tracked state that cannot
+/// be read as text (non-regular entries, unfetchable blobs, non-UTF-8
+/// content) so callers can distinguish "not tracked" from "unreadable".
 pub(crate) fn read_index_text(
     snapshot: &IndexSnapshot,
     cwd: &Path,
     path: &str,
-) -> Option<Result<String, String>> {
-    let entry = snapshot
-        .entries
-        .iter()
-        .find(|e| e.path == path && !e.is_symlink() && !e.is_gitlink())?;
+) -> Option<Result<String, IndexTextError>> {
+    let entry = snapshot.entries.iter().find(|e| e.path == path)?;
+    if entry.is_symlink() || entry.is_gitlink() {
+        return Some(Err(IndexTextError::NonRegular));
+    }
     match crate::index::read_blob(cwd, &entry.oid) {
-        Ok(bytes) => Some(
-            String::from_utf8(bytes)
-                .map_err(|e| format!("{path}: staged content is not valid UTF-8: {e}")),
-        ),
-        Err(e) => Some(Err(e)),
+        Ok(bytes) => Some(String::from_utf8(bytes).map_err(|e| {
+            IndexTextError::NotUtf8(format!("{path}: staged content is not valid UTF-8: {e}"))
+        })),
+        Err(e) => Some(Err(IndexTextError::Fetch(e))),
     }
 }
 

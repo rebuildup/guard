@@ -27,7 +27,7 @@ pub fn load_profile(
     match read_index_text(snapshot, cwd, PROFILE_PATH) {
         None => Ok((PROFILE_PATH.to_string(), None)),
         Some(Ok(text)) => Ok((PROFILE_PATH.to_string(), Some(text))),
-        Some(Err(e)) => Err(e),
+        Some(Err(e)) => Err(e.to_string()),
     }
 }
 
