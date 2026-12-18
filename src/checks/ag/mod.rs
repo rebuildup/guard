@@ -24,8 +24,8 @@
 pub mod gate_diff;
 pub mod media;
 pub mod profile;
-pub mod secrets;
 pub mod scratch;
+pub mod secrets;
 pub mod waiver;
 pub mod workflow;
 
