@@ -2297,3 +2297,365 @@ fn wt001_valid_waiver_suppresses_and_expired_does_not() {
             .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
     );
 }
+
+// ---- AG-HARNESS-001 (issue #126) ----
+
+/// Reference-implementation-shaped Stop hook: failure log on stderr, short
+/// message on stdout, rejection via `exit 2`.
+const STOP_HOOK_OK: &str = "#!/usr/bin/env bash\nset -u\nif ! bash scripts/check.sh > log 2>&1; then\n  echo \"Checks failed\"\n  exit 2\nfi\nexit 0\n";
+
+/// Stop hook that lets the gate failure surface as `exit 1` (swallowed
+/// stop decision).
+const STOP_HOOK_EXIT_1: &str = "#!/usr/bin/env bash\nset -u\nif ! bash scripts/check.sh; then\n  echo \"Checks failed\"\n  exit 1\nfi\nexit 0\n";
+
+/// Stop hook that rejects via `exit 2` but never writes stdout.
+const STOP_HOOK_SILENT: &str = "#!/usr/bin/env bash\nset -u\nif ! bash scripts/check.sh > log 2>&1; then\n  exit 2\nfi\nexit 0\n";
+
+const STOP_SETTINGS: &str = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"bash","args":["${CLAUDE_PROJECT_DIR}/.claude/hooks/on-stop.sh"]}]}]}}"#;
+
+const PRETOOLUSE_SETTINGS: &str = r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"node","args":[".claude/hooks/guard.mts"]}]}]}}"#;
+
+const SUPERVISOR_SETTINGS_OK: &str = r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"node","args":["templates/supervisor-boundary/guard.mts"]}]}]},"permissions":{"deny":["Bash","PowerShell","Write","Edit","MultiEdit","NotebookEdit","Agent","Task"]}}"#;
+
+const SUPERVISOR_SETTINGS_MISSING_DENY: &str = r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"node","args":["templates/supervisor-boundary/guard.mts"]}]}]}}"#;
+
+const SUPERVISOR_SETTINGS_WEAKENED: &str = r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"node","args":["templates/supervisor-boundary/guard.mts"]}]}]},"permissions":{"allow":["Edit","Write","Bash","PowerShell"]}}"#;
+
+const VALID_WAIVER_HARNESS001: &str = "  - rule_id: \"AG-HARNESS-001\"\n    reason: legacy hook migration in progress\n    issue: \"rebuildup/guard#126\"\n    expires: \"2027-03-31\"\n";
+const EXPIRED_WAIVER_HARNESS001: &str = "  - rule_id: \"AG-HARNESS-001\"\n    reason: legacy hook migration in progress\n    issue: \"rebuildup/guard#126\"\n    expires: \"2026-12-17\"\n";
+
+#[test]
+fn harness001_repo_without_claude_files_does_not_fire() {
+    let f = Fixture::new();
+    f.stage("src/main.rs", "fn main() {}\n");
+    assert!(f.violations_for(None, AgRuleId::AgHarness001).is_empty());
+}
+
+#[test]
+fn harness001_stop_hook_with_exit_1_fails() {
+    let f = Fixture::new();
+    f.stage(".claude/hooks/on-stop.sh", STOP_HOOK_EXIT_1);
+    f.stage(".claude/settings.json", STOP_SETTINGS);
+    let v = f.violations_of(AgRuleId::AgHarness001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("exit 1"), "{v:?}");
+    assert_eq!(v[0].line, Some(5));
+    assert!(v[0].required());
+}
+
+#[test]
+fn harness001_reference_style_stop_hook_passes() {
+    let f = Fixture::new();
+    f.stage(".claude/hooks/on-stop.sh", STOP_HOOK_OK);
+    f.stage(".claude/settings.json", STOP_SETTINGS);
+    assert!(f.violations_for(None, AgRuleId::AgHarness001).is_empty());
+}
+
+#[test]
+fn harness001_silent_rejection_path_fails() {
+    let f = Fixture::new();
+    f.stage(".claude/hooks/on-stop.sh", STOP_HOOK_SILENT);
+    f.stage(".claude/settings.json", STOP_SETTINGS);
+    let v = f.violations_of(AgRuleId::AgHarness001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("stdout"), "{v:?}");
+}
+
+#[test]
+fn harness001_hook_script_without_settings_is_treated_as_stop_gate() {
+    let f = Fixture::new();
+    f.stage(".claude/hooks/on-stop.sh", STOP_HOOK_EXIT_1);
+    assert_eq!(f.violations_for(None, AgRuleId::AgHarness001).len(), 1);
+}
+
+#[test]
+fn harness001_pretooluse_only_wiring_excludes_unrelated_hook_scripts() {
+    let f = Fixture::new();
+    f.stage(".claude/hooks/guard.mts", STOP_HOOK_EXIT_1);
+    f.stage(".claude/settings.json", PRETOOLUSE_SETTINGS);
+    assert!(f.violations_for(None, AgRuleId::AgHarness001).is_empty());
+}
+
+#[test]
+fn harness001_supervisor_settings_missing_deny_fails() {
+    let f = Fixture::new();
+    f.stage(".claude/settings.json", SUPERVISOR_SETTINGS_MISSING_DENY);
+    let v = f.violations_of(AgRuleId::AgHarness001);
+    assert_eq!(v.len(), 4, "{v:?}");
+    assert!(
+        v.iter()
+            .all(|x| x.message.contains("lack a permissions.deny rule"))
+    );
+    for tool in ["`Bash`", "`PowerShell`", "`Write`", "`Edit`"] {
+        assert!(v.iter().any(|x| x.message.contains(tool)), "{v:?}");
+    }
+}
+
+#[test]
+fn harness001_supervisor_settings_weakened_by_allow_fails() {
+    let f = Fixture::new();
+    f.stage(".claude/settings.json", SUPERVISOR_SETTINGS_WEAKENED);
+    let v = f.violations_of(AgRuleId::AgHarness001);
+    assert_eq!(v.len(), 4, "{v:?}");
+    assert!(
+        v.iter()
+            .all(|x| x.message.contains("via permissions.allow"))
+    );
+}
+
+#[test]
+fn harness001_supervisor_settings_with_full_deny_passes() {
+    let f = Fixture::new();
+    f.stage(".claude/settings.json", SUPERVISOR_SETTINGS_OK);
+    assert!(f.violations_for(None, AgRuleId::AgHarness001).is_empty());
+}
+
+#[test]
+fn harness001_worker_settings_without_supervisor_marker_passes() {
+    let f = Fixture::new();
+    f.stage(
+        ".claude/settings.json",
+        r#"{"permissions":{"deny":["Edit(/.claude/hooks/**)"]}}"#,
+    );
+    assert!(f.violations_for(None, AgRuleId::AgHarness001).is_empty());
+}
+
+#[test]
+fn harness001_invalid_settings_json_fails_closed_with_diagnostic() {
+    let f = Fixture::new();
+    f.stage(".claude/hooks/on-stop.sh", STOP_HOOK_OK);
+    f.stage(".claude/settings.json", "{ not json");
+    let out = f.audit(None);
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.rule_id == "AG-HARNESS-001" && d.required),
+        "{:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn harness001_valid_waiver_suppresses_and_expired_does_not() {
+    let f = Fixture::new();
+    f.stage(".claude/hooks/on-stop.sh", STOP_HOOK_EXIT_1);
+    f.stage(".claude/settings.json", STOP_SETTINGS);
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, VALID_WAIVER_HARNESS001),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgHarness001),
+        "{:?}",
+        out.violations
+    );
+
+    let f2 = Fixture::new();
+    f2.stage(".claude/hooks/on-stop.sh", STOP_HOOK_EXIT_1);
+    f2.stage(".claude/settings.json", STOP_SETTINGS);
+    f2.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, EXPIRED_WAIVER_HARNESS001),
+    );
+    f2.stage("mise.toml", MISE_TOML);
+    let out2 = f2.audit(None);
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgHarness001)
+    );
+    assert!(
+        out2.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
+    );
+}
+
+#[test]
+fn binary_check_reports_harness001_violation_with_error_severity() {
+    let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage(".claude/hooks/on-stop.sh", STOP_HOOK_EXIT_1);
+    f.stage(".claude/settings.json", STOP_SETTINGS);
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must exit non-zero");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-HARNESS-001"
+            && v["severity"] == "error"
+            && v["file"] == ".claude/hooks/on-stop.sh"
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("harness-enforcement")),
+        "{parsed}"
+    );
+}
+
+// ---- AG-EXEC-001 (issue #126) ----
+
+// Fixture literals are assembled from fragments so this test source itself
+// contains no contiguous AG-EXEC-001 trigger (tests/ is in the hint scan
+// scope, and warning rules are not waiver-eligible).
+const FIX_HERDR_NO_TIMEOUT: &str = concat!("herdr agent prom", "pt worker \"run checks\" --wait\n");
+const FIX_HERDR_TIMEOUT_OK: &str =
+    "herdr agent prompt worker \"run checks\" --wait --timeout 120000\n";
+const FIX_UNBOUNDED_LOOP: &str = concat!("while", " true; do\n  sleep 5\ndone\n");
+const FIX_BOUNDED_LOOP: &str =
+    "while true; do\n  sleep 5\n  curl -sf http://localhost:8080/health && break\ndone\n";
+const FIX_GUI_TAKEOVER: &str = concat!(
+    "osascript -e 'tell application \"Terminal\" to acti",
+    "vate'\nxdoto",
+    "ol key ctrl+l\nimport pyauto",
+    "gui\n"
+);
+
+#[test]
+fn exec001_herdr_prompt_without_timeout_hints() {
+    let f = Fixture::new();
+    f.stage("scripts/wait-for-worker.sh", FIX_HERDR_NO_TIMEOUT);
+    let v = f.violations_of(AgRuleId::AgExec001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("--timeout"), "{v:?}");
+    assert_eq!(v[0].line, Some(1));
+    // Advisory hint: warning severity, never required.
+    assert_eq!(v[0].severity.as_str(), "warning");
+    assert!(!v[0].required());
+}
+
+#[test]
+fn exec001_herdr_prompt_with_timeout_passes() {
+    let f = Fixture::new();
+    f.stage("scripts/wait-for-worker.sh", FIX_HERDR_TIMEOUT_OK);
+    assert!(f.violations_for(None, AgRuleId::AgExec001).is_empty());
+}
+
+#[test]
+fn exec001_unbounded_loop_hints_and_bounded_loop_passes() {
+    let f = Fixture::new();
+    f.stage("scripts/poll.sh", FIX_UNBOUNDED_LOOP);
+    let v = f.violations_of(AgRuleId::AgExec001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("unbounded wait loop"), "{v:?}");
+    assert_eq!(v[0].line, Some(1));
+
+    let f2 = Fixture::new();
+    f2.stage("scripts/poll.sh", FIX_BOUNDED_LOOP);
+    assert!(f2.violations_for(None, AgRuleId::AgExec001).is_empty());
+}
+
+#[test]
+fn exec001_unbounded_python_loop_hints() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/e2e/wait_ui.py",
+        concat!("while", " True:\n    time.sleep(1)\n"),
+    );
+    let v = f.violations_of(AgRuleId::AgExec001);
+    assert_eq!(v.len(), 1, "{v:?}");
+}
+
+#[test]
+fn exec001_gui_takeover_apis_hint() {
+    let f = Fixture::new();
+    f.stage("scripts/ui-check.sh", FIX_GUI_TAKEOVER);
+    let v = f.violations_of(AgRuleId::AgExec001);
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert!(v.iter().all(|x| x.message.contains("GUI takeover")));
+    let lines: Vec<u32> = v.iter().filter_map(|x| x.line).collect();
+    assert_eq!(lines, vec![1, 2, 3]);
+    assert!(v.iter().all(|x| !x.required()));
+}
+
+#[test]
+fn exec001_waiver_declaration_violates() {
+    // Warning rules are never waiver-eligible (registry: N/A).
+    let f = Fixture::new();
+    f.stage("scripts/wait-for-worker.sh", FIX_HERDR_NO_TIMEOUT);
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-EXEC-001\"\n    reason: hint only\n    issue: \"rebuildup/guard#126\"\n    expires: \"2027-03-31\"\n",
+        ),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001
+                && v.message.contains("does not allow waivers")),
+        "{:?}",
+        out.violations
+    );
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgExec001),
+        "the hint itself must still be reported"
+    );
+}
+
+#[test]
+fn binary_check_reports_exec001_as_warning_and_keeps_exit_zero() {
+    let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage("scripts/wait-for-worker.sh", FIX_HERDR_NO_TIMEOUT);
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "advisory hints keep exit code 0");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-EXEC-001"
+            && v["severity"] == "warning"
+            && v["file"] == "scripts/wait-for-worker.sh"
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("debug-execution")),
+        "{parsed}"
+    );
+
+    // `--all` escalates advisory findings back to failures.
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache", "--all"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "--all must escalate warnings");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert!(
+        parsed["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["rule_id"] == "AG-EXEC-001" && v["severity"] == "error"),
+        "--all escalates the warning to an error in the structured output"
+    );
+}
