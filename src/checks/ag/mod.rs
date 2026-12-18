@@ -32,6 +32,7 @@ pub mod ci;
 pub mod docs;
 pub mod quality;
 pub mod repo;
+pub mod supervisor;
 pub mod waiver;
 
 // Flat-path re-exports: every check module keeps its historical
@@ -44,6 +45,7 @@ pub use quality::{dep_pinning, gate_false_green, sec_hints, test_smells};
 pub use repo::{
     gate_surface, media, portability, python, scratch, secrets, skill_lock, sot, worktree_hygiene,
 };
+pub use supervisor::{exec_hints, harness};
 
 use crate::checks::CheckDiagnostic;
 use crate::index::IndexSnapshot;
@@ -491,6 +493,19 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
 
     // AG-SEC-003: high-risk code pattern security hints (warnings only).
     for v in sec_hints::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
+    // AG-HARNESS-001: Stop-hook exit 2 contract and Supervisor deny-rule
+    // integrity in `.claude/`. Error rule, waiver-eligible.
+    for v in supervisor::harness::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
+    // AG-EXEC-001: unbounded waits and foreground GUI takeover hints in
+    // scripts, tests, and automation configs. Warning (hint) rule; the
+    // violations keep exit code 0 unless `--all` escalates them.
+    for v in exec_hints::check(input.snapshot, cwd) {
         out.push_violation(v);
     }
 
