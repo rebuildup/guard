@@ -2182,6 +2182,11 @@ fn cache_directory_local_rule_observes_root_level_sibling_removal() {
 #[test]
 fn external_check_fallback_scratch_is_not_cached_under_predicted_ambient() {
     let f = Fixture::new();
+    // The always-on AG audit requires a compliant root `.gitignore`: the
+    // `.tmp/` line for AG-TMP-001 (issue #119) and the `.env` line for
+    // AG-SEC-001 (issue #120). This test asserts run success, so stay
+    // compliant with both.
+    f.stage(".gitignore", ".tmp/\n.env\n");
     f.stage("src/a.ts", "x");
     let reg = registry_json(r#"{"id":"noop","argv":["git","--version"],"outputs":[]}"#);
     f.stage(".guard/commands.json", &reg);
@@ -2275,7 +2280,8 @@ fn external_check_fallback_scratch_is_not_cached_under_predicted_ambient() {
     let r1 = run(&gsd_file);
     assert!(
         r1.status.success(),
-        "run1 failed: {}",
+        "run1 failed: {} {}",
+        String::from_utf8_lossy(&r1.stdout),
         String::from_utf8_lossy(&r1.stderr)
     );
 

@@ -55,6 +55,7 @@ pub fn run(
                     suggestion: Some(format!(
                         "rename `{child_name}` so it does not repeat the `{parent}` token"
                     )),
+                    ..Default::default()
                 });
             }
         }

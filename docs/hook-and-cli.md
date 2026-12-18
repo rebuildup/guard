@@ -6,7 +6,7 @@
 
 ```
 guard setup [--uninstall]   # global git hook shims の導入/撤去
-guard check [--rules <dir>...] [--root <path>] [--no-cache] [--all] [--emit-baseline <path>]
+guard check [--rules <dir>...] [--root <path>] [--no-cache] [--all] [--emit-baseline <path>] [--base <ref>] [--format text|json]
 guard status                # 設定・catalog・cache の状態表示
 guard doctor                # hook/規約/tool/cache の診断
 ```
@@ -16,6 +16,15 @@ guard doctor                # hook/規約/tool/cache の診断
 - `--all` は advisory (`required: false`) 規約の違反・診断を failure に昇格する。通常の `check` では warning として報告され exit code に影響しない (rule-file-contract の `required` 契約)。
 - `--no-cache` は conformance cache (ADR-0001 の derived cache) を使わず全件評価する。
 - `--emit-baseline <path>` は今回観測した全 external finding (baseline 抑制分を含む) を `.guard/baseline.json` 形式で書き出す。cache を使わず全件評価するため、採用時の負債固定と負債解消後の台帳縮小の両方に使う。書き出し先を commit すれば次回以降その finding は accepted debt として報告されなくなる (ADR-0008)。
+- `--base <ref>` は `AG-GATE-001` の差分監査 (`base..HEAD`) の基底を指定する。未指定時は CI 環境変数 `GITHUB_BASE_REF` へフォールバックし、どちらもなければ AG-GATE-001 は NOT_RUN (warning) になる。基底が解決できない場合は required diagnostic で fail-closed する。
+- `--format json` は機械可読な最小レポートを出力する。各 finding は構造化契約 (`guard-rules.md`) に従い、`rule_id` / `severity` (`error` | `warning`) / `file` (repo-relative POSIX) / `line` (1-based、ファイル単位のとき `null`) / `message` / `remediation_ref` を持つ。既定の `--format text` は人間可読行形式で、行番号が確定できる finding は `path:line` を表示し、AG-* 違反には `remediation:` 行を付ける。
+
+### AG-* 規則の常時監査
+
+`check` は rule catalog に加え、`aude-skills` の AG-* 規則 (`AG-CI-001`, `AG-CI-002`, `AG-CI-003`, `AG-GATE-001`, `AG-WAIVER-001`) を常に実行する。AG-* 規則は規約 file では宣言されない — 違反条件と waiver 可否の正本は `aude-skills` 側の `guard-rules.md` であり、採用 repository が緩和・変更できるものではないためである。実装対応表は [rule-catalog.md](rule-catalog.md) を参照する。
+
+- Waiver は対象 repository の `quality-profile.yaml` の `waivers:` で宣言する。`rule_id` / `reason` / `issue` (`owner/repo#number`) / `expires` (`YYYY-MM-DD`) の必須項目が揃った宣言だけが受理され、期限切れ・記載不備・Waiver 不可ルールへの適用は `AG-WAIVER-001` の違反として fail-closed になる。期限切れの Waiver は免除として効力を持たない。
+- workflow / profile / waiver 設定が読めない・解釈できない場合も黙って pass にはならず、required diagnostic で失敗する。
 
 ### `.guard/baseline.json` (accepted-debt 台帳)
 
@@ -23,9 +32,9 @@ external adapter (oxlint / biome / knip / ast-grep / clippy / command) の findi
 
 ### clippy の cargo target cache
 
-`cargo clippy` を実行する external check は、index を run ごとの一時 directory へ materialize するため path が毎回変わる。依存 artifact を `CARGO_TARGET_DIR` なしで置くと registry 依存を毎回再 compile し、大きい workspace では tool timeout を超える (issue #59)。そのため clippy には worktree ごとに安定した target dir を `CARGO_TARGET_DIR` として渡す。
+`cargo clippy` を実行する external check は、index を run ごとの一時 directory へ materialize するため path が毎回変わる。依存 artifact を `CARGO_TARGET_DIR` なしで置くと registry 依存を毎回再 compile し、大きい workspace では tool timeout を超える (issue #59)。そのため clippy には repository ごとに安定した target dir を `CARGO_TARGET_DIR` として渡す。
 
-解決順は `GUARD_CLIPPY_TARGET_DIR` 環境変数 → `<git-dir>/guard/clippy-target` である。worktree 自身の git dir 配下に置くため機械ローカル・worktree ごとに分離され、commit 対象にはならない。worktree の `target/` は使わない — check artifact と利用者自身の build 出力を混ぜないためである。cache は pure cache であり、toolchain・manifest 変更は cargo の fingerprint が dir 内で rebuild を起こし、directory ごと削除しても安全である。
+解決順は `GUARD_CLIPPY_TARGET_DIR` 環境変数 → `<common-git-dir>/guard/clippy-target` である。common git dir は linked worktree を含む全 worktree が共有する main worktree の `.git` であり、cache は repository 単位で1つに集約される (issue #115)。機械ローカルであり commit 対象にはならない。cargo は target dir の lock で同時 build を直列化し、artifact を rustc version・features・dependency identity で fingerprint するため、worktree 間で共有しても衝突しない。path scoped workspace member は各 worktree で rebuild されるが、checkout された code が異なる以上それが正しい動作である。worktree の `target/` は使わない — check artifact と利用者自身の build 出力を混ぜないためである。cache は pure cache であり、toolchain・manifest 変更は cargo の fingerprint が dir 内で rebuild を起こし、directory ごと削除しても安全である。
 
 `check` は完了後にローカル運用記録を1件書く。macOS は `~/Library/Logs/guard/invocations/`、Linux/WSL は `$XDG_STATE_HOME/guard/invocations/`（未設定なら `~/.local/state/guard/invocations/`）、Windows は `%LOCALAPPDATA%/guard/logs/invocations/` を使う。各 `.json` は時刻、machine/repository/worktree、`allow` / `deny` / `diagnostic`、rule ID、index 内の相対 path、binary SHA-256、catalog SHA-256、version、CLI/hook の起動元を含む。source content、checker output、environment dump、network送信は含まない。最大512件を保持し、各 record は64 KiB以下とする。記録失敗は判定を変えず、stderrへ warning を出す。
 

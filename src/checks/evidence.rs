@@ -66,6 +66,7 @@ pub fn run(config: &EvidenceConfig, ctx: &RuleContext, snapshot: &IndexSnapshot)
                     "add a `{}` evidence file next to the artifact or remove the artifact",
                     config.evidence
                 )),
+                ..Default::default()
             });
         }
     }
