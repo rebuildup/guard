@@ -34,6 +34,8 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 | `AG-CI-003` | `.github/workflows/*.yml` | PR トリガー workflow に `concurrency` + `cancel-in-progress: true` がない | 可 (issue + 期限) | 同上 |
 | `AG-GATE-001` | diff (`base..HEAD`) / 設定 / test | 必須チェック削除、CI 対象からの無根拠な除外 (`paths-ignore` 等)、根拠コメントのない test `skip` / lint 無効化 directive の新規追加 | 不可（項目ごとの根拠コメントのみ） | [gate-honesty.md](https://github.com/rebuildup/aude-skills/blob/main/skills/quality-gate/references/gate-honesty.md) |
 | `AG-PY-001` | diff (`A`/`C`/`R` ファイル) | 新規追加・コピー・非 Python → Python リネームされた `.py` / `.pyw` / `.pyi` ファイル、または Python shebang (`python*` / `pypy*`) を持つ新規ファイルで、Accepted な project-local ADR に裏付けられた有効な `.config/python-exceptions.json` エントリがない | 不可（`.config/python-exceptions.json` + Accepted ADR のみ） | [python-guard.md](https://github.com/rebuildup/aude-skills/blob/main/skills/quality-gate/references/python-guard.md), [ADR-0001](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0001.md) §11 |
+| `AG-MEDIA-001` | 追跡対象リポジトリファイル | `.config/media-exceptions.json` に理由つきで明示許可されていない `.png` / `.bmp` / `.tif` / `.tiff` / `.gif` のコミット（既定の恒久形式: `.webp` / `.svg` / `.avif` / `.mp4` / `.webm`） | 不可（`.config/media-exceptions.json` の path / prefix + reason を使用） | [evidence-and-media-lifecycle.md](https://github.com/rebuildup/aude-skills/blob/main/skills/quality-gate/references/evidence-and-media-lifecycle.md) |
+| `AG-TMP-001` | 追跡対象ファイルと `.gitignore` | `.tmp/**`、ルート直下のアドホック一時ディレクトリ (`evidence/` / `verification/` / `logs/` / `smoke/` / `eval/` / `captures/`)、日付付き plan/sprint メモのコミット。またはルート `.gitignore` に `.tmp/` がない | 可 (issue + 期限) | [temporary-artifacts.md](https://github.com/rebuildup/aude-skills/blob/main/skills/onboarding/references/temporary-artifacts.md) |
 | `AG-WAIVER-001` | `waivers` 宣言 | `rule_id` / `reason` / `issue` / `expires` の欠落、不正・期限切れの `expires`、Waiver 不可ルールへの適用 | 不可 | [ADR-0038](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0038.md) |
 
 ### 実装上の適用条件
@@ -43,6 +45,9 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 - `AG-GATE-001` は `--base <ref>`（未指定時は `GITHUB_BASE_REF`）で diff を計算できるときだけ評価する。基底を解決できない・指定がない場合は NOT_RUN を warning として報告する。基底解決失敗は fail-closed である。
 - `AG-PY-001` は staged index diff (`git diff --raw --cached`、HEAD..index) を常時評価し、base ref が解決するときは committed diff (`base...HEAD`、merge-base 基準) も併せて評価する。Git エラー・不正な diff レコードは fail-closed で、base がない場合の committed scan は NOT_RUN を warning として報告する。例外は index 上の `.config/python-exceptions.json` だけで、参照 ADR は `docs/adr/*.md` または `adr/*.md` 配下の実在する通常ファイル（symlink 不可）で `Status: Accepted` / `Approved` / `承認済み` 等を持つこと。マニフェストの形式不正・必須項目欠落・`..` を含むパス・未承認 ADR はいずれも違反で、quality-profile.yaml の `waivers:` では抑制できない。
 - 未読・不正な workflow / profile / waiver 設定は黙って無視されず、required diagnostic として run を失敗させる。
+- `AG-MEDIA-001` は `.config/media-exceptions.json` を正規ゲート実装 (`check-media-assets.mts`) と同じ意味論で検証する。`.png` / `.bmp` / `.tif` / `.tiff` / `.gif` が既定拒否で、例外は `path`（完全一致）または `prefix`（前方一致）と空でない `reason` を持つエントリでのみ有効。設定が正規ローダーが拒否する形（JSON でない、`reason` 欠落など）の場合は例外を一切適用せず、required diagnostic で run を失敗させる。サイズ上限 (`maxImageBytes` / `maxVideoBytes`) は検証するが、本 issue では強制しない。
+- `AG-TMP-001` の「日付付き plan/sprint メモ」は、正本がファイル名パターンを定めないため、ルート直下のファイルのうちベース名に `plan` / `sprint` を含み、暦日付 (`YYYY-MM-DD` / `YYYYMMDD` / `YYYY-MM`) またはスプリント週 (`YYYY-Www` / `YYYYww`) を持つものと解釈する。日付のないメモと、正規ディレクトリ配下の日付付きファイル (durable 昇格) は対象外。ルート `.gitignore` は `.tmp/` / `.tmp` / `.tmp/**`（先頭の `/` によるルート固定も等価として受理）のいずれかの行で `.tmp/` を無視していなければならない。
+- 未読・不正な workflow / profile / waiver / media-exception / `.gitignore` 設定は黙って無視されず、required diagnostic として run を失敗させる。
 
 ## engine 判定の根拠
 

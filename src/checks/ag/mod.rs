@@ -22,8 +22,10 @@
 //! `quality-profile.yaml` `waivers:` list (AG-WAIVER-001).
 
 pub mod gate_diff;
+pub mod media;
 pub mod profile;
 pub mod python;
+pub mod scratch;
 pub mod waiver;
 pub mod workflow;
 
@@ -41,6 +43,8 @@ pub enum AgRuleId {
     AgCi003,
     AgGate001,
     AgPy001,
+    AgMedia001,
+    AgTmp001,
     AgWaiver001,
 }
 
@@ -52,6 +56,8 @@ impl AgRuleId {
             Self::AgCi003 => "AG-CI-003",
             Self::AgGate001 => "AG-GATE-001",
             Self::AgPy001 => "AG-PY-001",
+            Self::AgMedia001 => "AG-MEDIA-001",
+            Self::AgTmp001 => "AG-TMP-001",
             Self::AgWaiver001 => "AG-WAIVER-001",
         }
     }
@@ -64,6 +70,8 @@ impl AgRuleId {
             "AG-CI-003" => Self::AgCi003,
             "AG-GATE-001" => Self::AgGate001,
             "AG-PY-001" => Self::AgPy001,
+            "AG-MEDIA-001" => Self::AgMedia001,
+            "AG-TMP-001" => Self::AgTmp001,
             "AG-WAIVER-001" => Self::AgWaiver001,
             _ => return None,
         })
@@ -79,8 +87,14 @@ impl AgRuleId {
     /// the only accepted exemption is an entry in
     /// `.config/python-exceptions.json` backed by an Accepted project-local
     /// ADR, which the check itself validates fail-closed.
+    /// `AG-CI-001`, `AG-CI-003` and `AG-TMP-001` allow issue+expiry waivers.
+    /// `AG-CI-002` and `AG-WAIVER-001` never allow waivers, `AG-GATE-001`
+    /// does not allow a repo-level (per-rule) waiver — only per-item
+    /// justification comments, which the check itself evaluates — and
+    /// `AG-MEDIA-001` uses `.config/media-exceptions.json` with
+    /// justification instead of waivers.
     pub fn waiver_eligible(self) -> bool {
-        matches!(self, Self::AgCi001 | Self::AgCi003)
+        matches!(self, Self::AgCi001 | Self::AgCi003 | Self::AgTmp001)
     }
 
     /// Canonical pointer into `aude-skills` for the structured output
@@ -92,6 +106,10 @@ impl AgRuleId {
             }
             Self::AgGate001 => "aude-skills/skills/quality-gate/references/gate-honesty.md",
             Self::AgPy001 => "aude-skills/skills/quality-gate/references/python-guard.md",
+            Self::AgMedia001 => {
+                "aude-skills/skills/quality-gate/references/evidence-and-media-lifecycle.md"
+            }
+            Self::AgTmp001 => "aude-skills/skills/onboarding/references/temporary-artifacts.md",
             Self::AgWaiver001 => "aude-skills/docs/adr/ADR-0038.md",
         }
     }
@@ -265,6 +283,17 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
         out.diagnostics.extend(ds);
     }
 
+    // AG-MEDIA-001: durable media asset format contract.
+    for v in media::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
+    // AG-TMP-001: temporary evidence and `.tmp/` placement contract,
+    // including the `.gitignore` alignment (FR-3).
+    for v in scratch::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
     // Waiver suppression: only waiver-eligible rules with a fully valid
     // waiver are exempt. AG-WAIVER-001 violations are never suppressed.
     out.violations.retain(|v| !waived.contains(&v.rule_id));
@@ -328,6 +357,8 @@ mod tests {
         assert!(AgRuleId::AgCi003.waiver_eligible());
         assert!(!AgRuleId::AgGate001.waiver_eligible());
         assert!(!AgRuleId::AgPy001.waiver_eligible());
+        assert!(!AgRuleId::AgMedia001.waiver_eligible());
+        assert!(AgRuleId::AgTmp001.waiver_eligible());
         assert!(!AgRuleId::AgWaiver001.waiver_eligible());
     }
 }
