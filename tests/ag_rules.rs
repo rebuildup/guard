@@ -51,10 +51,17 @@ impl Fixture {
 
     /// Run the AG audit over the staged index with an optional diff base.
     fn audit(&self, base: Option<&str>) -> ag::AuditOutcome {
+        self.audit_with(base, true)
+    }
+
+    /// Run the AG audit with a caller-controlled strictness for the diff
+    /// base (explicit `--base` is strict; `GITHUB_BASE_REF` is not).
+    fn audit_with(&self, base: Option<&str>, base_strict: bool) -> ag::AuditOutcome {
         let snapshot = self.snapshot();
         let input = AuditInput {
             snapshot: &snapshot,
             base,
+            base_strict,
             today: today(),
         };
         ag::run_audit(&input)
@@ -496,6 +503,18 @@ fn gate001_unresolvable_base_fails_closed() {
         out.diagnostics
             .iter()
             .any(|d| d.rule_id == "AG-GATE-001" && d.required)
+    );
+}
+
+#[test]
+fn gate001_env_base_that_is_not_fetched_reports_not_run() {
+    let f = Fixture::new();
+    let out = f.audit_with(Some("no-such-ref"), false);
+    assert!(out.violations.is_empty());
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.rule_id == "AG-GATE-001" && !d.required)
     );
 }
 

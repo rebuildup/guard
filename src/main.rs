@@ -348,6 +348,7 @@ fn run_check_inner(
     let audit_input = checks::ag::AuditInput {
         snapshot: &snapshot,
         base: ag_base.as_deref(),
+        base_strict: base.is_some(),
         today: checks::ag::waiver::IsoDate::today(),
     };
     let audit = checks::ag::run_audit(&audit_input);

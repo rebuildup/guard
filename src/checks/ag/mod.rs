@@ -142,6 +142,11 @@ pub struct AuditInput<'a> {
     /// determinable: AG-GATE-001 reports NOT_RUN as a warning diagnostic
     /// instead of a silent pass.
     pub base: Option<&'a str>,
+    /// Whether `base` was requested explicitly (`--base`). An explicitly
+    /// requested base that does not resolve fails closed; an environment-
+    /// provided base (`GITHUB_BASE_REF`) that is not fetched only reports
+    /// NOT_RUN, so CI runs never break on checkout scope.
+    pub base_strict: bool,
     /// Current date for waiver expiry evaluation.
     pub today: waiver::IsoDate,
 }
@@ -230,7 +235,7 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     // AG-GATE-001: gate weakening on the base..HEAD diff.
     match input.base {
         Some(base) => {
-            let (vs, ds) = gate_diff::check(cwd, base);
+            let (vs, ds) = gate_diff::check(cwd, base, input.base_strict);
             out.violations.extend(vs);
             out.diagnostics.extend(ds);
         }

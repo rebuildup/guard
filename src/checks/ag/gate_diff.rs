@@ -81,7 +81,11 @@ fn is_justified(line: &str, previous: Option<&str>) -> bool {
     has_issue(line) || has_note(line) || previous.is_some_and(|p| has_issue(p) || has_note(p))
 }
 
-pub fn check(cwd: &Path, base: &str) -> (Vec<AgViolation>, Vec<crate::checks::CheckDiagnostic>) {
+pub fn check(
+    cwd: &Path,
+    base: &str,
+    strict: bool,
+) -> (Vec<AgViolation>, Vec<crate::checks::CheckDiagnostic>) {
     let mut violations = Vec::new();
     let mut diagnostics = Vec::new();
     let resolved = git_out(
@@ -94,10 +98,17 @@ pub fn check(cwd: &Path, base: &str) -> (Vec<AgViolation>, Vec<crate::checks::Ch
         ],
     );
     let Ok(base_commit) = resolved.map(|s| s.trim().to_string()) else {
+        // An explicitly requested base must resolve (caller error); an
+        // environment-provided base that was not fetched only reports
+        // NOT_RUN, so CI runs never break on checkout scope.
         diagnostics.push(crate::checks::CheckDiagnostic {
             rule_id: AgRuleId::AgGate001.as_str().to_string(),
-            message: format!("diff base `{base}` does not resolve to a commit"),
-            required: true,
+            message: if strict {
+                format!("diff base `{base}` does not resolve to a commit")
+            } else {
+                format!("diff base `{base}` is not available; AG-GATE-001 diff scan NOT_RUN")
+            },
+            required: strict,
         });
         return (violations, diagnostics);
     };
@@ -352,7 +363,7 @@ mod tests {
         std::fs::write(dir.join("tests/x.rs"), "it.skip(\"x\");\n").unwrap();
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-qm", "weaken"]);
-        let (violations, diagnostics) = check(&dir, &base);
+        let (violations, diagnostics) = check(&dir, &base, true);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert!(
             violations
