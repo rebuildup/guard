@@ -583,6 +583,316 @@ fn binary_check_reports_violation_with_rule_id_and_nonzero_exit() {
     );
 }
 
+// ---- AG-PY-001 (issue #118) ----
+
+impl Fixture {
+    fn commit(&self, message: &str) {
+        git(&self.root, &["add", "-A"]);
+        git(&self.root, &["commit", "-q", "--no-verify", "-m", message]);
+    }
+}
+
+const ACCEPTED_ADR: &str = "# ADR-9001: allow scripts/bootstrap.py\n\nStatus: Accepted\n";
+const DRAFT_ADR: &str = "# ADR-9002: allow scripts/bootstrap.py\n\nStatus: Draft\n";
+
+fn exception_manifest(paths: &str, adr: &str) -> String {
+    format!(
+        "{{\"exceptions\":[{{\"paths\":[{paths}],\"adr\":\"{adr}\",\"reason\":\"OS bootstrap \
+         before Bun is available\",\"alternatives\":\"shell rewrite considered, rejected: \
+         parsing requirements\",\"sunsetCondition\":\"when Bun ships in the base image\"}}]}}"
+    )
+}
+
+#[test]
+fn py001_new_py_file_fails() {
+    let f = Fixture::new();
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("ADR-0001"), "{v:?}");
+}
+
+#[test]
+fn py001_new_pyw_and_pyi_fail() {
+    let f = Fixture::new();
+    f.stage("scripts/gui.pyw", "import tkinter\n");
+    f.stage("types/stubs.pyi", "def f() -> None: ...\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+#[test]
+fn py001_new_shebang_script_fails() {
+    let f = Fixture::new();
+    f.stage("tool", "#!/usr/bin/env -S python3 -tt\nprint('x')\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("shebang"), "{v:?}");
+}
+
+#[test]
+fn py001_non_python_to_python_rename_fails() {
+    let f = Fixture::new();
+    f.stage("notes.txt", "rename me\n");
+    f.commit("base");
+    git(&f.root, &["mv", "notes.txt", "notes.py"]);
+    let v = f.violations_for(Some("HEAD"), AgRuleId::AgPy001);
+    assert_eq!(v.len(), 1, "{v:?}");
+}
+
+#[test]
+fn py001_modified_existing_python_passes() {
+    let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage("existing.py", "print('old')\n");
+    f.commit("base");
+    f.stage("existing.py", "print('new')\n");
+    let out = f.audit(Some("HEAD"));
+    assert!(out.violations.is_empty(), "{:?}", out.violations);
+}
+
+#[test]
+fn py001_python_to_python_rename_passes() {
+    let f = Fixture::new();
+    f.stage("old.py", "print('x')\n");
+    f.commit("base");
+    git(&f.root, &["mv", "old.py", "new.py"]);
+    let out = f.audit(Some("HEAD"));
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgPy001),
+        "{:?}",
+        out.violations
+    );
+}
+
+#[test]
+fn py001_markdown_named_python_passes() {
+    let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage("docs/python-policy.md", "Python scripts are prohibited.\n");
+    let out = f.audit(None);
+    assert!(out.violations.is_empty(), "{:?}", out.violations);
+}
+
+#[test]
+fn py001_committed_new_python_on_base_diff_fails() {
+    let f = Fixture::new();
+    f.stage("README.md", "base\n");
+    f.commit("base");
+    f.stage("scripts/tool.py", "print('x')\n");
+    f.commit("introduce");
+    let v = f.violations_for(Some("HEAD~1"), AgRuleId::AgPy001);
+    assert_eq!(v.len(), 1, "{v:?}");
+}
+
+#[test]
+fn py001_file_only_on_base_side_is_not_flagged() {
+    let f = Fixture::new();
+    // `main` adds the Python file; the audited branch only edits a
+    // Markdown file. With merge-base (three-dot) semantics the base-side
+    // file is not a new introduction.
+    f.stage("README.md", "base\n");
+    f.stage("on-base.py", "print('x')\n");
+    f.commit("base");
+    f.stage("docs/note.md", "note\n");
+    f.commit("branch change");
+    let out = f.audit(Some("main"));
+    assert!(
+        out.violations
+            .iter()
+            .all(|v| v.rule_id != AgRuleId::AgPy001),
+        "{:?}",
+        out.violations
+    );
+}
+
+#[test]
+fn py001_non_ascii_path_is_handled() {
+    let f = Fixture::new();
+    f.stage("スクリプト/起動.py", "print('起動')\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(
+        f.audit(None)
+            .violations
+            .iter()
+            .find(|v| v.rule_id == AgRuleId::AgPy001)
+            .map(|v| v.file.as_str()),
+        Some("スクリプト/起動.py")
+    );
+}
+
+#[test]
+fn py001_valid_exception_manifest_and_accepted_adr_pass() {
+    let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage("docs/adr/ADR-9001.md", ACCEPTED_ADR);
+    f.stage(
+        ".config/python-exceptions.json",
+        &exception_manifest("\"scripts/bootstrap.py\"", "docs/adr/ADR-9001.md"),
+    );
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    let out = f.audit(None);
+    assert!(out.violations.is_empty(), "{:?}", out.violations);
+}
+
+#[test]
+fn py001_exception_covers_only_declared_paths() {
+    let f = Fixture::new();
+    f.stage("docs/adr/ADR-9001.md", ACCEPTED_ADR);
+    f.stage(
+        ".config/python-exceptions.json",
+        &exception_manifest("\"scripts/bootstrap.py\"", "docs/adr/ADR-9001.md"),
+    );
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    f.stage("scripts/other.py", "print('other')\n");
+    let out = f.audit(None);
+    let py: Vec<_> = out
+        .violations
+        .iter()
+        .filter(|v| v.rule_id == AgRuleId::AgPy001)
+        .collect();
+    assert_eq!(py.len(), 1, "{:?}", out.violations);
+    assert_eq!(py[0].file, "scripts/other.py");
+}
+
+#[test]
+fn py001_draft_adr_fails() {
+    let f = Fixture::new();
+    f.stage("docs/adr/ADR-9002.md", DRAFT_ADR);
+    f.stage(
+        ".config/python-exceptions.json",
+        &exception_manifest("\"scripts/bootstrap.py\"", "docs/adr/ADR-9002.md"),
+    );
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert!(!v.is_empty(), "{v:?}");
+    assert!(v.iter().any(|m| m.contains("Accepted")), "{v:?}");
+}
+
+#[test]
+fn py001_traversal_in_exception_path_fails() {
+    let f = Fixture::new();
+    f.stage("docs/adr/ADR-9001.md", ACCEPTED_ADR);
+    f.stage(
+        ".config/python-exceptions.json",
+        &exception_manifest("\"../scripts/bootstrap.py\"", "docs/adr/ADR-9001.md"),
+    );
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert_eq!(v.len(), 2, "{v:?}"); // invalid entry + unsuppressed file
+}
+
+#[test]
+fn py001_missing_manifest_field_fails() {
+    let f = Fixture::new();
+    f.stage("docs/adr/ADR-9001.md", ACCEPTED_ADR);
+    f.stage(
+        ".config/python-exceptions.json",
+        r#"{"exceptions":[{"paths":["scripts/bootstrap.py"],"adr":"docs/adr/ADR-9001.md","reason":"r","alternatives":"a"}]}"#,
+    );
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert!(!v.is_empty(), "{v:?}");
+    assert!(v.iter().any(|m| m.contains("sunsetCondition")), "{v:?}");
+}
+
+#[test]
+fn py001_malformed_manifest_fails_closed() {
+    let f = Fixture::new();
+    f.stage(".config/python-exceptions.json", "{not json");
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert!(v.iter().any(|m| m.contains("malformed")), "{v:?}");
+}
+
+#[test]
+fn py001_missing_adr_file_fails() {
+    let f = Fixture::new();
+    f.stage(
+        ".config/python-exceptions.json",
+        &exception_manifest("\"scripts/bootstrap.py\"", "docs/adr/ADR-9999.md"),
+    );
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert!(v.iter().any(|m| m.contains("not found")), "{v:?}");
+}
+
+#[test]
+fn py001_adr_outside_adr_directory_fails() {
+    let f = Fixture::new();
+    f.stage("docs/NOT-AN-ADR.md", ACCEPTED_ADR);
+    f.stage(
+        ".config/python-exceptions.json",
+        &exception_manifest("\"scripts/bootstrap.py\"", "docs/NOT-AN-ADR.md"),
+    );
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    let v = f.violations_for(None, AgRuleId::AgPy001);
+    assert!(
+        v.iter()
+            .any(|m| m.contains("sunsetCondition") || m.contains("valid repo-relative")),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn py001_waiver_is_not_allowed() {
+    let f = Fixture::new();
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-PY-001\"\n    reason: legacy\n    issue: \"rebuildup/guard#118\"\n    expires: \"2027-01-01\"\n",
+        ),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    // The Python violation is not suppressed.
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgPy001),
+        "{:?}",
+        out.violations
+    );
+    // Declaring the waiver is itself a violation.
+    assert!(out.violations.iter().any(
+        |v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("does not allow waivers")
+    ));
+}
+
+#[test]
+fn py001_binary_reports_structured_violation_and_nonzero_exit() {
+    let f = Fixture::new();
+    f.stage("scripts/bootstrap.py", "print('boot')\n");
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must exit non-zero");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-PY-001"
+            && v["severity"] == "error"
+            && v["file"] == "scripts/bootstrap.py"
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("python-guard")),
+        "{parsed}"
+    );
+}
+
 // ---- AG-MEDIA-001 (issue #119) ----
 
 /// `.webp` / `.svg` / `.avif` / `.mp4` / `.webm` are durable formats and
