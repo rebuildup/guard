@@ -99,7 +99,12 @@ impl Repo {
         git(&root, &["init", "-q"]);
         git(&root, &["config", "user.email", "test@example.com"]);
         git(&root, &["config", "user.name", "test"]);
-        Self { root }
+        let repo = Self { root };
+        // The always-on AG-* audit requires the ignore contracts
+        // (AG-SEC-001 `.env`, AG-TMP-001 `.tmp/`); every fixture repo
+        // declares them so tests exercise their own rules.
+        repo.stage(".gitignore", ".env\n.tmp/\n");
+        repo
     }
 
     fn stage(&self, path: &str, content: &str) {
