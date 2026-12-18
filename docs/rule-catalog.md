@@ -33,6 +33,8 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 | `AG-CI-002` | `quality-profile.yaml` | 必須レーン (`fast`, `integration`) 未宣言、または参照先 task / script がリポジトリに存在しない (`mise.toml` / `package.json` / `scripts/`) | 不可 | 同上 |
 | `AG-CI-003` | `.github/workflows/*.yml` | PR トリガー workflow に `concurrency` + `cancel-in-progress: true` がない | 可 (issue + 期限) | 同上 |
 | `AG-GATE-001` | diff (`base..HEAD`) / 設定 / test | 必須チェック削除、CI 対象からの無根拠な除外 (`paths-ignore` 等)、根拠コメントのない test `skip` / lint 無効化 directive の新規追加 | 不可（項目ごとの根拠コメントのみ） | [gate-honesty.md](https://github.com/rebuildup/aude-skills/blob/main/skills/quality-gate/references/gate-honesty.md) |
+| `AG-SKILL-001` | `skills-lock.json` / `.agents/skills/` / `.claude/skills/` / `.gitignore` | 破損または必須 schema 違反の `skills-lock.json`、lock 未記録の外部 skill file / script の無断ベンダリング、`--gitignore` 導入 skill の配置先と `.gitignore` の不整合 | 可 (issue + 期限) | [skill-selection](https://github.com/rebuildup/aude-skills/blob/main/skills/skill-selection/SKILL.md) |
+| `AG-SOT-001` | repo files / Markdown | 廃止済み外部 tracker 設定 (Orca / Linear SoT 設定) の再導入、または解決不能なローカル相対 Markdown link (anchor 含む) | 可 (issue + 期限) | [github-delivery](https://github.com/rebuildup/aude-skills/blob/main/skills/github-delivery/SKILL.md), [ADR-0037](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0037.md) |
 | `AG-WAIVER-001` | `waivers` 宣言 | `rule_id` / `reason` / `issue` / `expires` の欠落、不正・期限切れの `expires`、Waiver 不可ルールへの適用 | 不可 | [ADR-0038](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0038.md) |
 
 ### 実装上の適用条件
@@ -40,6 +42,8 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 - `AG-CI-001` / `AG-CI-003` は `on: pull_request` を持つ workflow だけを対象にする。diff scope の受理根拠は、workflow 本文の `base_ref` 参照、`validate:fast` / `--changed` / changed-files 検出、`pull_request.paths` フィルタ、または reusable workflow (`uses:` に `.github/workflows/` を含む) への委譲である。
 - `AG-CI-002` は `quality-profile.yaml` が index に存在するときだけ評価する。未追跡のときは NOT_RUN を warning として報告し、黙って pass にはしない。
 - `AG-GATE-001` は `--base <ref>`（未指定時は `GITHUB_BASE_REF`）で diff を計算できるときだけ評価する。基底を解決できない・指定がない場合は NOT_RUN を warning として報告する。基底解決失敗は fail-closed である。
+- `AG-SKILL-001` の必須 schema は aude-skills の reference gate (`checks/gates/skill-lock.mts`) が読む形に合わせる。すなわち top-level object、`skills` object、各 entry の非空文字列 `computedHash`（`version` が在る場合は number）。`.gitignore` 整合の判定は参照 gate と同じく `git check-ignore` で行い、network access は行わない。lock 記録済み skill の vendoring (tracking) は `--copy` の明示的 fallback として許容する。
+- `AG-SOT-001` の廃止 tracker 検出は、`orca.yaml` / `orca.yml` の file 名と、設定 file (`json` / `toml` / `yaml` / `yml` / `lock` 等) 内の固有 identifier (`stablyai/orca`, `orca-frontend`, `orca-cli`, `orca-per-workspace-env`, `linear-release-control`, `linear.app`) に対して行う。`docs/adr/` 配下の歴史的記録は github-only SoT spec の textual-absence 免除に従い対象外とする。Markdown link 検査は index 上の `.md` file の相対 link (inline / image / reference 定義) を対象にし、code block / inline code 内の記述は link と扱わず、絶対 URL と root 相対 (`/` 起点) path は対象外とする。意図的な壊れた参照 fixture は期限付き Waiver で許可する。
 - 未読・不正な workflow / profile / waiver 設定は黙って無視されず、required diagnostic として run を失敗させる。
 
 ## engine 判定の根拠

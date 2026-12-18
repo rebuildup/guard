@@ -23,6 +23,8 @@
 
 pub mod gate_diff;
 pub mod profile;
+pub mod skill_lock;
+pub mod sot;
 pub mod waiver;
 pub mod workflow;
 
@@ -39,6 +41,8 @@ pub enum AgRuleId {
     AgCi002,
     AgCi003,
     AgGate001,
+    AgSkill001,
+    AgSot001,
     AgWaiver001,
 }
 
@@ -49,6 +53,8 @@ impl AgRuleId {
             Self::AgCi002 => "AG-CI-002",
             Self::AgCi003 => "AG-CI-003",
             Self::AgGate001 => "AG-GATE-001",
+            Self::AgSkill001 => "AG-SKILL-001",
+            Self::AgSot001 => "AG-SOT-001",
             Self::AgWaiver001 => "AG-WAIVER-001",
         }
     }
@@ -60,18 +66,25 @@ impl AgRuleId {
             "AG-CI-002" => Self::AgCi002,
             "AG-CI-003" => Self::AgCi003,
             "AG-GATE-001" => Self::AgGate001,
+            "AG-SKILL-001" => Self::AgSkill001,
+            "AG-SOT-001" => Self::AgSot001,
             "AG-WAIVER-001" => Self::AgWaiver001,
             _ => return None,
         })
     }
 
     /// AG-WAIVER-001 eligibility (`guard-rules.md` registry table):
-    /// `AG-CI-001` and `AG-CI-003` allow issue+expiry waivers. `AG-CI-002`
-    /// and `AG-WAIVER-001` never allow waivers, and `AG-GATE-001` does not
+    /// `AG-CI-001`, `AG-CI-003`, `AG-SKILL-001` and `AG-SOT-001` allow
+    /// issue+expiry waivers (`AG-SOT-001` waivers are intended for
+    /// intentional broken-link fixture files). `AG-CI-002` and
+    /// `AG-WAIVER-001` never allow waivers, and `AG-GATE-001` does not
     /// allow a repo-level (per-rule) waiver — only per-item justification
     /// comments, which the check itself evaluates.
     pub fn waiver_eligible(self) -> bool {
-        matches!(self, Self::AgCi001 | Self::AgCi003)
+        matches!(
+            self,
+            Self::AgCi001 | Self::AgCi003 | Self::AgSkill001 | Self::AgSot001
+        )
     }
 
     /// Canonical pointer into `aude-skills` for the structured output
@@ -82,6 +95,8 @@ impl AgRuleId {
                 "aude-skills/skills/quality-gate/references/verification-stage-placement.md"
             }
             Self::AgGate001 => "aude-skills/skills/quality-gate/references/gate-honesty.md",
+            Self::AgSkill001 => "aude-skills/skills/skill-selection/SKILL.md",
+            Self::AgSot001 => "aude-skills/skills/github-delivery/SKILL.md",
             Self::AgWaiver001 => "aude-skills/docs/adr/ADR-0038.md",
         }
     }
@@ -246,6 +261,16 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
         }),
     }
 
+    // AG-SKILL-001: skills-lock / external skill hygiene.
+    for v in skill_lock::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
+    // AG-SOT-001: GitHub-only SoT and local Markdown links.
+    for v in sot::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
     // Waiver suppression: only waiver-eligible rules with a fully valid
     // waiver are exempt. AG-WAIVER-001 violations are never suppressed.
     out.violations.retain(|v| !waived.contains(&v.rule_id));
@@ -283,6 +308,8 @@ mod tests {
             AgRuleId::AgCi002,
             AgRuleId::AgCi003,
             AgRuleId::AgGate001,
+            AgRuleId::AgSkill001,
+            AgRuleId::AgSot001,
             AgRuleId::AgWaiver001,
         ]
         .iter()
@@ -295,6 +322,8 @@ mod tests {
                 "AG-CI-002",
                 "AG-CI-003",
                 "AG-GATE-001",
+                "AG-SKILL-001",
+                "AG-SOT-001",
                 "AG-WAIVER-001"
             ]
         );
@@ -306,6 +335,8 @@ mod tests {
         assert!(!AgRuleId::AgCi002.waiver_eligible());
         assert!(AgRuleId::AgCi003.waiver_eligible());
         assert!(!AgRuleId::AgGate001.waiver_eligible());
+        assert!(AgRuleId::AgSkill001.waiver_eligible());
+        assert!(AgRuleId::AgSot001.waiver_eligible());
         assert!(!AgRuleId::AgWaiver001.waiver_eligible());
     }
 }
