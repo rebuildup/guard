@@ -33,6 +33,7 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 | `AG-CI-002` | `quality-profile.yaml` | 必須レーン (`fast`, `integration`) 未宣言、または参照先 task / script がリポジトリに存在しない (`mise.toml` / `package.json` / `scripts/`) | 不可 | 同上 |
 | `AG-CI-003` | `.github/workflows/*.yml` | PR トリガー workflow に `concurrency` + `cancel-in-progress: true` がない | 可 (issue + 期限) | 同上 |
 | `AG-GATE-001` | diff (`base..HEAD`) / 設定 / test | 必須チェック削除、CI 対象からの無根拠な除外 (`paths-ignore` 等)、根拠コメントのない test `skip` / lint 無効化 directive の新規追加 | 不可（項目ごとの根拠コメントのみ） | [gate-honesty.md](https://github.com/rebuildup/aude-skills/blob/main/skills/quality-gate/references/gate-honesty.md) |
+| `AG-PY-001` | diff (`A`/`C`/`R` ファイル) | 新規追加・コピー・非 Python → Python リネームされた `.py` / `.pyw` / `.pyi` ファイル、または Python shebang (`python*` / `pypy*`) を持つ新規ファイルで、Accepted な project-local ADR に裏付けられた有効な `.config/python-exceptions.json` エントリがない | 不可（`.config/python-exceptions.json` + Accepted ADR のみ） | [python-guard.md](https://github.com/rebuildup/aude-skills/blob/main/skills/quality-gate/references/python-guard.md), [ADR-0001](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0001.md) §11 |
 | `AG-WAIVER-001` | `waivers` 宣言 | `rule_id` / `reason` / `issue` / `expires` の欠落、不正・期限切れの `expires`、Waiver 不可ルールへの適用 | 不可 | [ADR-0038](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0038.md) |
 
 ### 実装上の適用条件
@@ -40,6 +41,7 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 - `AG-CI-001` / `AG-CI-003` は `on: pull_request` を持つ workflow だけを対象にする。diff scope の受理根拠は、workflow 本文の `base_ref` 参照、`validate:fast` / `--changed` / changed-files 検出、`pull_request.paths` フィルタ、または reusable workflow (`uses:` に `.github/workflows/` を含む) への委譲である。
 - `AG-CI-002` は `quality-profile.yaml` が index に存在するときだけ評価する。未追跡のときは NOT_RUN を warning として報告し、黙って pass にはしない。
 - `AG-GATE-001` は `--base <ref>`（未指定時は `GITHUB_BASE_REF`）で diff を計算できるときだけ評価する。基底を解決できない・指定がない場合は NOT_RUN を warning として報告する。基底解決失敗は fail-closed である。
+- `AG-PY-001` は staged index diff (`git diff --raw --cached`、HEAD..index) を常時評価し、base ref が解決するときは committed diff (`base...HEAD`、merge-base 基準) も併せて評価する。Git エラー・不正な diff レコードは fail-closed で、base がない場合の committed scan は NOT_RUN を warning として報告する。例外は index 上の `.config/python-exceptions.json` だけで、参照 ADR は `docs/adr/*.md` または `adr/*.md` 配下の実在する通常ファイル（symlink 不可）で `Status: Accepted` / `Approved` / `承認済み` 等を持つこと。マニフェストの形式不正・必須項目欠落・`..` を含むパス・未承認 ADR はいずれも違反で、quality-profile.yaml の `waivers:` では抑制できない。
 - 未読・不正な workflow / profile / waiver 設定は黙って無視されず、required diagnostic として run を失敗させる。
 
 ## engine 判定の根拠
