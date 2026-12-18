@@ -360,9 +360,9 @@ fn run_check_inner(
             check: "ag".to_string(),
             path: v.file,
             condition: v.message.clone(),
-            required,
             message: v.message,
             suggestion: None,
+            required,
             line: v.line,
             remediation_ref: Some(v.remediation_ref.to_string()),
         });
