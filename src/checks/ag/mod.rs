@@ -22,8 +22,10 @@
 //! `quality-profile.yaml` `waivers:` list (AG-WAIVER-001).
 
 pub mod gate_diff;
+pub mod media;
 pub mod profile;
 pub mod secrets;
+pub mod scratch;
 pub mod waiver;
 pub mod workflow;
 
@@ -42,6 +44,8 @@ pub enum AgRuleId {
     AgGate001,
     AgSec001,
     AgSec002,
+    AgMedia001,
+    AgTmp001,
     AgWaiver001,
 }
 
@@ -54,6 +58,8 @@ impl AgRuleId {
             Self::AgGate001 => "AG-GATE-001",
             Self::AgSec001 => "AG-SEC-001",
             Self::AgSec002 => "AG-SEC-002",
+            Self::AgMedia001 => "AG-MEDIA-001",
+            Self::AgTmp001 => "AG-TMP-001",
             Self::AgWaiver001 => "AG-WAIVER-001",
         }
     }
@@ -67,18 +73,23 @@ impl AgRuleId {
             "AG-GATE-001" => Self::AgGate001,
             "AG-SEC-001" => Self::AgSec001,
             "AG-SEC-002" => Self::AgSec002,
+            "AG-MEDIA-001" => Self::AgMedia001,
+            "AG-TMP-001" => Self::AgTmp001,
             "AG-WAIVER-001" => Self::AgWaiver001,
             _ => return None,
         })
     }
 
     /// AG-WAIVER-001 eligibility (`guard-rules.md` registry table):
-    /// `AG-CI-001` and `AG-CI-003` allow issue+expiry waivers. `AG-CI-002`,
-    /// `AG-GATE-001`, `AG-SEC-001`, `AG-SEC-002` and `AG-WAIVER-001` never
-    /// allow waivers (`AG-GATE-001` only allows per-item justification
-    /// comments, which the check itself evaluates).
+    /// `AG-CI-001`, `AG-CI-003` and `AG-TMP-001` allow issue+expiry waivers.
+    /// `AG-CI-002`, `AG-SEC-001`, `AG-SEC-002` and `AG-WAIVER-001` never
+    /// allow waivers, `AG-GATE-001`
+    /// does not allow a repo-level (per-rule) waiver — only per-item
+    /// justification comments, which the check itself evaluates — and
+    /// `AG-MEDIA-001` uses `.config/media-exceptions.json` with
+    /// justification instead of waivers.
     pub fn waiver_eligible(self) -> bool {
-        matches!(self, Self::AgCi001 | Self::AgCi003)
+        matches!(self, Self::AgCi001 | Self::AgCi003 | Self::AgTmp001)
     }
 
     /// Canonical pointer into `aude-skills` for the structured output
@@ -90,6 +101,10 @@ impl AgRuleId {
             }
             Self::AgGate001 => "aude-skills/skills/quality-gate/references/gate-honesty.md",
             Self::AgSec001 | Self::AgSec002 => "aude-skills/skills/secrets-management/SKILL.md",
+            Self::AgMedia001 => {
+                "aude-skills/skills/quality-gate/references/evidence-and-media-lifecycle.md"
+            }
+            Self::AgTmp001 => "aude-skills/skills/onboarding/references/temporary-artifacts.md",
             Self::AgWaiver001 => "aude-skills/docs/adr/ADR-0038.md",
         }
     }
@@ -254,6 +269,17 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
         }),
     }
 
+    // AG-MEDIA-001: durable media asset format contract.
+    for v in media::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
+    // AG-TMP-001: temporary evidence and `.tmp/` placement contract,
+    // including the `.gitignore` alignment (FR-3).
+    for v in scratch::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
     // AG-SEC-001 / AG-SEC-002: plaintext secret files, the `.gitignore`
     // ignore contract, and high-confidence secret tokens. Both rules are
     // never waiver-eligible, so the suppression pass below never applies.
@@ -303,6 +329,8 @@ mod tests {
             AgRuleId::AgGate001,
             AgRuleId::AgSec001,
             AgRuleId::AgSec002,
+            AgRuleId::AgMedia001,
+            AgRuleId::AgTmp001,
             AgRuleId::AgWaiver001,
         ]
         .iter()
@@ -317,6 +345,8 @@ mod tests {
                 "AG-GATE-001",
                 "AG-SEC-001",
                 "AG-SEC-002",
+                "AG-MEDIA-001",
+                "AG-TMP-001",
                 "AG-WAIVER-001"
             ]
         );
@@ -330,6 +360,8 @@ mod tests {
         assert!(!AgRuleId::AgGate001.waiver_eligible());
         assert!(!AgRuleId::AgSec001.waiver_eligible());
         assert!(!AgRuleId::AgSec002.waiver_eligible());
+        assert!(!AgRuleId::AgMedia001.waiver_eligible());
+        assert!(AgRuleId::AgTmp001.waiver_eligible());
         assert!(!AgRuleId::AgWaiver001.waiver_eligible());
     }
 }

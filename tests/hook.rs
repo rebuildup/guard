@@ -113,6 +113,13 @@ impl Repo {
         fs::write(&p, content).unwrap();
         git(&self.root, &["add", "--", path]);
     }
+
+    /// Stage a root `.gitignore` that satisfies the always-on AG audit
+    /// contracts: `.tmp/` for AG-TMP-001 (issue #119) and `.env` for
+    /// AG-SEC-001 (issue #120). Tests asserting run success need this.
+    fn stage_ag_baseline_gitignore(&self) {
+        self.stage(".gitignore", ".tmp/\n.env\n");
+    }
 }
 
 /// Write a rule into the config dir's default `rules/` root.
@@ -243,6 +250,7 @@ fn doctor_reports_install_state() {
 fn check_uses_config_rules_without_flags() {
     let env = Env::new();
     let repo = Repo::new(&env);
+    repo.stage_ag_baseline_gitignore();
     write_rule(
         &env,
         "naming/x.json",
@@ -366,6 +374,7 @@ fn hook_env_setup() -> (Env, Repo) {
 #[test]
 fn hook_allows_clean_and_rejects_violation() {
     let (env, repo) = hook_env_setup();
+    repo.stage_ag_baseline_gitignore();
     let Some(sh) = sh_path() else {
         return;
     };
@@ -382,6 +391,7 @@ fn hook_allows_clean_and_rejects_violation() {
 #[test]
 fn hook_works_on_first_commit() {
     let (env, repo) = hook_env_setup();
+    repo.stage_ag_baseline_gitignore();
     let Some(sh) = sh_path() else {
         return;
     };
@@ -395,6 +405,7 @@ fn hook_works_on_first_commit() {
 #[test]
 fn hook_ignores_untracked_and_unstaged() {
     let (env, repo) = hook_env_setup();
+    repo.stage_ag_baseline_gitignore();
     let Some(sh) = sh_path() else {
         return;
     };
@@ -412,6 +423,7 @@ fn hook_ignores_untracked_and_unstaged() {
 #[test]
 fn hookchains_existing_local_hook() {
     let (env, repo) = hook_env_setup();
+    repo.stage_ag_baseline_gitignore();
     let Some(sh) = sh_path() else {
         return;
     };
@@ -643,6 +655,7 @@ fn write_root_rule(root: &Path, name: &str, json: &str) {
 fn required_root_rejects_empty_common_catalog_despite_personal_rules() {
     let env = Env::new();
     let repo = Repo::new(&env);
+    repo.stage_ag_baseline_gitignore();
     let common = env.config_dir.join("rules/common");
     let personal = env.config_dir.join("rules/personal");
     fs::create_dir_all(&common).unwrap();
@@ -707,6 +720,7 @@ fn required_root_honors_min_rules_and_object_form() {
 fn explicit_rules_flag_bypasses_required_roots() {
     let env = Env::new();
     let repo = Repo::new(&env);
+    repo.stage_ag_baseline_gitignore();
     let common = env.config_dir.join("rules/common");
     fs::create_dir_all(&common).unwrap();
     write_config(
@@ -746,6 +760,7 @@ fn uninstall_preserves_foreign_files_in_hooks_dir() {
 fn git_commit_rejects_excess_sibling_files_until_rule_is_updated() {
     let env = Env::new();
     let repo = Repo::new(&env);
+    repo.stage_ag_baseline_gitignore();
     assert!(run_guard(&env, &["setup"], &repo.root).status.success());
     let rule = r#"{
   "schema_version": 1, "title": "Direct file limit", "summary": "Reject excess direct files",
