@@ -80,6 +80,23 @@ entrypoints:
   integration: mise run validate:integration
   release: mise run validate:release
 
+# aude-skills 契約 (verification-stage-placement.md / guard-rules.md) の
+# レーン宣言。guard の AG-CI-002 が fast / integration の宣言と参照先
+# task の存在を検証する。
+lanes:
+  fast: "mise run validate:fast"
+  integration: "mise run validate:integration"
+  release: "mise run validate:release"
+
+waivers:
+  - rule_id: "AG-CI-001"
+    reason: >-
+      This repository's PR workflow still runs `mise run validate:integration`
+      unconditionally; common CI router adoption for rebuildup/guard is not
+      implemented yet.
+    issue: "rebuildup/guard#117"
+    expires: "2027-03-31"
+
 ci:
   workflow: .github/workflows/ci.yml
   trigger_semantics:

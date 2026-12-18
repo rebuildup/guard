@@ -32,6 +32,7 @@ pub fn run(config: &PatternConfig, ctx: &RuleContext, snapshot: &IndexSnapshot) 
                 condition: format!("path matches forbidden pattern `{}`", config.pattern),
                 message: ctx.rule.file.message.replace("{path}", path),
                 suggestion: None,
+                ..Default::default()
             });
         }
     }

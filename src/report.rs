@@ -2,12 +2,33 @@
 //! Required rules that could not run are failures, never silent passes.
 //! Advisory (`required: false`) rules render as warnings and do not fail
 //! the run unless `--all` escalates them.
+//!
+//! Structured output contract (`guard-rules.md`): every violation carries
+//! `rule_id`, `severity`, `file`, `line`, `message`, and `remediation_ref`.
+//! The text report keeps the human-readable line format; `--format json`
+//! emits the same findings as a minimal machine-readable JSON document.
 
 use crate::checks::{CheckDiagnostic, Violation};
+use serde_json::json;
 
 pub struct Report {
     pub violations: Vec<Violation>,
     pub diagnostics: Vec<CheckDiagnostic>,
+    pub format: Format,
+}
+
+/// Output format for `guard check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    #[default]
+    Text,
+    Json,
+}
+
+/// Severity of one finding: required rules are `error`, advisory rules are
+/// `warning` (and do not fail the run without `--all`).
+pub fn severity(required: bool) -> &'static str {
+    if required { "error" } else { "warning" }
 }
 
 impl Report {
@@ -30,6 +51,13 @@ impl Report {
     }
 
     pub fn render(&self) -> String {
+        match self.format {
+            Format::Json => self.render_json(),
+            Format::Text => self.render_text(),
+        }
+    }
+
+    fn render_text(&self) -> String {
         let mut out = String::new();
         for d in &self.diagnostics {
             let tag = if d.required { "error" } else { "warning" };
@@ -37,12 +65,19 @@ impl Report {
         }
         for v in &self.violations {
             let tag = if v.required { "violation" } else { "warning" };
+            let location = match v.line {
+                Some(line) => format!("{}:{line}", v.path),
+                None => v.path.clone(),
+            };
             out.push_str(&format!(
                 "{tag}[{}] {}: {}\n  {}\n",
-                v.rule_id, v.check, v.path, v.condition
+                v.rule_id, v.check, location, v.condition
             ));
             if let Some(s) = &v.suggestion {
                 out.push_str(&format!("  suggestion: {s}\n"));
+            }
+            if let Some(r) = &v.remediation_ref {
+                out.push_str(&format!("  remediation: {r}\n"));
             }
         }
         let warnings = self.violations.iter().filter(|v| !v.required).count()
@@ -61,5 +96,52 @@ impl Report {
             out.push('\n');
         }
         out
+    }
+
+    /// Minimal machine-readable report: each finding carries the structured
+    /// contract fields (`rule_id`, `severity`, `file`, `line`, `message`,
+    /// `remediation_ref`). Diagnostics add their failure message with the
+    /// same shape.
+    fn render_json(&self) -> String {
+        let violations: Vec<serde_json::Value> = self
+            .violations
+            .iter()
+            .map(|v| {
+                json!({
+                    "rule_id": v.rule_id,
+                    "severity": severity(v.required),
+                    "file": v.path,
+                    "line": v.line,
+                    "message": if v.condition.is_empty() {
+                        v.message.clone()
+                    } else {
+                        v.condition.clone()
+                    },
+                    "remediation_ref": v.remediation_ref,
+                })
+            })
+            .collect();
+        let diagnostics: Vec<serde_json::Value> = self
+            .diagnostics
+            .iter()
+            .map(|d| {
+                json!({
+                    "rule_id": d.rule_id,
+                    "severity": severity(d.required),
+                    "file": serde_json::Value::Null,
+                    "line": serde_json::Value::Null,
+                    "message": d.message,
+                    "remediation_ref": serde_json::Value::Null,
+                })
+            })
+            .collect();
+        let blocking = self.exit_code() != 0;
+        json!({
+            "violations": violations,
+            "diagnostics": diagnostics,
+            "ok": !blocking,
+        })
+        .to_string()
+            + "\n"
     }
 }

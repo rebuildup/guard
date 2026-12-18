@@ -4,6 +4,7 @@
 //! only the index snapshot (paths, modes, blob ids) — never working-tree
 //! content — and never reimplement language analysis.
 
+pub mod ag;
 pub mod attestation;
 pub mod baseline;
 mod child_count;
@@ -21,7 +22,7 @@ use globset::GlobSet;
 use std::collections::BTreeMap;
 
 /// A single rule violation ready for reporting.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Violation {
     pub rule_id: String,
     pub rule_title: String,
@@ -35,6 +36,11 @@ pub struct Violation {
     pub message: String,
     /// Optional concrete fix suggestion.
     pub suggestion: Option<String>,
+    /// 1-based line number when the finding is line-scoped; `None` for
+    /// file/repo-scoped findings.
+    pub line: Option<u32>,
+    /// Canonical pointer into `aude-skills` for AG-* rules.
+    pub remediation_ref: Option<String>,
     /// `false` for advisory (`required: false`) rules: reported as warnings.
     pub required: bool,
 }
@@ -593,6 +599,7 @@ pub fn run_catalog(
                             message: rule.file.message.replace("{path}", &path),
                             suggestion: None,
                             required: rule.file.required,
+                            ..Default::default()
                         });
                     }
                 }

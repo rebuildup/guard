@@ -2,6 +2,10 @@
 
 このリポジトリは、Git indexを対象に具体的な開発規約を pre-commit hook で強制する Rust CLI `guard` を開発する。`guard` は project、repository、binary の正式名である。
 
+## 責務境界
+
+規範と強制執行は分離されている（ADR-0038）。規範（違反条件・重大度・Waiver 可否）の正本は `rebuildup/aude-skills`、それを機械的に監査して Fail-closed で強制する番人が `guard` である。`guard check` は AG-* Rule ID（`AG-CI-001` / `AG-CI-002` / `AG-CI-003` / `AG-GATE-001` / `AG-WAIVER-001`）を常時監査し、違反には構造化レポートと非ゼロ終了で応答する。正本は `aude-skills/skills/quality-gate/references/guard-rules.md`、実装対応表は `docs/rule-catalog.md` にある。guard 側で規範を独自に定義・緩和しないこと。
+
 ## Canonical authorities
 
 - 製品・検査機構の設計: このリポジトリの `docs/adr/`

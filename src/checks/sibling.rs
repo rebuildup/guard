@@ -96,6 +96,7 @@ fn check_group(
                     "keep a single canonical name and remove or rename the alias variant"
                         .to_string(),
                 ),
+                ..Default::default()
             });
         }
     }
@@ -137,6 +138,7 @@ fn check_numbered(
                 suggestion: Some(
                     "merge into the existing sibling or name the actual distinction".into(),
                 ),
+                ..Default::default()
             });
         }
     }

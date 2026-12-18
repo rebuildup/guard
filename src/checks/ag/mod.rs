@@ -1,0 +1,311 @@
+//! AG-* rule registry: `aude-skills` norm enforcement (ADR-0038).
+//!
+//! Authority split: `aude-skills` owns rule semantics
+//! (`skills/quality-gate/references/guard-rules.md`); `guard` is the
+//! mechanical, fail-closed enforcement engine. Every AG-* violation carries
+//! the structured contract fields (`rule_id`, `severity`, `file`, `line`,
+//! `message`, `remediation_ref`) and fails the run.
+//!
+//! ## Extension recipe for a new AG-* checker
+//!
+//! 1. Add one variant to [`AgRuleId`] (and `as_str` / `waiver_eligible` /
+//!    `remediation_ref` arms).
+//! 2. Add one new module under `src/checks/ag/` with a
+//!    `check(...) -> Vec<AgViolation>` function.
+//! 3. Add one dispatch arm in [`run_audit`].
+//! 4. Add a row to `docs/rule-catalog.md` (and the waiver-eligibility table
+//!    in the module docs here if waivers apply).
+//!
+//! AG-* rules always run as part of `guard check`; they are not declared in
+//! rule files because their semantics are fixed by `aude-skills`, not by the
+//! adopting repository. Waivers come from the target repository's
+//! `quality-profile.yaml` `waivers:` list (AG-WAIVER-001).
+
+pub mod gate_diff;
+pub mod profile;
+pub mod waiver;
+pub mod workflow;
+
+use crate::checks::CheckDiagnostic;
+use crate::index::IndexSnapshot;
+use std::path::Path;
+
+/// Stable AG-* Rule IDs. Semantics are owned by `aude-skills`
+/// (`guard-rules.md`); this enum only fixes the identifiers and their
+/// enforcement metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgRuleId {
+    AgCi001,
+    AgCi002,
+    AgCi003,
+    AgGate001,
+    AgWaiver001,
+}
+
+impl AgRuleId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AgCi001 => "AG-CI-001",
+            Self::AgCi002 => "AG-CI-002",
+            Self::AgCi003 => "AG-CI-003",
+            Self::AgGate001 => "AG-GATE-001",
+            Self::AgWaiver001 => "AG-WAIVER-001",
+        }
+    }
+
+    /// Parse a Rule ID string exactly as written in the registry.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "AG-CI-001" => Self::AgCi001,
+            "AG-CI-002" => Self::AgCi002,
+            "AG-CI-003" => Self::AgCi003,
+            "AG-GATE-001" => Self::AgGate001,
+            "AG-WAIVER-001" => Self::AgWaiver001,
+            _ => return None,
+        })
+    }
+
+    /// AG-WAIVER-001 eligibility (`guard-rules.md` registry table):
+    /// `AG-CI-001` and `AG-CI-003` allow issue+expiry waivers. `AG-CI-002`
+    /// and `AG-WAIVER-001` never allow waivers, and `AG-GATE-001` does not
+    /// allow a repo-level (per-rule) waiver — only per-item justification
+    /// comments, which the check itself evaluates.
+    pub fn waiver_eligible(self) -> bool {
+        matches!(self, Self::AgCi001 | Self::AgCi003)
+    }
+
+    /// Canonical pointer into `aude-skills` for the structured output
+    /// contract (`remediation_ref`).
+    pub fn remediation_ref(self) -> &'static str {
+        match self {
+            Self::AgCi001 | Self::AgCi002 | Self::AgCi003 => {
+                "aude-skills/skills/quality-gate/references/verification-stage-placement.md"
+            }
+            Self::AgGate001 => "aude-skills/skills/quality-gate/references/gate-honesty.md",
+            Self::AgWaiver001 => "aude-skills/docs/adr/ADR-0038.md",
+        }
+    }
+}
+
+/// Severity per the structured output contract. AG-* rules are `required`
+/// rules, so their violations are always `error`; the field exists so the
+/// emitted structure matches `guard-rules.md` verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One AG-* violation in the structured output contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgViolation {
+    pub rule_id: AgRuleId,
+    pub severity: Severity,
+    /// Repo-relative POSIX path. The expected path even when the file is
+    /// absent (e.g. a missing `quality-profile.yaml`).
+    pub file: String,
+    /// 1-based line number, or `None` for file/repo-scoped findings.
+    pub line: Option<u32>,
+    pub message: String,
+    pub remediation_ref: &'static str,
+}
+
+impl AgViolation {
+    pub fn new(rule_id: AgRuleId, file: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            rule_id,
+            severity: Severity::Error,
+            file: file.into(),
+            line: None,
+            message: message.into(),
+            remediation_ref: rule_id.remediation_ref(),
+        }
+    }
+
+    pub fn at_line(mut self, line: u32) -> Self {
+        self.line = Some(line);
+        self
+    }
+}
+
+/// Inputs for one AG-* audit pass over an index snapshot.
+pub struct AuditInput<'a> {
+    pub snapshot: &'a IndexSnapshot,
+    /// Diff base ref for AG-GATE-001 (`base..HEAD`). `None` means no base is
+    /// determinable: AG-GATE-001 reports NOT_RUN as a warning diagnostic
+    /// instead of a silent pass.
+    pub base: Option<&'a str>,
+    /// Whether `base` was requested explicitly (`--base`). An explicitly
+    /// requested base that does not resolve fails closed; an environment-
+    /// provided base (`GITHUB_BASE_REF`) that is not fetched only reports
+    /// NOT_RUN, so CI runs never break on checkout scope.
+    pub base_strict: bool,
+    /// Current date for waiver expiry evaluation.
+    pub today: waiver::IsoDate,
+}
+
+/// Outcome of one audit pass: structured violations plus fail-closed
+/// diagnostics (both required — they fail the run).
+pub struct AuditOutcome {
+    pub violations: Vec<AgViolation>,
+    pub diagnostics: Vec<CheckDiagnostic>,
+}
+
+impl AuditOutcome {
+    fn empty() -> Self {
+        Self {
+            violations: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn push_violation(&mut self, v: AgViolation) {
+        self.violations.push(v);
+    }
+
+    fn push_diagnostic(&mut self, rule_id: AgRuleId, message: impl Into<String>) {
+        self.diagnostics.push(CheckDiagnostic {
+            rule_id: rule_id.as_str().to_string(),
+            message: message.into(),
+            required: true,
+        });
+    }
+}
+
+/// Run every AG-* rule against the snapshot. Unreadable or invalid workflow /
+/// profile / waiver configuration fails closed with a required diagnostic.
+/// Valid AG-CI-001 / AG-CI-003 waivers (AG-WAIVER-001) suppress matching
+/// violations.
+pub fn run_audit(input: &AuditInput) -> AuditOutcome {
+    let mut out = AuditOutcome::empty();
+    let cwd = Path::new(&input.snapshot.root);
+
+    // Waivers first: validity (AG-WAIVER-001) decides suppression.
+    let profile = profile::load_profile(input.snapshot, cwd);
+    let waivers = match &profile {
+        Err(e) => {
+            // Unreadable waiver config fails closed (guard-rules.md output
+            // contract); AG-CI-002 reports the missing declaration itself.
+            out.push_diagnostic(AgRuleId::AgWaiver001, e.clone());
+            Vec::new()
+        }
+        Ok((_, Some(text))) => waiver::load_waivers(text, input.today, &mut out),
+        Ok((_, None)) => {
+            // No declaration file: no waiver config to validate, and nothing
+            // can be waived.
+            Vec::new()
+        }
+    };
+    let waived: std::collections::BTreeSet<AgRuleId> = waivers
+        .iter()
+        .filter_map(|w| w.rule_id)
+        .filter(|r| r.waiver_eligible())
+        .collect();
+
+    // AG-CI-002: repository declaration contract. The rule targets
+    // `quality-profile.yaml`; a repository that has not adopted the
+    // declaration contract (no file) is reported as NOT_RUN, not silently
+    // passed — deletion of the file on a diff is caught by AG-GATE-001.
+    match profile {
+        Err(_) => {} // diagnostic already emitted above
+        Ok((path, None)) => out.diagnostics.push(CheckDiagnostic {
+            rule_id: AgRuleId::AgCi002.as_str().to_string(),
+            message: format!("{path} is not tracked; AG-CI-002 lane declaration check NOT_RUN"),
+            required: false,
+        }),
+        Ok((path, Some(text))) => {
+            for v in profile::check_lanes(&path, &text, input.snapshot, cwd) {
+                out.push_violation(v);
+            }
+        }
+    }
+
+    // AG-CI-001 / AG-CI-003: PR workflow routing and concurrency.
+    for v in workflow::check(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+
+    // AG-GATE-001: gate weakening on the base..HEAD diff.
+    match input.base {
+        Some(base) => {
+            let (vs, ds) = gate_diff::check(cwd, base, input.base_strict);
+            out.violations.extend(vs);
+            out.diagnostics.extend(ds);
+        }
+        None => out.diagnostics.push(CheckDiagnostic {
+            rule_id: AgRuleId::AgGate001.as_str().to_string(),
+            message: "no diff base ref (--base); AG-GATE-001 diff scan NOT_RUN".to_string(),
+            required: false,
+        }),
+    }
+
+    // Waiver suppression: only waiver-eligible rules with a fully valid
+    // waiver are exempt. AG-WAIVER-001 violations are never suppressed.
+    out.violations.retain(|v| !waived.contains(&v.rule_id));
+    out
+}
+
+/// Read a text file's staged content from the index. `None` when the path is
+/// not in the index; `Some(Err(..))` when the blob exists but is not UTF-8.
+pub(crate) fn read_index_text(
+    snapshot: &IndexSnapshot,
+    cwd: &Path,
+    path: &str,
+) -> Option<Result<String, String>> {
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|e| e.path == path && !e.is_symlink() && !e.is_gitlink())?;
+    match crate::index::read_blob(cwd, &entry.oid) {
+        Ok(bytes) => Some(
+            String::from_utf8(bytes)
+                .map_err(|e| format!("{path}: staged content is not valid UTF-8: {e}")),
+        ),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_ids_match_normative_registry() {
+        let all: Vec<&str> = [
+            AgRuleId::AgCi001,
+            AgRuleId::AgCi002,
+            AgRuleId::AgCi003,
+            AgRuleId::AgGate001,
+            AgRuleId::AgWaiver001,
+        ]
+        .iter()
+        .map(|r| r.as_str())
+        .collect();
+        assert_eq!(
+            all,
+            vec![
+                "AG-CI-001",
+                "AG-CI-002",
+                "AG-CI-003",
+                "AG-GATE-001",
+                "AG-WAIVER-001"
+            ]
+        );
+    }
+
+    #[test]
+    fn waiver_eligibility_matches_registry_table() {
+        assert!(AgRuleId::AgCi001.waiver_eligible());
+        assert!(!AgRuleId::AgCi002.waiver_eligible());
+        assert!(AgRuleId::AgCi003.waiver_eligible());
+        assert!(!AgRuleId::AgGate001.waiver_eligible());
+        assert!(!AgRuleId::AgWaiver001.waiver_eligible());
+    }
+}

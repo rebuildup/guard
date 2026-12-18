@@ -430,6 +430,7 @@ mod tests {
         log.report(&Report {
             violations: Vec::new(),
             diagnostics: Vec::new(),
+            format: crate::report::Format::Text,
         });
         let directory = std::env::temp_dir().join(format!(
             "guard-invocation-log-test-{}-{}",
@@ -471,8 +472,10 @@ mod tests {
                 message: "secret source text".to_string(),
                 suggestion: None,
                 required: true,
+                ..Default::default()
             }],
             diagnostics: Vec::new(),
+            format: crate::report::Format::Text,
         });
         let directory = std::env::temp_dir().join(format!(
             "guard-invocation-log-deny-test-{}-{}",

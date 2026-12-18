@@ -7,7 +7,7 @@ use guard::doctor;
 use guard::hook;
 use guard::index;
 use guard::invocation_log::InvocationLog;
-use guard::report::Report;
+use guard::report::{Format, Report};
 use guard::rule::loader;
 use std::env;
 use std::ffi::OsString;
@@ -35,7 +35,17 @@ fn main() -> ExitCode {
             no_cache,
             all,
             emit_baseline,
-        } => run_check(&rules, &root, no_cache, all, emit_baseline.as_deref()),
+            base,
+            format,
+        } => run_check(
+            &rules,
+            &root,
+            no_cache,
+            all,
+            emit_baseline.as_deref(),
+            base.as_deref(),
+            format,
+        ),
         Invocation::Status => run_status(),
         Invocation::Doctor => {
             let (out, code) = doctor::run();
@@ -44,7 +54,7 @@ fn main() -> ExitCode {
         }
         Invocation::Invalid(argument) => {
             eprintln!(
-                "error: unrecognized argument `{}`\n\nUsage: {NAME} [--help] [--version] <command>\n\nCommands:\n  setup [--uninstall]  install or remove the global git hook shims\n  check                check the git index against the rule catalog\n  status               show configuration, catalog, and cache state\n  doctor               diagnose hook, rules, tools, and cache",
+                "error: unrecognized argument `{}`\n\nUsage: {NAME} [--help] [--version] <command>\n\nCommands:\n  setup [--uninstall]  install or remove the global git hook shims\n  check                check the git index against the rule catalog and AG-* rules\n  status               show configuration, catalog, and cache state\n  doctor               diagnose hook, rules, tools, and cache",
                 argument.to_string_lossy()
             );
             ExitCode::from(2)
@@ -65,6 +75,8 @@ enum Invocation {
         no_cache: bool,
         all: bool,
         emit_baseline: Option<PathBuf>,
+        base: Option<String>,
+        format: Format,
     },
     Status,
     Doctor,
@@ -125,6 +137,8 @@ fn parse_check(args: &[OsString]) -> Invocation {
     let mut no_cache = false;
     let mut all = false;
     let mut emit_baseline = None;
+    let mut base = None;
+    let mut format = Format::Text;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].to_string_lossy().into_owned();
@@ -142,6 +156,26 @@ fn parse_check(args: &[OsString]) -> Invocation {
                     return Invocation::Invalid(OsString::from("--root"));
                 };
                 root = PathBuf::from(v);
+            }
+            "--base" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Invocation::Invalid(OsString::from("--base"));
+                };
+                base = Some(v.to_string_lossy().into_owned());
+            }
+            "--format" => {
+                i += 1;
+                let Some(v) = args.get(i).map(|v| v.to_string_lossy().into_owned()) else {
+                    return Invocation::Invalid(OsString::from("--format"));
+                };
+                format = match v.as_str() {
+                    "text" => Format::Text,
+                    "json" => Format::Json,
+                    other => {
+                        return Invocation::Invalid(OsString::from(other));
+                    }
+                };
             }
             "--no-cache" => no_cache = true,
             "--all" => all = true,
@@ -162,6 +196,8 @@ fn parse_check(args: &[OsString]) -> Invocation {
         no_cache,
         all,
         emit_baseline,
+        base,
+        format,
     }
 }
 
@@ -191,21 +227,35 @@ fn run_check(
     no_cache: bool,
     all: bool,
     emit_baseline: Option<&Path>,
+    base: Option<&str>,
+    format: Format,
 ) -> ExitCode {
     let mut operation = InvocationLog::new(root, VERSION);
-    let code = run_check_inner(rules, root, no_cache, all, emit_baseline, &mut operation);
+    let code = run_check_inner(
+        rules,
+        root,
+        no_cache,
+        all,
+        emit_baseline,
+        base,
+        format,
+        &mut operation,
+    );
     if let Err(error) = operation.write() {
         eprintln!("guard: warning: operation log could not be written: {error}");
     }
     code
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_check_inner(
     rules: &[PathBuf],
     root: &Path,
     no_cache: bool,
     all: bool,
     emit_baseline: Option<&Path>,
+    base: Option<&str>,
+    format: Format,
     operation: &mut InvocationLog,
 ) -> ExitCode {
     let roots = match config::rule_roots(rules) {
@@ -285,8 +335,39 @@ fn run_check_inner(
     } else {
         Some(ConformanceCache::load(&git_dir))
     };
-    let (violations, diagnostics, baseline_candidates) =
+    let (mut violations, mut diagnostics, baseline_candidates) =
         checks::run_catalog(&catalog.rules, &snapshot, &mut runner, cache.as_mut());
+
+    // AG-* rules (aude-skills enforcement, ADR-0038): always-on builtin
+    // audit over the same index snapshot, merged into the same report and
+    // exit code. The diff base for AG-GATE-001 is `--base` or, in CI,
+    // `GITHUB_BASE_REF`.
+    let ag_base = base
+        .map(str::to_string)
+        .or_else(|| env::var("GITHUB_BASE_REF").ok().filter(|v| !v.is_empty()));
+    let audit_input = checks::ag::AuditInput {
+        snapshot: &snapshot,
+        base: ag_base.as_deref(),
+        base_strict: base.is_some(),
+        today: checks::ag::waiver::IsoDate::today(),
+    };
+    let audit = checks::ag::run_audit(&audit_input);
+    for v in audit.violations {
+        violations.push(crate::checks::Violation {
+            rule_id: v.rule_id.as_str().to_string(),
+            rule_title: v.rule_id.as_str().to_string(),
+            check: "ag".to_string(),
+            path: v.file,
+            condition: v.message.clone(),
+            message: v.message,
+            suggestion: None,
+            required: true,
+            line: v.line,
+            remediation_ref: Some(v.remediation_ref.to_string()),
+        });
+    }
+    diagnostics.extend(audit.diagnostics);
+
     if let Some(path) = emit_baseline {
         match guard::checks::baseline::Baseline::to_json(&baseline_candidates).and_then(|body| {
             std::fs::write(path, format!("{body}\n"))
@@ -316,6 +397,7 @@ fn run_check_inner(
     let mut report = Report {
         violations,
         diagnostics,
+        format,
     };
     if all {
         report.escalate_all();
@@ -385,7 +467,7 @@ fn run_status() -> ExitCode {
 
 fn print_help() {
     println!(
-        "{NAME} {VERSION}\n\nEnforce concrete development rules on the Git index from global git hook shims.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} setup [--uninstall]\n  {NAME} check [--rules <dir>...] [--root <path>] [--no-cache] [--all] [--emit-baseline <path>]\n  {NAME} status\n  {NAME} doctor"
+        "{NAME} {VERSION}\n\nEnforce concrete development rules on the Git index from global git hook shims.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} setup [--uninstall]\n  {NAME} check [--rules <dir>...] [--root <path>] [--no-cache] [--all] [--emit-baseline <path>] [--base <ref>] [--format text|json]\n  {NAME} status\n  {NAME} doctor"
     );
 }
 
@@ -435,6 +517,7 @@ mod tests {
                 no_cache,
                 all,
                 emit_baseline,
+                ..
             } => {
                 assert_eq!(
                     rules,
