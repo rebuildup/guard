@@ -26,6 +26,7 @@ pub mod media;
 pub mod profile;
 pub mod python;
 pub mod scratch;
+pub mod secrets;
 pub mod waiver;
 pub mod workflow;
 
@@ -42,6 +43,8 @@ pub enum AgRuleId {
     AgCi002,
     AgCi003,
     AgGate001,
+    AgSec001,
+    AgSec002,
     AgPy001,
     AgMedia001,
     AgTmp001,
@@ -55,6 +58,8 @@ impl AgRuleId {
             Self::AgCi002 => "AG-CI-002",
             Self::AgCi003 => "AG-CI-003",
             Self::AgGate001 => "AG-GATE-001",
+            Self::AgSec001 => "AG-SEC-001",
+            Self::AgSec002 => "AG-SEC-002",
             Self::AgPy001 => "AG-PY-001",
             Self::AgMedia001 => "AG-MEDIA-001",
             Self::AgTmp001 => "AG-TMP-001",
@@ -69,6 +74,8 @@ impl AgRuleId {
             "AG-CI-002" => Self::AgCi002,
             "AG-CI-003" => Self::AgCi003,
             "AG-GATE-001" => Self::AgGate001,
+            "AG-SEC-001" => Self::AgSec001,
+            "AG-SEC-002" => Self::AgSec002,
             "AG-PY-001" => Self::AgPy001,
             "AG-MEDIA-001" => Self::AgMedia001,
             "AG-TMP-001" => Self::AgTmp001,
@@ -88,7 +95,8 @@ impl AgRuleId {
     /// `.config/python-exceptions.json` backed by an Accepted project-local
     /// ADR, which the check itself validates fail-closed.
     /// `AG-CI-001`, `AG-CI-003` and `AG-TMP-001` allow issue+expiry waivers.
-    /// `AG-CI-002` and `AG-WAIVER-001` never allow waivers, `AG-GATE-001`
+    /// `AG-CI-002`, `AG-SEC-001`, `AG-SEC-002` and `AG-WAIVER-001` never
+    /// allow waivers, `AG-GATE-001`
     /// does not allow a repo-level (per-rule) waiver — only per-item
     /// justification comments, which the check itself evaluates — and
     /// `AG-MEDIA-001` uses `.config/media-exceptions.json` with
@@ -105,6 +113,7 @@ impl AgRuleId {
                 "aude-skills/skills/quality-gate/references/verification-stage-placement.md"
             }
             Self::AgGate001 => "aude-skills/skills/quality-gate/references/gate-honesty.md",
+            Self::AgSec001 | Self::AgSec002 => "aude-skills/skills/secrets-management/SKILL.md",
             Self::AgPy001 => "aude-skills/skills/quality-gate/references/python-guard.md",
             Self::AgMedia001 => {
                 "aude-skills/skills/quality-gate/references/evidence-and-media-lifecycle.md"
@@ -294,6 +303,16 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
         out.push_violation(v);
     }
 
+    // AG-SEC-001 / AG-SEC-002: plaintext secret files, the `.gitignore`
+    // ignore contract, and high-confidence secret tokens. Both rules are
+    // never waiver-eligible, so the suppression pass below never applies.
+    for v in secrets::check_files(input.snapshot, cwd, &mut out) {
+        out.push_violation(v);
+    }
+    for v in secrets::check_tokens(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
     // Waiver suppression: only waiver-eligible rules with a fully valid
     // waiver are exempt. AG-WAIVER-001 violations are never suppressed.
     out.violations.retain(|v| !waived.contains(&v.rule_id));
@@ -331,6 +350,10 @@ mod tests {
             AgRuleId::AgCi002,
             AgRuleId::AgCi003,
             AgRuleId::AgGate001,
+            AgRuleId::AgSec001,
+            AgRuleId::AgSec002,
+            AgRuleId::AgMedia001,
+            AgRuleId::AgTmp001,
             AgRuleId::AgPy001,
             AgRuleId::AgWaiver001,
         ]
@@ -344,6 +367,10 @@ mod tests {
                 "AG-CI-002",
                 "AG-CI-003",
                 "AG-GATE-001",
+                "AG-SEC-001",
+                "AG-SEC-002",
+                "AG-MEDIA-001",
+                "AG-TMP-001",
                 "AG-PY-001",
                 "AG-WAIVER-001"
             ]
@@ -356,6 +383,8 @@ mod tests {
         assert!(!AgRuleId::AgCi002.waiver_eligible());
         assert!(AgRuleId::AgCi003.waiver_eligible());
         assert!(!AgRuleId::AgGate001.waiver_eligible());
+        assert!(!AgRuleId::AgSec001.waiver_eligible());
+        assert!(!AgRuleId::AgSec002.waiver_eligible());
         assert!(!AgRuleId::AgPy001.waiver_eligible());
         assert!(!AgRuleId::AgMedia001.waiver_eligible());
         assert!(AgRuleId::AgTmp001.waiver_eligible());
