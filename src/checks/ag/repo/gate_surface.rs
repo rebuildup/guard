@@ -39,9 +39,11 @@ pub fn check(
     else {
         return (Vec::new(), diagnostics);
     };
-    let name_status =
-        crate::checks::ag::gate_diff::git_out(cwd, &["diff", "--name-status", "-z", &base_commit, "HEAD"])
-            .unwrap_or_default();
+    let name_status = crate::checks::ag::gate_diff::git_out(
+        cwd,
+        &["diff", "--name-status", "-z", &base_commit, "HEAD"],
+    )
+    .unwrap_or_default();
     let violations = crate::checks::ag::gate_diff::parse_name_status(&name_status)
         .iter()
         .filter(|(status, path)| {
