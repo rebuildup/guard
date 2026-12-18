@@ -36,6 +36,10 @@ pub struct Violation {
     pub message: String,
     /// Optional concrete fix suggestion.
     pub suggestion: Option<String>,
+    /// Concrete, imperative remediation step for the agent to execute
+    /// immediately (structured output contract `action`). Set for AG-* rules;
+    /// non-AG violations keep their optional `suggestion`.
+    pub action: Option<String>,
     /// 1-based line number when the finding is line-scoped; `None` for
     /// file/repo-scoped findings.
     pub line: Option<u32>,

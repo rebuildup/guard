@@ -362,6 +362,7 @@ fn run_check_inner(
             condition: v.message.clone(),
             message: v.message,
             suggestion: None,
+            action: Some(v.action.to_string()),
             required,
             line: v.line,
             remediation_ref: Some(v.remediation_ref.to_string()),
@@ -375,7 +376,8 @@ fn run_check_inner(
                 .map_err(|e| format!("failed to write {}: {e}", path.display()))
         }) {
             Ok(()) => eprintln!(
-                "guard: wrote {} baseline entr{} to {}",
+                "guard: wrote {} baseline entr{} to {} (baselines never apply to \
+                 AG-* rules and must not be used to hide technical debt)",
                 baseline_candidates.len(),
                 if baseline_candidates.len() == 1 {
                     "y"
@@ -468,7 +470,15 @@ fn run_status() -> ExitCode {
 
 fn print_help() {
     println!(
-        "{NAME} {VERSION}\n\nEnforce concrete development rules on the Git index from global git hook shims.\n\nUsage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} setup [--uninstall]\n  {NAME} check [--rules <dir>...] [--root <path>] [--no-cache] [--all] [--emit-baseline <path>] [--base <ref>] [--format text|json]\n  {NAME} status\n  {NAME} doctor"
+        "{NAME} {VERSION}\n\n\
+         Enforce concrete development rules on the Git index from global git hook shims.\n\n\
+         Usage:\n  {NAME} --help\n  {NAME} --version\n  {NAME} setup [--uninstall]\n  \
+         {NAME} check [--rules <dir>...] [--root <path>] [--no-cache] [--all] \
+         [--emit-baseline <path>] [--base <ref>] [--format text|json]\n  \
+         {NAME} status\n  {NAME} doctor\n\n\
+         `--emit-baseline` records baseline entries for external rule checks only. \
+         Baselines never apply to `AG-*` rules and must not be used to hide \
+         technical debt."
     );
 }
 

@@ -54,7 +54,7 @@ pub fn check(
             AgViolation::new(
                 AgRuleId::AgGate002,
                 path,
-                "protected gate-defining surface modified on the base..HEAD diff without an explicit authorization (valid AG-GATE-002 waiver required)",
+                "protected gate-defining surface modified on the base..HEAD diff without explicit authorization; agent-initiated `waivers:` additions to bypass a block are prohibited — obtain explicit user-approved authorization (AG-GATE-002 waiver with Issue and expiry) or fix the underlying violation instead",
             )
         })
         .collect();

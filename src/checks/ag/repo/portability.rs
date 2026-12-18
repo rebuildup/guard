@@ -93,7 +93,7 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
                     AgRuleId::AgPort001,
                     &entry.path,
                     format!(
-                        "machine/user-specific absolute path detected ({kind}); personal environment state must not leak into tracked files — use repo-relative or environment-provided paths (fixture strings may use the waiver channel)"
+                        "machine/user-specific absolute path detected ({kind}); personal environment state must not leak into tracked files — use repo-relative or environment-provided paths"
                     ),
                 )
                 .at_line(line),

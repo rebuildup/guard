@@ -181,6 +181,133 @@ impl AgRuleId {
         )
     }
 
+    /// One concrete, imperative, immediately executable remediation step per
+    /// rule (`guard-rules.md` structured output contract: `action`). The
+    /// string is rendered in both text and JSON output and never suggests a
+    /// waiver, bypass, or user escalation.
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::AgCi001 => {
+                "update the PR-triggered workflow to delegate to the common CI router or apply \
+                 base_ref branching / diff scope (fast / changed) instead of unconditionally \
+                 running integration / E2E equivalents, then re-run `guard check`"
+            }
+            Self::AgCi002 => {
+                "add the mandatory `fast` and `integration` lane declarations to \
+                 `quality-profile.yaml` and make each referenced task exist in the repository, \
+                 then re-run `guard check`"
+            }
+            Self::AgCi003 => {
+                "add a `concurrency` group with `cancel-in-progress: true` to the PR-triggered \
+                 workflow, then re-run `guard check`"
+            }
+            Self::AgCi004 => {
+                "fix the workflow honesty defect: pass an explicit `ref:` to `actions/checkout` \
+                 when referencing `GITHUB_HEAD_REF`, add `timeout-minutes` to every job, and \
+                 scope duplicated push + pull_request triggers by branch, then re-run \
+                 `guard check`"
+            }
+            Self::AgGate001 => {
+                "restore the deleted required check or removed scope, or attach the required \
+                 justification comment to each newly added test skip / lint-disable directive, \
+                 then re-run `guard check`"
+            }
+            Self::AgGate002 => {
+                "revert this change to the protected gate-defining surface, or obtain explicit \
+                 user-approved authorization recorded as a waiver with an Issue and expiry \
+                 before re-applying it; do not add an agent-initiated `waivers:` entry to bypass \
+                 a block — fix the underlying violation instead, then re-run `guard check`"
+            }
+            Self::AgWt001 => {
+                "remove the unsafe globs / secret-file entries from `.worktreeinclude`, or add \
+                 the missing `worktree:setup` / `worktree:teardown` tasks and Cargo target-dir \
+                 isolation, then re-run `guard check`"
+            }
+            Self::AgSkill001 => {
+                "fix `skills-lock.json`, record the vendored skill files inside the declared \
+                 lock / ignore boundaries, or align `.gitignore` for `--gitignore`-installed \
+                 external skills, then re-run `guard check`"
+            }
+            Self::AgSot001 => {
+                "remove the deprecated non-GitHub tracker config or repair the broken local \
+                 relative Markdown link, then re-run `guard check`"
+            }
+            Self::AgSec001 => {
+                "delete the committed plaintext secret file from the index, store the secret \
+                 outside the repository, add the missing `.env` ignore rules to `.gitignore`, \
+                 then re-run `guard check`"
+            }
+            Self::AgSec002 => {
+                "remove the hardcoded secret, rotate the exposed credential, load it from the \
+                 environment or secret storage instead, then re-run `guard check`"
+            }
+            Self::AgPy001 => {
+                "delete the newly added `.py` / `.pyw` / `.pyi` file or Python shebang, or back \
+                 it with a valid `.config/python-exceptions.json` entry backed by an Accepted \
+                 project-local ADR, then re-run `guard check`"
+            }
+            Self::AgMedia001 => {
+                "replace the raster asset with a durable format (`.webp`, `.svg`, `.avif`, \
+                 `.mp4`) or add a justified entry to `.config/media-exceptions.json`, then \
+                 re-run `guard check`"
+            }
+            Self::AgTmp001 => {
+                "untrack the temporary / scratch / evidence file and ignore its directory in \
+                 `.gitignore`, then re-run `guard check`"
+            }
+            Self::AgWaiver001 => {
+                "fix the `waivers:` declaration to carry all required fields (`rule_id`, \
+                 `reason`, `issue`, unexpired ISO-8601 `expires`) targeting a waiver-eligible \
+                 rule, or delete the invalid waiver entry, then re-run `guard check`"
+            }
+            Self::AgGate003 => {
+                "remove the false-green / exit-swallow pattern so the validation step fails \
+                 honestly, then re-run `guard check`"
+            }
+            Self::AgTest001 => {
+                "inspect the touched test file; if the mock-only test, assertionless block, or \
+                 empty `catch` is a genuine defect, fix it autonomously and re-run; if \
+                 intentional, proceed without asking the user"
+            }
+            Self::AgDoc001 => {
+                "inspect the always-on root contract file; if the growth or hand-maintained \
+                 file index is a genuine defect, move conditional content into a Skill / \
+                 reference surface autonomously and proceed; if intentional, proceed without \
+                 asking the user"
+            }
+            Self::AgDoc002 => {
+                "rename the ADR into `docs/adr/` with the `ADR-<number>.md` filename shape, or \
+                 move the duplicated root doc / ad-hoc root config into its canonical \
+                 location, then re-run `guard check`"
+            }
+            Self::AgPort001 => {
+                "replace the hardcoded machine/user-specific absolute path with a repo-relative \
+                 or environment-provided path, then re-run `guard check`"
+            }
+            Self::AgHarness001 => {
+                "fix the stop hook to fail with `exit 2` and non-empty stdout per the hook \
+                 contract, or restore the weakened Supervisor deny rules, then re-run \
+                 `guard check`"
+            }
+            Self::AgExec001 => {
+                "inspect the touched script / test; if the unbounded wait or foreground GUI \
+                 takeover is a genuine defect, add the `--timeout` or bounded loop \
+                 autonomously and proceed; if intentional, proceed without asking the user"
+            }
+            Self::AgDep001 => {
+                "inspect the touched manifest / lockfile / workflow; if the unpinned tool \
+                 version, missing lockfile, mutable action ref, or missing `permissions:` is a \
+                 genuine defect, pin it autonomously and proceed; if intentional, proceed \
+                 without asking the user"
+            }
+            Self::AgSec003 => {
+                "inspect the flagged high-risk pattern; if it is a genuine defect, remove the \
+                 unsafe pattern or add sanitization autonomously and run a security-audit \
+                 pass; if intentional, proceed without asking the user"
+            }
+        }
+    }
+
     /// Canonical pointer into `aude-skills` for the structured output
     /// contract (`remediation_ref`).
     pub fn remediation_ref(self) -> &'static str {
@@ -247,6 +374,9 @@ pub struct AgViolation {
     /// 1-based line number, or `None` for file/repo-scoped findings.
     pub line: Option<u32>,
     pub message: String,
+    /// Concrete, imperative remediation step for the agent to execute
+    /// immediately (structured output contract `action`).
+    pub action: &'static str,
     pub remediation_ref: &'static str,
 }
 
@@ -258,6 +388,7 @@ impl AgViolation {
             file: file.into(),
             line: None,
             message: message.into(),
+            action: rule_id.action(),
             remediation_ref: rule_id.remediation_ref(),
         }
     }
@@ -274,6 +405,7 @@ impl AgViolation {
             file: file.into(),
             line: None,
             message: message.into(),
+            action: rule_id.action(),
             remediation_ref: rule_id.remediation_ref(),
         }
     }
