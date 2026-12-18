@@ -2297,3 +2297,331 @@ fn wt001_valid_waiver_suppresses_and_expired_does_not() {
             .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
     );
 }
+
+// ---- AG-DEP-001 / AG-SEC-003 (issue #125, warning hints) ----
+
+// Fixture trigger literals are assembled from fragments so this test file
+// contains no contiguous high-risk pattern shape (AG-SEC-003 scans guard's
+// own sources too; warning rules are never waiver-eligible).
+const FIX_EVAL: &str = concat!("ev", "al(");
+const FIX_INNER_HTML: &str = concat!("dangerouslySet", "InnerHTML");
+const FIX_CHMOD: &str = concat!("chmod ", "777");
+const FIX_NO_VERIFY: &str = concat!("--no-", "verify");
+const FIX_HTTP: &str = concat!("ht", "tp://api.example.com/v1");
+const FIX_HTTPS: &str = concat!("ht", "tps://api.example.com/v1");
+
+/// Workflow that satisfies AG-CI-001/AG-CI-003/AG-CI-004 (router delegation,
+/// concurrency, timeout, SHA-pinned Action, top-level permissions).
+const CLEAN_WORKFLOW: &str = "\
+name: router
+on: [workflow_call]
+permissions: read-all
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: mise run validate:fast
+";
+
+const MUTABLE_ACTION_WORKFLOW: &str = "\
+name: ci
+on: [push]
+permissions: read-all
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@main
+      - uses: actions/setup-node@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+";
+
+#[test]
+fn dep001_mise_latest_tool_version_warns() {
+    let f = Fixture::new();
+    f.stage(
+        "mise.toml",
+        "[tools]\nbun = \"latest\"\nrust = \"1.100.1\"\n",
+    );
+    let v = f.violations_of(AgRuleId::AgDep001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("latest"), "{v:?}");
+    assert_eq!(v[0].line, Some(2));
+    // Warning hint: advisory severity, never blocking.
+    assert_eq!(v[0].severity, guard::checks::ag::Severity::Warning);
+    assert!(!v[0].required());
+}
+
+#[test]
+fn dep001_mise_pinned_tool_versions_pass() {
+    let f = Fixture::new();
+    f.stage("mise.toml", MISE_TOML);
+    assert!(f.violations_for(None, AgRuleId::AgDep001).is_empty());
+}
+
+#[test]
+fn dep001_missing_lockfile_warns() {
+    let f = Fixture::new();
+    f.stage("package.json", "{\"name\": \"x\"}");
+    let v = f.violations_of(AgRuleId::AgDep001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("lockfile"), "{v:?}");
+
+    let f2 = Fixture::new();
+    f2.stage("package.json", "{\"name\": \"x\"}");
+    f2.stage("bun.lock", "");
+    assert!(f2.violations_for(None, AgRuleId::AgDep001).is_empty());
+}
+
+#[test]
+fn dep001_cargo_manifest_without_lockfile_warns() {
+    let f = Fixture::new();
+    f.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+    let v = f.violations_of(AgRuleId::AgDep001);
+    assert_eq!(v.len(), 1, "{v:?}");
+
+    let f2 = Fixture::new();
+    f2.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+    f2.stage("Cargo.lock", "# placeholder lock\n");
+    assert!(f2.violations_for(None, AgRuleId::AgDep001).is_empty());
+}
+
+#[test]
+fn dep001_nested_manifest_shares_root_lockfile() {
+    let f = Fixture::new();
+    f.stage("package.json", "{\"name\": \"x\"}");
+    f.stage("packages/app/package.json", "{\"name\": \"app\"}");
+    f.stage("bun.lock", "");
+    assert!(f.violations_for(None, AgRuleId::AgDep001).is_empty());
+}
+
+#[test]
+fn dep001_mutable_branch_action_warns() {
+    let f = Fixture::new();
+    f.stage(".github/workflows/ci.yml", MUTABLE_ACTION_WORKFLOW);
+    let v = f.violations_of(AgRuleId::AgDep001);
+    let mutable: Vec<_> = v
+        .iter()
+        .filter(|x| x.message.contains("mutable branch"))
+        .collect();
+    assert_eq!(mutable.len(), 2, "{v:?}");
+    assert_eq!(mutable[0].line, Some(9));
+    assert_eq!(mutable[1].line, Some(10));
+    assert!(mutable.iter().all(|x| !x.required()));
+}
+
+#[test]
+fn dep001_clean_workflow_passes() {
+    let f = Fixture::new();
+    f.stage(".github/workflows/ci-router.yml", CLEAN_WORKFLOW);
+    assert!(f.violations_for(None, AgRuleId::AgDep001).is_empty());
+}
+
+#[test]
+fn dep001_missing_permissions_warns() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        "name: ci\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: echo ok\n",
+    );
+    let v = f.violations_of(AgRuleId::AgDep001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("permissions:"), "{v:?}");
+}
+
+#[test]
+fn dep001_waiver_declaration_is_itself_a_violation() {
+    let f = Fixture::new();
+    f.stage("package.json", "{\"name\": \"x\"}");
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-DEP-001\"\n    reason: reproducibility handled elsewhere\n    issue: \"rebuildup/guard#125\"\n    expires: \"2027-03-31\"\n",
+        ),
+    );
+    let out = f.audit(None);
+    // Warning rules are "N/A (warning)" in the registry: declaring the
+    // waiver is an AG-WAIVER-001 violation and suppresses nothing.
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001
+                && v.message.contains("does not allow waivers")),
+        "{:?}",
+        out.violations
+    );
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgDep001)
+    );
+}
+
+#[test]
+fn dep001_binary_reports_warning_with_zero_exit() {
+    let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage("package.json", "{\"name\": \"x\"}");
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "warning hints keep exit code 0");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-DEP-001"
+            && v["severity"] == "warning"
+            && v["file"] == "package.json"
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("security-maintenance")),
+        "{parsed}"
+    );
+}
+
+#[test]
+fn sec003_risky_patterns_warn() {
+    let f = Fixture::new();
+    f.stage(
+        "src/app.jsx",
+        &format!("el.{FIX_INNER_HTML} = html;\nexport const run = () => {FIX_EVAL}code);\n"),
+    );
+    f.stage(
+        "scripts/setup.sh",
+        &format!("{FIX_CHMOD} /opt/app\ngit commit {FIX_NO_VERIFY} -m x\n"),
+    );
+    let v = f.violations_of(AgRuleId::AgSec003);
+    assert_eq!(v.len(), 4, "{v:?}");
+    assert!(
+        v.iter()
+            .all(|x| x.severity == guard::checks::ag::Severity::Warning)
+    );
+    assert!(v.iter().all(|x| !x.required()));
+    assert!(
+        v.iter()
+            .all(|x| x.remediation_ref.contains("security-audit"))
+    );
+}
+
+#[test]
+fn sec003_plaintext_http_endpoint_warns_https_passes() {
+    let f = Fixture::new();
+    f.stage("src/client.go", &format!("let u = \"{FIX_HTTP}\";\n"));
+    let v = f.violations_of(AgRuleId::AgSec003);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("http"), "{v:?}");
+
+    let f2 = Fixture::new();
+    f2.stage("src/client.go", &format!("let u = \"{FIX_HTTPS}\";\n"));
+    assert!(f2.violations_for(None, AgRuleId::AgSec003).is_empty());
+}
+
+#[test]
+fn sec003_clean_source_passes() {
+    let f = Fixture::new();
+    f.stage(
+        "src/lib.ts",
+        "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
+    );
+    f.stage("scripts/build.sh", "cargo build --locked\n");
+    assert!(f.violations_for(None, AgRuleId::AgSec003).is_empty());
+}
+
+#[test]
+fn sec003_hook_bypass_is_scoped_out_of_test_infrastructure() {
+    let f = Fixture::new();
+    f.stage(
+        "tests/fixture.sh",
+        &format!("git commit {FIX_NO_VERIFY} -m x\n"),
+    );
+    // Non-test sources still report the pattern.
+    let f2 = Fixture::new();
+    f2.stage(
+        "scripts/commit.sh",
+        &format!("git commit {FIX_NO_VERIFY} -m x\n"),
+    );
+    let v2 = f2.violations_of(AgRuleId::AgSec003);
+    assert_eq!(v2.len(), 1, "{v2:?}");
+    // Comment lines are prose, not executable code.
+    let f3 = Fixture::new();
+    f3.stage(
+        "docs/tool.sh",
+        &format!("# never run `git commit {FIX_NO_VERIFY}`\n"),
+    );
+    assert!(f3.violations_for(None, AgRuleId::AgSec003).is_empty());
+}
+
+#[test]
+fn sec003_waiver_declaration_is_itself_a_violation() {
+    let f = Fixture::new();
+    f.stage("src/app.js", &format!("{FIX_EVAL}x);\n"));
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-SEC-003\"\n    reason: reviewed finding\n    issue: \"rebuildup/guard#125\"\n    expires: \"2027-03-31\"\n",
+        ),
+    );
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001
+                && v.message.contains("does not allow waivers")),
+        "{:?}",
+        out.violations
+    );
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgSec003)
+    );
+}
+
+#[test]
+fn sec003_binary_reports_warning_with_zero_exit() {
+    let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage("src/app.js", &format!("{FIX_EVAL}x);\n"));
+    let config = f.root.join(".guard-config/rules");
+    fs::create_dir_all(&config).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_guard"))
+        .args(["check", "--format", "json", "--no-cache"])
+        .current_dir(&f.root)
+        .env("GUARD_CONFIG_DIR", f.root.join(".guard-config"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "warning-only run exits 0");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
+    let violations = parsed["violations"].as_array().unwrap();
+    assert!(
+        violations.iter().any(|v| v["rule_id"] == "AG-SEC-003"
+            && v["severity"] == "warning"
+            && v["remediation_ref"]
+                .as_str()
+                .unwrap()
+                .contains("security-audit")),
+        "{parsed}"
+    );
+    assert!(
+        !violations.iter().any(|v| v["severity"] == "error"),
+        "{parsed}"
+    );
+}

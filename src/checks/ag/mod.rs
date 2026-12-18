@@ -11,14 +11,15 @@
 //! 1. Add one variant to [`AgRuleId`] (and `as_str` / `waiver_eligible` /
 //!    `remediation_ref` arms).
 //! 2. Add one new module under `src/checks/ag/ci/` (CI / workflow / gate
-//!    rules) or `src/checks/ag/repo/` (repository-content rules) with a
+//!    rules), `src/checks/ag/quality/` (quality & security hint rules), or
+//!    `src/checks/ag/repo/` (repository-content rules) with a
 //!    `check(...) -> Vec<AgViolation>` function, plus one `pub mod` row in
 //!    that subgroup's `mod.rs`.
 //! 3. Add one dispatch arm in [`run_audit`].
 //! 4. Add a row to `docs/rule-catalog.md` (and the waiver-eligibility table
 //!    in the module docs here if waivers apply).
 //!
-//! Both subgroups count against the personal/structure file-limit rule, so
+//! All subgroups count against the personal/structure file-limit rule, so
 //! a subgroup that approaches ten direct files is split further instead of
 //! dropping new modules at the `ag/` top level.
 //!
@@ -28,6 +29,7 @@
 //! `quality-profile.yaml` `waivers:` list (AG-WAIVER-001).
 
 pub mod ci;
+pub mod quality;
 pub mod repo;
 pub mod waiver;
 
@@ -36,6 +38,7 @@ pub mod waiver;
 // know which subgroup a checker lives in. New checkers are added to the
 // matching subgroup's `pub use` list here.
 pub use ci::{gate_diff, profile, workflow, workflow_honesty};
+pub use quality::{dep_pinning, sec_hints};
 pub use repo::{gate_surface, media, python, scratch, secrets, skill_lock, sot, worktree_hygiene};
 
 use crate::checks::CheckDiagnostic;
@@ -62,6 +65,8 @@ pub enum AgRuleId {
     AgMedia001,
     AgTmp001,
     AgWaiver001,
+    AgDep001,
+    AgSec003,
 }
 
 impl AgRuleId {
@@ -82,6 +87,8 @@ impl AgRuleId {
             Self::AgMedia001 => "AG-MEDIA-001",
             Self::AgTmp001 => "AG-TMP-001",
             Self::AgWaiver001 => "AG-WAIVER-001",
+            Self::AgDep001 => "AG-DEP-001",
+            Self::AgSec003 => "AG-SEC-003",
         }
     }
 
@@ -103,6 +110,8 @@ impl AgRuleId {
             "AG-MEDIA-001" => Self::AgMedia001,
             "AG-TMP-001" => Self::AgTmp001,
             "AG-WAIVER-001" => Self::AgWaiver001,
+            "AG-DEP-001" => Self::AgDep001,
+            "AG-SEC-003" => Self::AgSec003,
             _ => return None,
         })
     }
@@ -117,6 +126,12 @@ impl AgRuleId {
     /// check itself evaluates, and `AG-MEDIA-001` uses
     /// `.config/media-exceptions.json` with justification instead of
     /// waivers.
+    ///
+    /// Warning rules (severity `warning`, `required: false`) are never
+    /// waiver-eligible — the registry marks their Waiver column
+    /// "N/A (warning)"; in this batch that covers `AG-DEP-001` and
+    /// `AG-SEC-003`. Declaring a waiver for any warning or other
+    /// non-eligible rule is an AG-WAIVER-001 violation.
     ///
     /// `AG-PY-001` suppressions do not go through the waiver contract at all:
     /// the only accepted exemption is an entry in
@@ -157,22 +172,27 @@ impl AgRuleId {
             }
             Self::AgTmp001 => "aude-skills/skills/onboarding/references/temporary-artifacts.md",
             Self::AgWaiver001 => "aude-skills/docs/adr/ADR-0038.md",
+            Self::AgDep001 => "aude-skills/skills/security-maintenance/SKILL.md",
+            Self::AgSec003 => "aude-skills/skills/security-audit/SKILL.md",
         }
     }
 }
 
-/// Severity per the structured output contract. AG-* rules are `required`
-/// rules, so their violations are always `error`; the field exists so the
-/// emitted structure matches `guard-rules.md` verbatim.
+/// Severity per the structured output contract, mirroring the
+/// `guard-rules.md` registry column: `error` ("error (required: true)")
+/// rules fail the run; `warning` ("warning (required: false, hint)") rules
+/// are pre-commit hints that keep exit code 0 (`--all` escalates them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Error,
+    Warning,
 }
 
 impl Severity {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Error => "error",
+            Self::Warning => "warning",
         }
     }
 }
@@ -206,6 +226,21 @@ impl AgViolation {
     pub fn at_line(mut self, line: u32) -> Self {
         self.line = Some(line);
         self
+    }
+
+    pub fn warning(rule_id: AgRuleId, file: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            rule_id,
+            severity: Severity::Warning,
+            file: file.into(),
+            line: None,
+            message: message.into(),
+            remediation_ref: rule_id.remediation_ref(),
+        }
+    }
+
+    pub fn required(&self) -> bool {
+        self.severity == Severity::Error
     }
 }
 
@@ -382,6 +417,17 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
         out.push_violation(v);
     }
 
+    // AG-DEP-001: dependency pinning & supply-chain hints (warnings only;
+    // never waiver-eligible, so the suppression pass below never applies).
+    for v in quality::dep_pinning::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
+    // AG-SEC-003: high-risk code pattern security hints (warnings only).
+    for v in quality::sec_hints::check(input.snapshot, cwd) {
+        out.push_violation(v);
+    }
+
     // Waiver suppression: only waiver-eligible rules with a fully valid
     // waiver are exempt. AG-WAIVER-001 violations are never suppressed.
     out.violations.retain(|v| !waived.contains(&v.rule_id));
@@ -481,6 +527,8 @@ mod tests {
             AgRuleId::AgTmp001,
             AgRuleId::AgPy001,
             AgRuleId::AgWaiver001,
+            AgRuleId::AgDep001,
+            AgRuleId::AgSec003,
         ]
         .iter()
         .map(|r| r.as_str())
@@ -502,7 +550,9 @@ mod tests {
                 "AG-MEDIA-001",
                 "AG-TMP-001",
                 "AG-PY-001",
-                "AG-WAIVER-001"
+                "AG-WAIVER-001",
+                "AG-DEP-001",
+                "AG-SEC-003"
             ]
         );
     }
@@ -524,5 +574,9 @@ mod tests {
         assert!(!AgRuleId::AgMedia001.waiver_eligible());
         assert!(AgRuleId::AgTmp001.waiver_eligible());
         assert!(!AgRuleId::AgWaiver001.waiver_eligible());
+        // Warning rules ("N/A (warning)" in the registry) are never
+        // waiver-eligible.
+        assert!(!AgRuleId::AgDep001.waiver_eligible());
+        assert!(!AgRuleId::AgSec003.waiver_eligible());
     }
 }

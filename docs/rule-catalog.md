@@ -44,6 +44,8 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 | `AG-SEC-002` | 追跡ファイル（staged 内容） | 秘密鍵 header (`-----BEGIN ... PRIVATE KEY-----`) や主要 API トークン形式 (GitHub PAT / AWS key 等) の高信頼パターンが追跡対象ファイルの内容に検出 | 不可 | 同上 |
 | `AG-WAIVER-001` | `waivers` 宣言 | `rule_id` / `reason` / `issue` / `expires` の欠落、不正・期限切れの `expires`、Waiver 不可ルールへの適用 | 不可 | [ADR-0038](https://github.com/rebuildup/aude-skills/blob/main/docs/adr/ADR-0038.md) |
 | `AG-WT-001` | `.worktreeinclude`, `mise.toml`, Cargo config | `.worktreeinclude` が `.env` / 秘密鍵 file や広域 unsafe glob を含む、または worktree 運用設定を持つ Rust リポジトリで `worktree:setup`/`worktree:teardown` entry point や Cargo target-dir 分離が欠落 | 可 (issue + 期限) | [worktree-workflow](https://github.com/rebuildup/aude-skills/blob/main/skills/worktree-workflow/SKILL.md) |
+| `AG-DEP-001` | `mise.toml`, lockfile, `.github/workflows/*.yml` | 依存ピン留め hint: `mise.toml` の `[tools]` で `"latest"` 指定、root マニフェストに対する lockfile 欠落 (`package.json` → `bun.lock` / `bun.lockb` / `package-lock.json`、`Cargo.toml` → `Cargo.lock`)、サードパーティ GitHub Action の可変 branch 参照 (`@main` / `@master`)、workflow の top-level `permissions:` 未宣言。すべて warning hint で run は失敗しない | 不可 (warning) | [security-maintenance](https://github.com/rebuildup/aude-skills/blob/main/skills/security-maintenance/SKILL.md) |
+| `AG-SEC-003` | ステージ済み source & scripts | セキュリティ hint: `eval(`、`github.event` context の shell 二重引用符内直接展開、`dangerouslySetInnerHTML`、`chmod 777`、`--no-verify`、平文 `http://` 外部 endpoint。コメント行・`tests/**`・Rust `#[cfg(test)]` テスト module は対象外。すべて warning hint で run は失敗しない | 不可 (warning) | [security-audit](https://github.com/rebuildup/aude-skills/blob/main/skills/security-audit/SKILL.md) |
 
 ### 実装上の適用条件
 
@@ -64,6 +66,9 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 - `AG-SEC-001` の secret ファイル判定は basename を index の任意の深さで比較する（`config/.env` も対象）。`.gitignore` 契約は root の `.gitignore` のみを評価し、未追跡のときも違反とする。コメント行・空行・否定 (`!`) rule は契約を満たさない。
 - `AG-SEC-002` は高信頼パターン（秘密鍵 header、GitHub PAT、AWS key、Slack / Google / Stripe / npm / OpenAI トークン等の固定 prefix 形式）のみを使用し、entropy 推定や汎用 keyword 推測は行わない。AG-SEC-001 で名前により拒否されるファイルと契約用 placeholder ファイル (`.env.example` 等) は内容スキャン対象外とする。非 UTF-8（binary）内容はスキャンしない。
 - `AG-SEC-001` / `AG-SEC-002` の違反メッセージは path・行番号・種別のみを含み、secret 値そのものは出力しない (FR-3)。`quality-profile.yaml` にこれらの rule への waiver を宣言した場合は AG-WAIVER-001 違反になる。
+- `AG-DEP-001` / `AG-SEC-003` は warning hint (`required: false`) であり、検出時も exit code は 0 のまま (`--all` で escalation)。`quality-profile.yaml` にこれらの warning rule への waiver を宣言した場合は AG-WAIVER-001 違反になる。
+- `AG-DEP-001` の lockfile 欠落判定は root 直下の manifest のみを対象にする (workspace member / sub-package は各 ecosystem の慣行上 root lockfile を共有する)。`mise.toml` の判定は `[tools]` section 内の tool 値が厳密に `latest` (quoted string または inline table の `version = "latest"`) のときだけ発火する。Action 参照は `.github/workflows/*.yml` の `uses:` 行を対象にし、`./` 始まりの local 参照と `docker://` は third-party とみなさない。不正な workflow YAML は AG-CI-004 が既に fail-closed で報告するため、ここでは追加 diagnostic を出さない。
+- `AG-SEC-003` の走査対象は拡張子が source / script (`ts` / `js` / `py` / `rs` / `sh` / `yml` 等) の tracked file に限る (`.md` 等の prose は対象外)。`--no-verify` は test infrastructure (`tests/**` と Rust `#[cfg(test)]` test module body) を対象外とする (test fixture の commit は正当に flag を使用する)。非 UTF-8 内容は AG-SEC-002 と同様に走査しない。
 
 ## engine 判定の根拠
 
