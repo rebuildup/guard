@@ -168,10 +168,11 @@ fn check_lane_command(
     // Path-like tokens (e.g. `scripts/check.sh`) must be tracked files.
     for token in &tokens {
         let token = token.trim_matches(|c| c == '"' || c == '\'');
-        let Some(rel) = token.strip_prefix("./") else {
+        if !looks_like_path(token) {
             continue;
-        };
-        if looks_like_path(rel) && !snapshot.entries.iter().any(|e| e.path == rel) {
+        }
+        let rel = token.strip_prefix("./").unwrap_or(token);
+        if !snapshot.entries.iter().any(|e| e.path == rel) {
             violations.push(fail(format!(
                 "lane `{lane}` references `{rel}`, which is not tracked in the index"
             )));
