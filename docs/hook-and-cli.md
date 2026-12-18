@@ -6,7 +6,7 @@
 
 ```
 guard setup [--uninstall]   # global git hook shims の導入/撤去
-guard check [--rules <dir>...] [--root <path>] [--no-cache] [--all] [--emit-baseline <path>]
+guard check [--rules <dir>...] [--root <path>] [--no-cache] [--all] [--emit-baseline <path>] [--base <ref>] [--format text|json]
 guard status                # 設定・catalog・cache の状態表示
 guard doctor                # hook/規約/tool/cache の診断
 ```
@@ -16,6 +16,15 @@ guard doctor                # hook/規約/tool/cache の診断
 - `--all` は advisory (`required: false`) 規約の違反・診断を failure に昇格する。通常の `check` では warning として報告され exit code に影響しない (rule-file-contract の `required` 契約)。
 - `--no-cache` は conformance cache (ADR-0001 の derived cache) を使わず全件評価する。
 - `--emit-baseline <path>` は今回観測した全 external finding (baseline 抑制分を含む) を `.guard/baseline.json` 形式で書き出す。cache を使わず全件評価するため、採用時の負債固定と負債解消後の台帳縮小の両方に使う。書き出し先を commit すれば次回以降その finding は accepted debt として報告されなくなる (ADR-0008)。
+- `--base <ref>` は `AG-GATE-001` の差分監査 (`base..HEAD`) の基底を指定する。未指定時は CI 環境変数 `GITHUB_BASE_REF` へフォールバックし、どちらもなければ AG-GATE-001 は NOT_RUN (warning) になる。基底が解決できない場合は required diagnostic で fail-closed する。
+- `--format json` は機械可読な最小レポートを出力する。各 finding は構造化契約 (`guard-rules.md`) に従い、`rule_id` / `severity` (`error` | `warning`) / `file` (repo-relative POSIX) / `line` (1-based、ファイル単位のとき `null`) / `message` / `remediation_ref` を持つ。既定の `--format text` は人間可読行形式で、行番号が確定できる finding は `path:line` を表示し、AG-* 違反には `remediation:` 行を付ける。
+
+### AG-* 規則の常時監査
+
+`check` は rule catalog に加え、`aude-skills` の AG-* 規則 (`AG-CI-001`, `AG-CI-002`, `AG-CI-003`, `AG-GATE-001`, `AG-WAIVER-001`) を常に実行する。AG-* 規則は規約 file では宣言されない — 違反条件と waiver 可否の正本は `aude-skills` 側の `guard-rules.md` であり、採用 repository が緩和・変更できるものではないためである。実装対応表は [rule-catalog.md](rule-catalog.md) を参照する。
+
+- Waiver は対象 repository の `quality-profile.yaml` の `waivers:` で宣言する。`rule_id` / `reason` / `issue` (`owner/repo#number`) / `expires` (`YYYY-MM-DD`) の必須項目が揃った宣言だけが受理され、期限切れ・記載不備・Waiver 不可ルールへの適用は `AG-WAIVER-001` の違反として fail-closed になる。期限切れの Waiver は免除として効力を持たない。
+- workflow / profile / waiver 設定が読めない・解釈できない場合も黙って pass にはならず、required diagnostic で失敗する。
 
 ### `.guard/baseline.json` (accepted-debt 台帳)
 
