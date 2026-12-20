@@ -200,6 +200,12 @@ impl<'a> ExternalRunner<'a> {
                             // lock the sweep probes.
                             let _ = std::fs::write(dir.join(".guard-last-use"), "");
                             sweep_stable_scratch(&stable_scratch_base(), STABLE_SCRATCH_MAX_AGE);
+                            // Issue #115: the clippy cache moved to the
+                            // common git dir; reclaim per-worktree copies
+                            // orphaned by removed worktrees.
+                            if let Ok(common) = crate::index::common_dir(&self.repo_root) {
+                                sweep_legacy_clippy_targets(&common);
+                            }
                             dir
                         }
                         // Another run holds the stable dir: fall back to a
@@ -328,14 +334,17 @@ impl<'a> ExternalRunner<'a> {
     /// The materialized index path changes every run, so without a stable
     /// target dir cargo rebuilds every registry dependency on every check
     /// and large workspaces exceed the tool timeout (issue #59). The cache
-    /// lives under the worktree's own git dir — machine-local, never
-    /// committed, and distinct per worktree so parallel worktrees cannot
-    /// share or corrupt each other's artifacts. It is deliberately not
-    /// the worktree's `target/`: check artifacts must not mix with the
-    /// user's own build output. Cargo's own fingerprints key artifacts by
-    /// rustc version, features, and dependency identity, so toolchain or
-    /// manifest changes simply rebuild inside the same directory; deleting
-    /// the directory is always safe (it is a pure cache).
+    /// lives under the repository's *common* git dir — machine-local,
+    /// never committed — so every linked worktree of the same repo shares
+    /// one cargo target dir instead of growing a private copy per
+    /// worktree (issue #115). Sharing is safe: cargo fingerprints
+    /// artifacts by rustc version, features, and dependency identity, and
+    /// serializes concurrent builds on the target dir's own lock; path
+    /// scoped workspace members simply rebuild, which they must anyway
+    /// because the checked-out code differs per worktree. It is
+    /// deliberately not the worktree's `target/`: check artifacts must
+    /// not mix with the user's own build output. Deleting the directory
+    /// is always safe (it is a pure cache).
     fn clippy_target_dir(&self) -> Option<PathBuf> {
         resolve_clippy_target_dir(
             self.clippy_target_dir.as_deref(),
@@ -615,9 +624,11 @@ impl<'a> ExternalRunner<'a> {
 }
 
 /// Resolution order for the clippy cargo target dir: explicit override
-/// (tests), `GUARD_CLIPPY_TARGET_DIR`, then `<git-dir>/guard/clippy-target`.
-/// `None` means no isolated cache could be resolved; clippy then runs
-/// without `CARGO_TARGET_DIR` and inherits ambient behavior.
+/// (tests), `GUARD_CLIPPY_TARGET_DIR`, then
+/// `<common-git-dir>/guard/clippy-target` — one cache shared by every
+/// linked worktree of the repo (issue #115). `None` means no isolated
+/// cache could be resolved; clippy then runs without `CARGO_TARGET_DIR`
+/// and inherits ambient behavior.
 fn resolve_clippy_target_dir(
     override_dir: Option<&Path>,
     env_dir: Option<&std::ffi::OsStr>,
@@ -629,9 +640,9 @@ fn resolve_clippy_target_dir(
     if let Some(dir) = env_dir.filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    crate::index::git_dir(repo_root)
+    crate::index::common_dir(repo_root)
         .ok()
-        .map(|git_dir| git_dir.join("guard").join("clippy-target"))
+        .map(|common_dir| common_dir.join("guard").join("clippy-target"))
 }
 
 /// Filesystem fingerprint of a resolved tool binary: canonical path, length,
@@ -1054,6 +1065,51 @@ fn sweep_stable_scratch(base: &Path, max_age: Duration) {
     }
 }
 
+/// Reclaim `guard/clippy-target` caches left under `.git/worktrees/*` by
+/// guard versions that keyed the cargo target dir per worktree (issue
+/// #115). The live cache now sits at `<common>/guard/clippy-target`, so
+/// every per-worktree copy is dead weight — but only *orphaned*
+/// worktrees are reclaimed: `<wt>/gitdir` records the worktree's `.git`
+/// file, and when that file no longer exists the worktree was removed
+/// or pruned, so nothing can resolve or run inside it. Live worktrees
+/// keep their legacy dir untouched (it is a pure cache a user may delete
+/// by hand, but the sweep never guesses at active use). Only the
+/// `guard/clippy-target` subdir is removed — git metadata and other
+/// guard state are never touched. Best-effort: any error leaves entries
+/// in place.
+fn sweep_legacy_clippy_targets(common_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(common_dir.join("worktrees")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let wt_git_dir = entry.path();
+        let Ok(gitdir) = std::fs::read_to_string(wt_git_dir.join("gitdir")) else {
+            continue;
+        };
+        // `gitdir` holds the path of the worktree's `.git` file: absolute,
+        // or — with `git worktree add --relative-paths` /
+        // `worktree.useRelativePaths` — relative to this worktree admin
+        // directory.
+        let raw = gitdir.trim();
+        let target = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            wt_git_dir.join(raw)
+        };
+        // `try_exists`, not `exists`: a lookup error (e.g. an unreadable
+        // parent directory) is inconclusive, and only a definite `Ok(false)`
+        // proves the worktree was removed. Fail-closed: keep the cache on
+        // any error.
+        if !matches!(target.try_exists(), Ok(false)) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(wt_git_dir.join("guard").join("clippy-target"));
+    }
+}
+
 /// Identity tuple for stale-lock verification: a lock file recreated at the
 /// same path differs in mtime and identity even when its size coincidentally
 /// matches, so comparing all of them keeps a contender from deleting a fresh
@@ -1237,11 +1293,65 @@ mod tests {
     }
 
     #[test]
-    fn clippy_target_dir_defaults_under_git_dir() {
+    fn clippy_target_dir_defaults_under_common_git_dir() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let resolved = resolve_clippy_target_dir(None, None, repo_root).unwrap();
         assert!(resolved.ends_with(Path::new("guard").join("clippy-target")));
         assert!(resolved.is_absolute());
+    }
+
+    /// Issue #115: from a linked worktree the default target dir resolves
+    /// under the repository's *common* git dir, so every worktree shares
+    /// one cargo cache instead of growing a private copy per worktree.
+    #[test]
+    fn clippy_target_dir_shares_across_linked_worktrees() {
+        let base = std::env::temp_dir().join(format!(
+            "guard-clippy-wt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let linked = base.join("linked");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-qm", "init"]);
+        git(
+            &repo,
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
+        );
+
+        let from_repo = resolve_clippy_target_dir(None, None, &repo).unwrap();
+        let from_linked = resolve_clippy_target_dir(None, None, &linked).unwrap();
+        assert_eq!(from_repo, from_linked);
+        assert_eq!(
+            from_linked,
+            crate::index::common_dir(&linked)
+                .unwrap()
+                .join("guard")
+                .join("clippy-target")
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1372,6 +1482,121 @@ mod tests {
             super::sweep_stable_scratch(&base, Duration::from_secs(7 * 24 * 3600));
             assert!(!legacy.exists());
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #115: the legacy per-worktree clippy sweep removes only
+    /// `guard/clippy-target` under worktree git dirs whose `gitdir`
+    /// target no longer exists. Live worktrees, entries without a
+    /// `gitdir` file, other files inside the worktree git dir, and the
+    /// shared `<common>/guard/clippy-target` are all left alone.
+    #[test]
+    fn legacy_clippy_sweep_reclaims_only_orphaned_worktrees() {
+        let base = std::env::temp_dir().join(format!(
+            "guard-legacy-sweep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let common = base.join("common");
+        let worktrees = common.join("worktrees");
+        let live_wt = base.join("live-worktree");
+        let live_git = worktrees.join("live");
+        let orphan_git = worktrees.join("orphan");
+        let no_gitdir = worktrees.join("no-gitdir");
+        let shared = common.join("guard").join("clippy-target");
+
+        // A live worktree: its `.git` file exists, so its gitdir entry
+        // must keep the legacy cache.
+        std::fs::create_dir_all(&live_wt).unwrap();
+        std::fs::write(live_wt.join(".git"), "gitdir: x\n").unwrap();
+        std::fs::create_dir_all(&live_git).unwrap();
+        std::fs::write(
+            live_git.join("gitdir"),
+            format!("{}\n", live_wt.join(".git").display()),
+        )
+        .unwrap();
+        // An orphan: gitdir points at a `.git` file that is gone.
+        std::fs::create_dir_all(&orphan_git).unwrap();
+        std::fs::write(
+            orphan_git.join("gitdir"),
+            format!("{}\n", base.join("gone").join(".git").display()),
+        )
+        .unwrap();
+        // No gitdir file at all: unverifiable, must be skipped.
+        std::fs::create_dir_all(&no_gitdir).unwrap();
+        // A live worktree recorded with relative paths: `gitdir` is
+        // relative to this admin dir and must resolve to the live `.git`
+        // file, keeping the legacy cache.
+        let relative_wt = base.join("relative-worktree");
+        std::fs::create_dir_all(&relative_wt).unwrap();
+        std::fs::write(relative_wt.join(".git"), "gitdir: x\n").unwrap();
+        let relative_git = worktrees.join("relative");
+        std::fs::create_dir_all(&relative_git).unwrap();
+        std::fs::write(
+            relative_git.join("gitdir"),
+            "../../../relative-worktree/.git\n",
+        )
+        .unwrap();
+        for git_dir in [&live_git, &orphan_git, &no_gitdir, &relative_git] {
+            let cache = git_dir.join("guard").join("clippy-target");
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("dep.bin"), "x").unwrap();
+            // Git metadata and non-guard state must survive everywhere.
+            std::fs::create_dir_all(git_dir.join("refs")).unwrap();
+        }
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("dep.bin"), "x").unwrap();
+
+        super::sweep_legacy_clippy_targets(&common);
+
+        assert!(live_git.join("guard").join("clippy-target").exists());
+        assert!(!orphan_git.join("guard").join("clippy-target").exists());
+        assert!(no_gitdir.join("guard").join("clippy-target").exists());
+        assert!(relative_git.join("guard").join("clippy-target").exists());
+        assert!(shared.exists());
+        for git_dir in [&live_git, &orphan_git, &no_gitdir, &relative_git] {
+            assert!(git_dir.join("refs").exists());
+            assert!(git_dir.join("gitdir").exists() || git_dir == &no_gitdir);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A lookup error on the worktree's `.git` file (parent made
+    /// unsearchable) is inconclusive: the sweep must keep the cache
+    /// (fail-closed), never treat the error as "worktree removed".
+    #[cfg(unix)]
+    #[test]
+    fn sweep_keeps_cache_when_existence_lookup_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "guard-legacy-sweep-perm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let common = base.join("common");
+        let admin = common.join("worktrees").join("secret");
+        let wt = base.join("secret-worktree");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: x\n").unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        let cache = admin.join("guard").join("clippy-target");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("dep.bin"), "x").unwrap();
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o000)).unwrap();
+        super::sweep_legacy_clippy_targets(&common);
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(cache.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

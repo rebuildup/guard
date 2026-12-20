@@ -1,0 +1,224 @@
+//! Canonical documentation and configuration placement (AG-DOC-002,
+//! `onboarding/SKILL.md` §2 "Mandatory artifact placement").
+//!
+//! Norm: "必要性が成立したものだけを正規位置へ置く。…別位置への複製は禁止。"
+//! Artifacts go only to their canonical position; duplication at another
+//! position is forbidden. Long-term design decisions are canonically
+//! `docs/adr/ADR-<number>.md`, the entry / contribution / license / agent
+//! dispatcher documents live only at the repository root, and operational
+//! config without a native owner belongs in `.config/<capability>.json`.
+//! `guard-rules.md` registry §8 narrows this to three fail conditions:
+//!
+//! - **ADR naming**: a tracked file under `docs/adr/` whose basename does
+//!   not match `ADR-<number>.md` exactly (case-sensitive, ASCII digits, no
+//!   slug suffix — the aude-skills canonical form, cf. its
+//!   `docs/adr/ADR-0011.md`).
+//! - **Duplicated root docs**: a tracked `README.md` or `AGENTS.md` at any
+//!   non-root path. The basename match is the mechanical proxy for "copy";
+//!   per-file content comparison would miss renamed or edited copies, and
+//!   the norm forbids the *placement*, not just byte-identical content.
+//! - **Ad-hoc root config files**: a tracked root-level (depth-1) file with
+//!   a configuration file extension that is neither a dotfile nor in the
+//!   well-known native manifest/lock/config allowlist below.
+//!
+//! Documented narrow readings:
+//!
+//! - The ADR naming arm only inspects files under `docs/adr/` (the
+//!   registry's declared target); it does not chase `ADR-*`-shaped names
+//!   elsewhere in the tree.
+//! - The root-config arm is a closed allowlist derived from the norms and
+//!   the existing rule catalog (native manifests, lockfiles, and tool
+//!   configs that conventionally live at the root). Dotfile configs follow
+//!   the tool-native dotted convention and are out of scope, as are
+//!   non-config extensions (`.md`, `.txt`, extension-less names such as
+//!   `Makefile` / `LICENSE` / `Dockerfile`). Anything else at the root with
+//!   a configuration extension is ad-hoc and must move to
+//!   `.config/<capability>.json` (or be waived / ADR-exempted per
+//!   onboarding §2 "未承認の逸脱不可").
+//!
+//! Waiver: allowed (issue + expiry), e.g. for a repository whose ADR
+//! filenames predate the strict contract.
+
+use super::{AgRuleId, AgViolation};
+use std::sync::LazyLock;
+
+/// Canonical ADR filename: `ADR-` + ASCII digits + `.md`, nothing else.
+static ADR_NAME: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^ADR-[0-9]+\.md$").expect("ADR name pattern compiles"));
+
+/// Root docs whose duplication at another tracked location is forbidden.
+const ROOT_DOC_BASENAMES: &[&str] = &["README.md", "AGENTS.md"];
+
+/// Configuration file extensions that make a root-level file a config-file
+/// candidate. Compared case-insensitively (files are often created on
+/// case-insensitive filesystems); the allowlist below stays case-sensitive
+/// because the canonical names are lowercase.
+const CONFIG_EXTENSIONS: &[&str] = &["json", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml"];
+
+/// Well-known root-level native manifests, lockfiles, and tool configs that
+/// are NOT ad-hoc. Derived from the norms (`onboarding` §2 names the native
+/// manifest / lock / config class and `mise.toml`) and the existing rule
+/// catalog (`quality-profile.yaml`, `skills-lock.json`, `.worktreeinclude`,
+/// root `Cargo.toml`, `package.json`). Dotfiles are out of scope entirely
+/// (tool-native dotted convention).
+const NATIVE_ROOT_CONFIGS: &[&str] = &[
+    // Named by the norms and the AG rule catalog.
+    "mise.toml",
+    "quality-profile.yaml",
+    "skills-lock.json",
+    "Cargo.toml",
+    "package.json",
+    // Lockfiles and workspace manifests (native manifest/lock/config class).
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "deno.json",
+    "deno.jsonc",
+    "go.mod",
+    "go.sum",
+    "pyproject.toml",
+    "uv.lock",
+    "poetry.lock",
+    "Pipfile",
+    "Pipfile.lock",
+    "composer.json",
+    "Gemfile",
+    "Gemfile.lock",
+    "bun.lock",
+    "bun.lockb",
+    // Toolchain / lint tool configs that conventionally sit at the root.
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    "clippy.toml",
+    "deny.toml",
+    "typos.toml",
+    "taplo.toml",
+    "ruff.toml",
+    "Taskfile.yml",
+    // Formatter/linter native configs the tool itself reads from the
+    // project root (cf. `src/adapters/identity.rs`, which lists them as
+    // project config markers).
+    "biome.json",
+    "biome.jsonc",
+];
+
+/// Filename prefixes of per-variant native config families
+/// (`tsconfig.node.json`, `jsconfig.app.json`, ...).
+const NATIVE_ROOT_CONFIG_PREFIXES: &[&str] = &["tsconfig.", "jsconfig."];
+
+/// AG-DOC-002: canonical placement violations over the tracked index.
+/// Purely name-based, so no repository path is needed.
+pub fn check(snapshot: &crate::index::IndexSnapshot) -> Vec<AgViolation> {
+    let mut violations = Vec::new();
+    for entry in &snapshot.entries {
+        if entry.is_symlink() || entry.is_gitlink() {
+            continue;
+        }
+        let path = entry.path.as_str();
+        let Some((dir, basename)) = path.rsplit_once('/') else {
+            // Root-level file: only the ad-hoc config arm applies.
+            if let Some(message) = ad_hoc_root_config_message(path) {
+                violations.push(AgViolation::new(AgRuleId::AgDoc002, path, message));
+            }
+            continue;
+        };
+        if dir == "docs/adr" || dir.starts_with("docs/adr/") {
+            if !ADR_NAME.is_match(basename) {
+                violations.push(AgViolation::new(
+                    AgRuleId::AgDoc002,
+                    path,
+                    format!(
+                        "long-term design decision records are canonically `docs/adr/ADR-<number>.md`; `{basename}` does not follow the ADR filename contract"
+                    ),
+                ));
+            }
+            continue;
+        }
+        if ROOT_DOC_BASENAMES.contains(&basename) {
+            violations.push(AgViolation::new(
+                AgRuleId::AgDoc002,
+                path,
+                format!(
+                    "`{basename}` duplicates the root `{basename}`; entry, agent-dispatcher, and equivalent root documents live only at the repository root (onboarding §2: 別位置への複製は禁止)"
+                ),
+            ));
+        }
+    }
+    violations
+}
+
+/// The ad-hoc root config message for a root-level file basename, or `None`
+/// when the basename is a dotfile, carries no configuration extension, or is
+/// a well-known native manifest/lock/config.
+fn ad_hoc_root_config_message(basename: &str) -> Option<String> {
+    if basename.starts_with('.') {
+        return None;
+    }
+    let ext = basename.rsplit_once('.')?.1.to_ascii_lowercase();
+    if !CONFIG_EXTENSIONS.contains(&ext.as_str()) {
+        return None;
+    }
+    if NATIVE_ROOT_CONFIGS.contains(&basename)
+        || NATIVE_ROOT_CONFIG_PREFIXES
+            .iter()
+            .any(|prefix| basename.starts_with(prefix))
+    {
+        return None;
+    }
+    Some(
+        "ad-hoc root config file; operational config without a native manifest owner belongs in `.config/<capability>.json` (onboarding §2)"
+            .to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adr_name_requires_exact_shape() {
+        assert!(ADR_NAME.is_match("ADR-0001.md"));
+        assert!(ADR_NAME.is_match("ADR-11.md"));
+        assert!(!ADR_NAME.is_match("ADR-0001-slug.md"));
+        assert!(!ADR_NAME.is_match("adr-0001.md"));
+        assert!(!ADR_NAME.is_match("ADR-.md"));
+        assert!(!ADR_NAME.is_match("ADR-12a.md"));
+        assert!(!ADR_NAME.is_match("ADR-0001.md.bak"));
+        assert!(!ADR_NAME.is_match("notes.md"));
+    }
+
+    #[test]
+    fn ad_hoc_config_detection_follows_documented_allowlist() {
+        // Ad-hoc: config extension at root, not native.
+        assert!(ad_hoc_root_config_message("settings.yaml").is_some());
+        assert!(ad_hoc_root_config_message("config.json").is_some());
+        assert!(ad_hoc_root_config_message("foo.toml").is_some());
+        // Well-known native manifests and locks pass.
+        for ok in [
+            "mise.toml",
+            "quality-profile.yaml",
+            "skills-lock.json",
+            "Cargo.toml",
+            "package.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "pyproject.toml",
+            "tsconfig.json",
+            "tsconfig.node.json",
+            "jsconfig.json",
+            "rust-toolchain.toml",
+            "deny.toml",
+            "biome.json",
+            "biome.jsonc",
+        ] {
+            assert_eq!(ad_hoc_root_config_message(ok), None, "{ok}");
+        }
+        // Out-of-scope shapes: dotfiles and non-config extensions.
+        assert_eq!(ad_hoc_root_config_message(".prettierrc.json"), None);
+        assert_eq!(ad_hoc_root_config_message("README.md"), None);
+        assert_eq!(ad_hoc_root_config_message("LICENSE"), None);
+        assert_eq!(ad_hoc_root_config_message("Makefile"), None);
+    }
+}
