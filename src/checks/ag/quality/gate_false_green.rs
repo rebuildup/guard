@@ -117,13 +117,13 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
             Some(Ok(t)) => t,
         };
         let mut seen: Vec<(u32, usize)> = Vec::new();
-        for (line_no, line) in text.lines().enumerate().map(|(i, l)| (i as u32 + 1, l)) {
+        for (line_no, line) in logical_lines(&text) {
             let trimmed = line.trim_start();
             if trimmed.starts_with('#') || trimmed.starts_with("//") {
                 continue;
             }
             for (i, p) in patterns.iter().enumerate() {
-                if p.re.is_match(line) && !seen.contains(&(line_no, i)) {
+                if p.re.is_match(&line) && !seen.contains(&(line_no, i)) {
                     seen.push((line_no, i));
                     violations.push(
                         AgViolation::new(AgRuleId::AgGate003, &entry.path, p.message)
@@ -134,6 +134,49 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
         }
     }
     violations
+}
+
+/// Physical lines joined across shell continuations (trailing `\`, `||`,
+/// `&&`, `|`), paired with the 1-based first physical line of each logical
+/// line. A line-split `cmd ||\n  true` is one statement and must be
+/// matched as one; otherwise the exit-swallow bypasses the scan.
+fn logical_lines(text: &str) -> Vec<(u32, String)> {
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim_end();
+        let number = (i + 1) as u32;
+        match out.last_mut() {
+            Some((_, current)) if continues_expression(current) => {
+                if current.ends_with('\\') {
+                    // Shell deletes the backslash at a line continuation;
+                    // keeping it would leave `|| \ true`, which no longer
+                    // matches the `|| true` / `|| :` patterns.
+                    current.pop();
+                }
+                current.push(' ');
+                current.push_str(line.trim_start());
+            }
+            _ => out.push((number, line.to_string())),
+        }
+    }
+    out
+}
+
+/// Whether a logical line is syntactically continued onto the next line.
+fn continues_expression(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    // A comment line never continues: in shell a comment runs to the end of
+    // the line, so a trailing `|` / `\` inside it does not join the next
+    // line, and joining would hide the next statement behind the comment
+    // skip in `check`.
+    let content = trimmed.trim_start();
+    if content.starts_with('#') || content.starts_with("//") {
+        return false;
+    }
+    trimmed.ends_with('\\')
+        || trimmed.ends_with("||")
+        || trimmed.ends_with("&&")
+        || trimmed.ends_with('|')
 }
 
 /// The pattern set for one index path, or `None` when the path is not an
@@ -249,6 +292,67 @@ mod tests {
             for s in no {
                 assert!(!re.is_match(s), "{re} should not match {s:?}");
             }
+        }
+    }
+
+    #[test]
+    fn line_split_exit_swallow_is_detected() {
+        // A statement split across lines is one logical line: `||` at the
+        // end and `true` on the next line must land in the same match
+        // window, reported at the first physical line.
+        let joined = logical_lines("make check ||\n  true\n");
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].0, 1);
+        assert!(Regex::new(r"\|\|\s*true\b").unwrap().is_match(&joined[0].1));
+
+        let joined = logical_lines("make check ||\n  :\n");
+        assert_eq!(joined.len(), 1);
+        assert!(
+            Regex::new(r"\|\|\s*:(?:\s|;|$)")
+                .unwrap()
+                .is_match(&joined[0].1)
+        );
+
+        // Unrelated lines keep their own logical lines and numbers.
+        let joined = logical_lines("grep foo |\n  head\ngit commit --no-verify-hint || true\n");
+        assert_eq!(joined.len(), 2);
+        assert_eq!(joined[1].0, 3);
+
+        // Trailing backslash continuations join too.
+        let joined = logical_lines("make check \\\n  || true\n");
+        assert_eq!(joined.len(), 1);
+        assert!(Regex::new(r"\|\|\s*true\b").unwrap().is_match(&joined[0].1));
+    }
+
+    #[test]
+    fn comment_line_does_not_join_the_next_statement() {
+        // A trailing `|` inside a shell comment does not continue the line;
+        // the next physical line is a real statement and must stay scannable
+        // (joining it into the comment silenced AG-GATE-003).
+        let joined = logical_lines("# CI note |\ncargo test || true\n");
+        assert_eq!(joined.len(), 2);
+        assert_eq!(joined[1].0, 2);
+        assert!(Regex::new(r"\|\|\s*true\b").unwrap().is_match(&joined[1].1));
+
+        // Indented `#` and `//` comment lines behave the same.
+        assert_eq!(logical_lines("  # note \\\ncargo test || true\n").len(), 2);
+        assert_eq!(logical_lines("// note ||\ncargo test || true\n").len(), 2);
+    }
+
+    #[test]
+    fn backslash_newline_is_deleted_when_joining() {
+        // `cargo test || \<newline>true` swallows the failure in shell; the
+        // joined logical line must read `|| true` / `|| :` with the
+        // backslash removed — whether it sits before or after the `||`.
+        let joined_re = Regex::new(r"\|\|\s*(true\b|:(?:\s|;|$))").unwrap();
+        for text in [
+            "cargo test || \\\ntrue\n",
+            "cargo test \\\n  || true\n",
+            "cargo test || \\\n  :\n",
+        ] {
+            let joined = logical_lines(text);
+            assert_eq!(joined.len(), 1, "{text:?}");
+            assert!(joined_re.is_match(&joined[0].1), "{text:?} -> {joined:?}");
         }
     }
 }

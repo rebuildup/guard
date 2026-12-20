@@ -63,14 +63,14 @@ pub fn check(
         // Checkout ref honesty: only PR-triggered workflows that reference
         // GITHUB_HEAD_REF can mismatch the checked-out tree.
         if super::workflow::is_pr_triggered(&value) && text.contains("GITHUB_HEAD_REF") {
-            for n in 0..unrefed_checkout_count(&value) {
+            for occurrence in unrefed_checkout_occurrences(&value) {
                 violations.push(
                     AgViolation::new(
                         AgRuleId::AgCi004,
                         &entry.path,
                         "PR workflow references GITHUB_HEAD_REF but an actions/checkout step has no explicit `ref:`; the comparison basis and the compared content may come from different trees (pin `ref: ${{ github.event.pull_request.head.sha }}`)",
                     )
-                    .at_line(nth_line(&text, "actions/checkout", n)),
+                    .at_line(nth_line(&text, "actions/checkout", occurrence)),
                 );
             }
         }
@@ -104,11 +104,13 @@ pub fn check(
 }
 
 /// 1-based line of the `n`-th occurrence (0-based) of `needle`, falling back
-/// to the first occurrence and then to line 1.
+/// to the first occurrence and then to line 1. The line is the number of
+/// newlines before the match plus 1, which is correct for a match at the
+/// start of the file and for an indented, prefixed line alike.
 fn nth_line(text: &str, needle: &str, n: usize) -> u32 {
     let matches: Vec<usize> = text
         .match_indices(needle)
-        .map(|(offset, _)| text[..offset].lines().count() + 1)
+        .map(|(offset, _)| text[..offset].matches('\n').count() + 1)
         .collect();
     match matches.get(n) {
         Some(&line) => line as u32,
@@ -116,12 +118,16 @@ fn nth_line(text: &str, needle: &str, n: usize) -> u32 {
     }
 }
 
-/// How many `actions/checkout` steps lack an explicit non-empty `ref:`.
-fn unrefed_checkout_count(value: &Value) -> usize {
+/// 0-based `actions/checkout` occurrence indices (in document order) of the
+/// steps that lack an explicit non-empty `ref:`. `serde_yml` mappings
+/// preserve insertion order and step sequences preserve order, so these
+/// indices match the raw-text occurrence order consumed by [`nth_line`].
+fn unrefed_checkout_occurrences(value: &Value) -> Vec<usize> {
     let Some(jobs) = job_mappings(value) else {
-        return 0;
+        return Vec::new();
     };
-    let mut count = 0usize;
+    let mut occurrences = Vec::new();
+    let mut seen = 0usize;
     for job in jobs.values() {
         let Some(steps) = job
             .as_mapping()
@@ -151,11 +157,12 @@ fn unrefed_checkout_count(value: &Value) -> usize {
                 }
             });
             if !has_ref {
-                count += 1;
+                occurrences.push(seen);
             }
+            seen += 1;
         }
     }
-    count
+    occurrences
 }
 
 /// Job IDs of run jobs that omit `timeout-minutes`. Jobs with a top-level

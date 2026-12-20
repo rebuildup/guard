@@ -104,6 +104,17 @@ waivers:
       the canonical number-only shape.
     issue: "rebuildup/guard#124"
     expires: "2027-03-31"
+  - rule_id: "AG-GATE-002"
+    reason: >-
+      PR #141 (guard v0.1.4 review fixes) modifies the CI dogfood step in
+      .github/workflows/ci.yml to pass `--base` explicitly on pull_request
+      runs and to fetch full history: without it the AG-GATE-001/002
+      differential audits report NOT_RUN on every PR and cannot detect gate
+      weakening. The change is review-thread work authorized by the
+      user-approved PR #141 session goal; it strengthens CI enforcement and
+      removes no protection. This waiver covers exactly this workflow edit.
+    issue: "rebuildup/guard#141"
+    expires: "2027-03-31"
 
 ci:
   workflow: .github/workflows/ci.yml

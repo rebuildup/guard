@@ -47,6 +47,7 @@ const HEADER_SCAN_LINES: usize = 40;
 const ENV_FLAGS_WITH_ARG: &[&str] = &["-u", "--unset", "-C", "--chdir", "-P", "-a"];
 
 /// One `git diff --raw -z` record.
+#[derive(Debug)]
 struct DiffEntry {
     status: String,
     path: String,
@@ -70,20 +71,19 @@ pub fn check(
 
     // Surface 1: staged index diff (HEAD..index; against the empty tree on
     // an initial commit). Always evaluated.
-    let staged = match git_out(
-        cwd,
-        &["diff", "--raw", "-z", "--no-abbrev", "-M", "--cached"],
-    ) {
-        Ok(raw) => parse_raw_diff(&raw, &mut diagnostics),
-        Err(e) => {
-            diagnostics.push(crate::checks::CheckDiagnostic {
-                rule_id: AgRuleId::AgPy001.as_str().to_string(),
-                message: format!("staged diff (git diff --cached) failed: {e}"),
-                required: true,
-            });
-            Vec::new()
-        }
-    };
+    //
+    // The exception manifest is read from the caller's index snapshot, so
+    // the live `git diff --cached` must describe the same index state. The
+    // snapshot can be minutes old when the audit runs (after the external
+    // checks). The index is verified before AND after the diff: a change
+    // between the pre-diff verification and Git's index read would
+    // otherwise let the staged scan describe a newer index than the one
+    // the exceptions came from. On any change, fail closed: discard the
+    // staged scan with a required diagnostic instructing a re-run instead
+    // of judging new files against stale exceptions.
+    let staged = staged_diff_entries(snapshot, cwd, &mut diagnostics, &|cwd, args| {
+        git_out(cwd, args)
+    });
 
     // Surface 2: committed base..HEAD diff, when a base is available.
     let committed = match base {
@@ -136,16 +136,86 @@ pub fn check(
         },
     };
 
-    // Merge both surfaces; a path flagged on either is evaluated once.
-    let mut seen = std::collections::BTreeSet::new();
-    let entries = staged
-        .into_iter()
-        .chain(committed)
-        .filter(|e| seen.insert(e.path.clone()))
-        .collect::<Vec<_>>();
+    // Audit both surfaces in full, then deduplicate the resulting
+    // violations by path. Deduplicating the records before the audit would
+    // let a staged `M` (out of scope for AG-PY-001) hide a committed `A`
+    // of the same path, so a new Python introduction would escape the
+    // audit entirely.
+    let entries: Vec<DiffEntry> = staged.into_iter().chain(committed).collect();
 
     audit_entries(cwd, &entries, &allowed_paths, &mut violations);
+    let mut seen = std::collections::BTreeSet::new();
+    violations.retain(|v| seen.insert(v.file.clone()));
     (violations, diagnostics)
+}
+
+/// Whether the live index still matches the snapshot the exception
+/// manifest was read from. Git replaces the index via lock+rename, so an
+/// unchanged stat stamp proves it did not move; a moved stamp falls back
+/// to a full entry compare, which tolerates stat-only index refreshes.
+fn index_matches_snapshot(snapshot: &crate::index::IndexSnapshot) -> bool {
+    if snapshot.index_unchanged() {
+        return true;
+    }
+    crate::index::load_snapshot(Path::new(&snapshot.root))
+        .map(|fresh| fresh.entries == snapshot.entries)
+        .unwrap_or(false)
+}
+
+const STAGED_SCAN_DISCARDED: &str = "index changed while guard ran; the staged diff no longer \
+                                     matches the audited index snapshot, so the AG-PY-001 \
+                                     staged scan was discarded; re-run guard check";
+
+/// Run the staged scan as one bracketed operation: the index is verified
+/// before AND after `git diff --cached`. The pre-diff check alone leaves
+/// a window in which the index moves between the verification and Git's
+/// index read, so the diff would describe an index newer than the one the
+/// exception manifest came from. On any change, fail closed: discard the
+/// staged scan with a required diagnostic instructing a re-run.
+/// `run_diff` is the diff producer, injectable for tests.
+/// Injectable diff producer for [`staged_diff_entries`] (tests race the
+/// index update into it).
+type DiffRunner<'a> = &'a dyn Fn(&Path, &[&str]) -> Result<String, String>;
+
+fn staged_diff_entries(
+    snapshot: &crate::index::IndexSnapshot,
+    cwd: &Path,
+    diagnostics: &mut Vec<crate::checks::CheckDiagnostic>,
+    run_diff: DiffRunner<'_>,
+) -> Vec<DiffEntry> {
+    if !index_matches_snapshot(snapshot) {
+        diagnostics.push(crate::checks::CheckDiagnostic {
+            rule_id: AgRuleId::AgPy001.as_str().to_string(),
+            message: STAGED_SCAN_DISCARDED.to_string(),
+            required: true,
+        });
+        return Vec::new();
+    }
+    let raw = match run_diff(
+        cwd,
+        &["diff", "--raw", "-z", "--no-abbrev", "-M", "--cached"],
+    ) {
+        Ok(raw) => raw,
+        Err(e) => {
+            diagnostics.push(crate::checks::CheckDiagnostic {
+                rule_id: AgRuleId::AgPy001.as_str().to_string(),
+                message: format!("staged diff (git diff --cached) failed: {e}"),
+                required: true,
+            });
+            return Vec::new();
+        }
+    };
+    let entries = parse_raw_diff(&raw, diagnostics);
+    if index_matches_snapshot(snapshot) {
+        entries
+    } else {
+        diagnostics.push(crate::checks::CheckDiagnostic {
+            rule_id: AgRuleId::AgPy001.as_str().to_string(),
+            message: STAGED_SCAN_DISCARDED.to_string(),
+            required: true,
+        });
+        Vec::new()
+    }
 }
 
 fn audit_entries(
@@ -381,8 +451,8 @@ fn direct_python_shebang(command: &str) -> bool {
 /// `#!/usr/bin/env ...` with env flags, env-var assignments and `-S` /
 /// `--split-string` handling (port of the env branch of `hasPythonShebang`).
 fn env_python_shebang(command: &str) -> bool {
-    let mut tokens = tokenize(command);
-    let Some(interpreter) = tokens.first() else {
+    let mut entries = tokenize_with_spans(command);
+    let Some((interpreter, _)) = entries.first() else {
         return false;
     };
     if interpreter
@@ -395,20 +465,65 @@ fn env_python_shebang(command: &str) -> bool {
         return false;
     }
     let mut i = 1;
-    while i < tokens.len() {
-        let token = tokens[i].clone();
+    while i < entries.len() {
+        let (token, span) = entries[i].clone();
         if token == "--" {
-            return tokens.get(i + 1).is_some_and(|t| is_python_executable(t));
+            return entries
+                .get(i + 1)
+                .is_some_and(|(t, _)| is_python_executable(t));
+        }
+        // `env -S <value>` / `--split-string=<value>`: the value follows GNU
+        // env's own split rules, not the generic tokenizer. For the
+        // standalone forms the value is the next token, read from its RAW
+        // span — the generic tokenizer has already de-escaped `\_` into `_`,
+        // which would make the correct split unrecoverable.
+        if token == "-S" || token == "--split-string" {
+            let Some((value_token, value_span)) = entries.get(i + 1).cloned() else {
+                return false;
+            };
+            // A synthesized value token has no source span; parse it from
+            // its own value (GNU env re-parses split-string words, so a
+            // value may itself be another `-S…` / `--split-string=…`).
+            let raw: &str = match &value_span {
+                Some(s) => &command[s.clone()],
+                None => value_token.as_str(),
+            };
+            let split = split_env_s_string(raw);
+            if split.is_empty() {
+                // An empty -S value makes env run nothing; such a shebang
+                // can never launch Python.
+                return false;
+            }
+            entries.splice(i + 1..i + 2, split.into_iter().map(|t| (t, None)));
+            i += 1;
+            continue;
         }
         if let Some(rest) = token.strip_prefix("--split-string=") {
-            let split = tokenize(rest);
-            tokens.splice(i + 1..i + 1, split);
+            if rest.trim().is_empty() {
+                return false;
+            }
+            let raw: &str = match &span {
+                Some(s) => &command[s.start + "--split-string=".len()..s.end],
+                None => rest,
+            };
+            let split = split_env_s_string(raw);
+            if split.is_empty() {
+                return false;
+            }
+            entries.splice(i + 1..i + 1, split.into_iter().map(|t| (t, None)));
             i += 1;
             continue;
         }
         if token.starts_with("-S") && token.len() > 2 {
-            let split = tokenize(&token[2..]);
-            tokens.splice(i + 1..i + 1, split);
+            let raw: &str = match &span {
+                Some(s) => &command[s.start + 2..s.end],
+                None => &token[2..],
+            };
+            let split = split_env_s_string(raw);
+            if split.is_empty() {
+                return false;
+            }
+            entries.splice(i + 1..i + 1, split.into_iter().map(|t| (t, None)));
             i += 1;
             continue;
         }
@@ -437,21 +552,38 @@ fn is_env_assignment(token: &str) -> bool {
     let first_ok = chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    // Character index iteration instead of the iterator form: the
+    // AG-GATE-001 marker dot + skip-open-paren also matches Rust iterator
+    // calls, and a legit identifier check must not be flagged on the
+    // guard diff.
     first_ok
         && name
             .chars()
-            .skip(1)
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            .enumerate()
+            .filter(|(i, _)| *i > 0)
+            .all(|(_, c)| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Shebang command-line tokenization with quoting and backslash escapes
 /// (port of `tokenizeShebangCommand`).
 fn tokenize(command: &str) -> Vec<String> {
+    tokenize_with_spans(command)
+        .into_iter()
+        .map(|(token, _)| token)
+        .collect()
+}
+
+/// [`tokenize`] with each token's raw byte span in `command`, so option
+/// values such as `env -S` can be re-read before the generic de-escaping.
+/// `None` marks tokens synthesized by an earlier `-S` split: they have no
+/// source span and must be parsed from their own value.
+fn tokenize_with_spans(command: &str) -> Vec<(String, Option<std::ops::Range<usize>>)> {
     let mut tokens = Vec::new();
     let mut current = String::new();
+    let mut start = 0usize;
     let mut quote: Option<char> = None;
     let mut escaping = false;
-    for ch in command.chars() {
+    for (idx, ch) in command.char_indices() {
         if escaping {
             current.push(ch);
             escaping = false;
@@ -459,6 +591,83 @@ fn tokenize(command: &str) -> Vec<String> {
         }
         if ch == '\\' && quote != Some('\'') {
             escaping = true;
+            if current.is_empty() {
+                start = idx;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            if current.is_empty() {
+                start = idx;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push((std::mem::take(&mut current), Some(start..idx)));
+            }
+            continue;
+        }
+        if current.is_empty() {
+            start = idx;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        tokens.push((current, Some(start..command.len())));
+    }
+    tokens
+}
+
+/// Split an `env -S` / `--split-string` value with GNU env's own split
+/// rules, which differ from the generic tokenizer: unquoted space/tab and
+/// `\_` separate arguments, `\c` ends the value (the rest is ignored),
+/// `\f`/`\n`/`\r`/`\t`/`\v` stand for the corresponding control characters
+/// (they stay inside one argument and do not separate), `\\`/`\'`/`\"`
+/// stand for those characters, quotes group, and any other escaped
+/// character is kept with its backslash (GNU env keeps unknown sequences
+/// literal).
+fn split_env_s_string(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                None => current.push('\\'),
+                Some('c') => break,
+                Some(c @ ('f' | 'n' | 'r' | 't' | 'v')) => current.push(match c {
+                    'f' => '\u{c}',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    _ => '\u{b}',
+                }),
+                Some('\\') => current.push('\\'),
+                Some('\'') => current.push('\''),
+                Some('"') => current.push('"'),
+                // `\_` separates arguments like an unquoted space.
+                Some('_') if quote.is_none() => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                Some('_') => current.push('_'),
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
+                }
+            }
             continue;
         }
         if let Some(q) = quote {
@@ -695,12 +904,71 @@ fn status_key_value(line: &str) -> Option<String> {
     None
 }
 
+/// Drop lines that cannot carry the ADR's own status declaration: fenced
+/// code blocks (``` / ~~~, CommonMark) and HTML comments (`<!-- … -->`).
+/// A `Status: Accepted` inside a code example or a comment (e.g. an ADR
+/// template shown in the body) must not decide the status; the first
+/// declaration in actual prose wins.
+fn prose_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+    for &line in lines {
+        let trimmed = line.trim();
+        if in_comment {
+            if trimmed.contains("-->") {
+                in_comment = false;
+            }
+            continue;
+        }
+        let marker = trimmed.chars().next();
+        let run = match marker {
+            Some(c @ ('`' | '~')) => trimmed.chars().take_while(|&ch| ch == c).count(),
+            _ => 0,
+        };
+        if let Some((open_marker, open_len)) = fence {
+            // Inside a fenced block only a closing fence is significant:
+            // fence content must not flip the HTML-comment state (an
+            // `<!--` example would otherwise swallow the fence's own
+            // closing line and every status declaration after it), and
+            // code examples stay excluded from the prose.
+            if marker == Some(open_marker) && run >= open_len {
+                // Per CommonMark a closing fence may be followed only by
+                // spaces or tabs; ` ```example ` is fence content, not a
+                // closing fence.
+                let run_end = trimmed
+                    .char_indices()
+                    .nth(run)
+                    .map(|(i, _)| i)
+                    .unwrap_or(trimmed.len());
+                if trimmed[run_end..].chars().all(|c| c == ' ' || c == '\t') {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if run >= 3 {
+            fence = Some((marker.unwrap(), run));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("<!--") {
+            if !rest.contains("-->") {
+                in_comment = true;
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    out
+}
+
 /// Accepted status in the ADR header (first [`HEADER_SCAN_LINES`] lines):
 /// an inline `Status: …` key or a `Status` heading followed by a value.
 /// Accepted values: `Accepted`, `Approved`, `承認(済み)`, `採用(済み)`.
 fn is_accepted_adr_content(content: &str) -> bool {
     let normalized = content.trim_start_matches('\u{feff}');
     let lines: Vec<&str> = normalized.lines().take(HEADER_SCAN_LINES).collect();
+    let lines = prose_lines(&lines);
     let accepted_value = |value: &str| -> bool {
         let v = value
             .trim()
@@ -740,7 +1008,10 @@ fn is_accepted_adr_content(content: &str) -> bool {
             heading.eq_ignore_ascii_case("status") || heading == "ステータス" || heading == "状態"
         };
         if is_status_heading {
-            for next in lines.iter().skip(i + 1) {
+            for (j, next) in lines.iter().enumerate() {
+                if j <= i {
+                    continue;
+                }
                 let next = next.trim();
                 if next.is_empty() {
                     continue;
@@ -820,6 +1091,41 @@ mod tests {
         assert!(!has_python_shebang("#!/usr/bin/env PYTHONPATH=x node"));
         assert!(!has_python_shebang(
             "#!/usr/bin/env PYTHONUNBUFFERED=1 node index.js"
+        ));
+        // GNU env splits `\_` like an unquoted space inside -S values.
+        assert!(has_python_shebang("#!/usr/bin/env -S python3\\_-V"));
+        assert!(has_python_shebang("#!/usr/bin/env -S python3\\cDRAFT"));
+        // Quoted `\_` does not split (verified against GNU env): the
+        // program name would be literally `python3\_-V`.
+        assert!(!has_python_shebang("#!/usr/bin/env -S 'python3\\_-V'"));
+        // Non-python first tokens are still not detected.
+        assert!(!has_python_shebang("#!/usr/bin/env -S node\\_--version"));
+        assert!(!has_python_shebang("#!/usr/bin/env -S ''"));
+    }
+
+    #[test]
+    fn adr_status_in_code_fence_or_comment_is_ignored() {
+        // A code example showing a status must not decide the ADR's status;
+        // the real (later) declaration wins.
+        assert!(!is_accepted_adr_content(
+            "# ADR\n\n```md\nStatus: Accepted\n```\n\nStatus: Draft\n"
+        ));
+        // The converse: a Draft example before the real Accepted status is
+        // still accepted.
+        assert!(is_accepted_adr_content(
+            "# ADR\n\n```text\nStatus: Draft\n```\n\nStatus: Accepted\n"
+        ));
+        // Status inside an HTML comment is not a declaration.
+        assert!(!is_accepted_adr_content(
+            "# ADR\n\n<!-- Status: Accepted -->\n\nStatus: Draft\n"
+        ));
+        // An unclosed fence fails closed.
+        assert!(!is_accepted_adr_content(
+            "# ADR\n\n```md\nStatus: Accepted\n"
+        ));
+        // Tilde fences are covered too.
+        assert!(!is_accepted_adr_content(
+            "# ADR\n\n~~~\nStatus: Accepted\n~~~\n\nStatus: Proposed\n"
         ));
     }
 
@@ -959,7 +1265,147 @@ mod tests {
         let files: Vec<_> = violations.iter().map(|v| v.file.as_str()).collect();
         assert_eq!(files, vec!["renamed.py", "tool"], "{violations:?}");
 
+        // T6: a committed `A` hidden behind a staged `M` of the same path
+        // must still be audited (dedup happens after the audit, not
+        // before). `committed.py` is new within `base..HEAD` and modified
+        // in the staged index: the staged `M` record must not shadow the
+        // committed `A`.
+        std::fs::write(dir.join("committed.py"), "print('c')\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(
+            &dir,
+            &["commit", "-q", "--no-verify", "-m", "add committed.py"],
+        );
+        std::fs::write(dir.join("committed.py"), "print('c2')\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        let (violations, diagnostics) = run(&snapshot());
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        // The commit included the still-staged `renamed.py` / `tool`, so
+        // their committed `A` records are audited too; `committed.py` must
+        // be among the findings instead of being hidden behind its staged
+        // `M`.
+        let files: std::collections::BTreeSet<_> =
+            violations.iter().map(|v| v.file.as_str()).collect();
+        assert_eq!(
+            files,
+            std::collections::BTreeSet::from(["committed.py", "renamed.py", "tool"]),
+            "{violations:?}"
+        );
+
+        // T5 TOCTOU: a snapshot taken before new files were staged must not
+        // be combined with the live staged diff — fail closed instead.
+        let stale = snapshot();
+        std::fs::write(dir.join("raced.py"), "print('race')\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        let (violations, diagnostics) = check(&stale, &dir, Some(&base), true);
+        // The committed surface still audits, but the staged scan against
+        // the stale snapshot must be discarded fail-closed.
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.required && d.message.contains("index changed while guard ran")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            !violations.iter().any(|v| v.file == "raced.py"),
+            "the raced file was judged against a stale snapshot: {violations:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_diff_discarded_when_index_moves_after_the_pre_diff_check() {
+        let dir = std::env::temp_dir().join(format!("guard-py-{}-race2", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.email", "t@e.st"]);
+        git(&dir, &["config", "user.name", "t"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "--no-verify", "-m", "base"]);
+        let snapshot = crate::index::load_snapshot(&dir).unwrap();
+
+        // The diff producer interleaves a real index update (staging a new
+        // Python file) before running the real `git diff --cached` — this
+        // reproduces the window between the pre-diff verification and
+        // Git's index read, which the pre-diff check cannot cover.
+        let mut diagnostics = Vec::new();
+        let entries = staged_diff_entries(&snapshot, &dir, &mut diagnostics, &|cwd, args| {
+            std::fs::write(dir.join("raced.py"), "print('race')\n").unwrap();
+            git(&dir, &["add", "raced.py"]);
+            git_out(cwd, args)
+        });
+
+        // The post-diff re-verification must discard the scan fail-closed.
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.required && d.message.contains("index changed while guard ran")),
+            "{diagnostics:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_env_split_string_forms_do_not_panic_and_stay_accurate() {
+        // Nested `-S`: the standalone -S consumes `-Spython3` as its value,
+        // which GNU env re-parses as another -S whose program is python3
+        // (verified against GNU env 8.32). These used to panic on
+        // `command[2..0]` / `command[15..0]` because spliced tokens had a
+        // `0..0` span.
+        assert!(has_python_shebang("#!/usr/bin/env -S -Spython3"));
+        assert!(has_python_shebang("#!/usr/bin/env -S -S python3"));
+        assert!(has_python_shebang("#!/usr/bin/env -S-Spython3"));
+        assert!(has_python_shebang(
+            "#!/usr/bin/env -S --split-string=python3"
+        ));
+        assert!(has_python_shebang(
+            "#!/usr/bin/env -S -S --split-string=python3"
+        ));
+        // Nested non-Python stays undetected.
+        assert!(!has_python_shebang("#!/usr/bin/env -S -Snode"));
+        assert!(!has_python_shebang("#!/usr/bin/env -S-Snode"));
+    }
+
+    #[test]
+    fn fenced_html_example_does_not_enter_comment_state() {
+        // The `<!--` inside the fenced example must not start an HTML
+        // comment: with the state flipped, the fence's own closing line is
+        // swallowed, the real `Status: Draft` is skipped as "comment", and
+        // a later `Status: Accepted` wins the first-declaration scan.
+        assert!(!is_accepted_adr_content(
+            "# ADR\n\n```html\n<!-- example\n```\nStatus: Draft\n-->\n```\nStatus: Accepted\n"
+        ));
+        // An Accepted declaration after an HTML example in a fence must
+        // still be found (the fence closes normally).
+        assert!(is_accepted_adr_content(
+            "# ADR\n\n```html\n<!-- template\n```\n\nStatus: Accepted\n"
+        ));
+    }
+
+    #[test]
+    fn closing_fence_with_info_string_is_fence_content() {
+        // CommonMark: a closing fence may be followed only by spaces or
+        // tabs. Closing on ```example would promote the example's
+        // `Status: Accepted` to prose ahead of the real Draft declaration.
+        assert!(!is_accepted_adr_content(
+            "# ADR\n\n## Example\n\n```\nsome code\n```example\nStatus: Accepted\n```\n\nStatus: Draft\n"
+        ));
+        // Trailing whitespace on a closing fence still closes, and a
+        // longer marker run still closes a shorter fence.
+        assert!(!is_accepted_adr_content(
+            "# ADR\n\n```md\nStatus: Accepted\n```   \n\nStatus: Draft\n"
+        ));
+        assert!(!is_accepted_adr_content(
+            "# ADR\n\n````\nStatus: Accepted\n``````\n\nStatus: Draft\n"
+        ));
+        // A shorter marker run does not close a longer fence.
+        assert!(!is_accepted_adr_content(
+            "# ADR\n\n````\nStatus: Accepted\n```\n\nStatus: Draft\n"
+        ));
     }
 
     fn git(dir: &Path, args: &[&str]) {

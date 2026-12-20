@@ -162,6 +162,21 @@ fn parse_check(args: &[OsString]) -> Invocation {
                 let Some(v) = args.get(i) else {
                     return Invocation::Invalid(OsString::from("--base"));
                 };
+                // A known option after `--base` means the value is missing;
+                // do not consume it as a ref (same as trailing `--base`).
+                if matches!(
+                    v.to_string_lossy().as_ref(),
+                    "--rules"
+                        | "-r"
+                        | "--root"
+                        | "--base"
+                        | "--format"
+                        | "--no-cache"
+                        | "--all"
+                        | "--emit-baseline"
+                ) {
+                    return Invocation::Invalid(OsString::from("--base"));
+                }
                 base = Some(v.to_string_lossy().into_owned());
             }
             "--format" => {
@@ -247,7 +262,7 @@ fn run_check(
     code
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // reason: internal entry-point plumbing, not a test/lint-gate suppression
 fn run_check_inner(
     rules: &[PathBuf],
     root: &Path,
@@ -574,6 +589,26 @@ mod tests {
             parse_check(&args(&["--rules"])),
             Invocation::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn check_base_followed_by_known_option_is_invalid() {
+        assert!(matches!(
+            parse_check(&args(&["--base", "--no-cache"])),
+            Invocation::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_check(&args(&["--base"])),
+            Invocation::Invalid(_)
+        ));
+        // A real ref value still parses.
+        match parse_check(&args(&["--base", "main", "--no-cache"])) {
+            Invocation::Check { base, no_cache, .. } => {
+                assert_eq!(base.as_deref(), Some("main"));
+                assert!(no_cache);
+            }
+            other => panic!("expected Check, got {other:?}"),
+        }
     }
 
     #[test]

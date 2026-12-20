@@ -97,6 +97,11 @@ const NATIVE_ROOT_CONFIGS: &[&str] = &[
     "taplo.toml",
     "ruff.toml",
     "Taskfile.yml",
+    // Formatter/linter native configs the tool itself reads from the
+    // project root (cf. `src/adapters/identity.rs`, which lists them as
+    // project config markers).
+    "biome.json",
+    "biome.jsonc",
 ];
 
 /// Filename prefixes of per-variant native config families
@@ -205,6 +210,8 @@ mod tests {
             "jsconfig.json",
             "rust-toolchain.toml",
             "deny.toml",
+            "biome.json",
+            "biome.jsonc",
         ] {
             assert_eq!(ad_hoc_root_config_message(ok), None, "{ok}");
         }

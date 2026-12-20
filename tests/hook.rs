@@ -808,3 +808,54 @@ fn git_commit_rejects_excess_sibling_files_until_rule_is_updated() {
         stderr(&allowed)
     );
 }
+
+/// AG-SKILL-001's check-ignore evidence must not adopt repo-selection env
+/// vars: when guard runs as a pre-commit hook, git sets GIT_DIR, and the
+/// throwaway repository would otherwise inherit the audited repository's
+/// `.git/info/exclude` as evidence — a false green a fresh clone would not
+/// reproduce.
+#[test]
+fn check_skill001_ignores_info_exclude_under_git_dir_env() {
+    let env = Env::new();
+    let repo = Repo::new(&env);
+    // `check` requires the rule catalog directory to exist.
+    fs::create_dir_all(env.config_dir.join("rules")).unwrap();
+    repo.stage_ag_baseline_gitignore();
+    repo.stage(
+        "skills-lock.json",
+        r#"{"version": 2, "skills": {"modern-web-guidance": {"computedHash": "abc123", "source": "GoogleChrome/modern-web-guidance"}}}"#,
+    );
+    // No staged `.gitignore` covers the install location; the audited
+    // repo's `.git/info/exclude` does — a fresh clone would not carry it.
+    let git_dir = repo.root.join(".git");
+    fs::create_dir_all(git_dir.join("info")).unwrap();
+    fs::write(
+        git_dir.join("info").join("exclude"),
+        ".agents/skills/\n.claude/skills/\n",
+    )
+    .unwrap();
+
+    // Without GIT_DIR: the misalignment is reported.
+    let plain = run_guard(&env, &["check"], &repo.root);
+    assert!(
+        !plain.status.success(),
+        "{} {}",
+        stdout(&plain),
+        stderr(&plain)
+    );
+
+    // With GIT_DIR/GIT_WORK_TREE set (as in a pre-commit hook): the run
+    // must still fail — the throwaway check-ignore must not adopt
+    // info/exclude from the environment.
+    let hooked = env
+        .command()
+        .args(["check"])
+        .env("GIT_DIR", git_dir.clone())
+        .env("GIT_WORK_TREE", &repo.root)
+        .current_dir(&repo.root)
+        .output()
+        .unwrap();
+    let out = format!("{} {}", stdout(&hooked), stderr(&hooked));
+    assert!(!hooked.status.success(), "{out}");
+    assert!(out.contains("modern-web-guidance"), "{out}");
+}

@@ -35,6 +35,10 @@ impl Fixture {
         git(&root, &["init", "-q"]);
         git(&root, &["config", "user.email", "test@example.com"]);
         git(&root, &["config", "user.name", "test"]);
+        // Same isolation for commit signing: inheritable `commit.gpgsign`
+        // would fail fixture commits on machines without a usable signing
+        // key, even before the audit runs.
+        git(&root, &["config", "commit.gpgsign", "false"]);
         // Isolate the fixture from the developer machine's git environment:
         // a globally installed guard pre-commit hook would audit (and could
         // block) fixture commits.
@@ -49,6 +53,63 @@ impl Fixture {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, content).unwrap();
         git(&self.root, &["add", "--", path]);
+    }
+
+    /// Stage raw (possibly non-UTF-8) content for a path without touching
+    /// the worktree readback: the blob is written to a temp file and
+    /// `git add --pathspec-from-file` stages it.
+    fn stage_bytes(&self, path: &str, content: &[u8]) {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let blob = std::env::temp_dir().join(format!("guard-bytes-{}-{id}", std::process::id()));
+        fs::write(&blob, content).unwrap();
+        let blob_arg = blob.to_string_lossy().into_owned();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["hash-object", "-w", "--", blob_arg.as_str()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "hash-object failed");
+        let _ = fs::remove_file(&blob);
+        let oid = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        git(
+            &self.root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{oid},{path}"),
+            ],
+        );
+    }
+
+    /// Stage a symlink entry without touching the worktree: the blob payload
+    /// is the link target text, exactly what `git add` stores for mode
+    /// 120000.
+    fn stage_symlink(&self, path: &str, target: &str) {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let blob =
+            std::env::temp_dir().join(format!("guard-link-blob-{}-{id}", std::process::id()));
+        fs::write(&blob, target).unwrap();
+        let blob_arg = blob.to_string_lossy().into_owned();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["hash-object", "-w", "--", blob_arg.as_str()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "hash-object failed");
+        let _ = fs::remove_file(&blob);
+        let oid = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        git(
+            &self.root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{oid},{path}"),
+            ],
+        );
     }
 
     fn snapshot(&self) -> index::IndexSnapshot {
@@ -111,6 +172,12 @@ impl Fixture {
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -376,9 +443,55 @@ fn ci002_missing_lanes_fail() {
     );
     f.stage("mise.toml", MISE_TOML);
     let v = f.violations_for(None, AgRuleId::AgCi002);
-    assert_eq!(v.len(), 2, "{v:?}");
+    // `fast`/`integration` are missing, and the declared `docs` lane's
+    // referenced task is not in `mise.toml` (extra lanes are validated too).
+    assert_eq!(v.len(), 3, "{v:?}");
     assert!(v.iter().any(|m| m.contains("`fast`")));
     assert!(v.iter().any(|m| m.contains("`integration`")));
+    assert!(v.iter().any(|m| m.contains("validate:docs")));
+}
+
+#[test]
+fn ci002_extra_lane_commands_are_validated() {
+    let f = Fixture::new();
+    f.stage(
+        "quality-profile.yaml",
+        "schema_version: 1\nlanes:\n  fast: \"mise run validate:fast\"\n  integration: \"mise run validate:integration\"\n  release: \"mise run missing\"\n",
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let v = f.violations_for(None, AgRuleId::AgCi002);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("missing"), "{v:?}");
+}
+
+#[test]
+fn ci002_mise_tasks_short_form_is_recognized() {
+    let f = Fixture::new();
+    f.stage(
+        "quality-profile.yaml",
+        "schema_version: 1\nlanes:\n  fast: \"mise run fast\"\n  integration: \"mise run validate:integration\"\n",
+    );
+    f.stage(
+        "mise.toml",
+        "[tasks]\nfast = \"cargo test\"\n\"validate:integration\" = \"cargo test --all-targets\"\n",
+    );
+    assert!(f.violations_for(None, AgRuleId::AgCi002).is_empty());
+}
+
+#[test]
+fn ci002_bare_root_mise_keys_are_not_tasks() {
+    let f = Fixture::new();
+    f.stage(
+        "quality-profile.yaml",
+        "schema_version: 1\nlanes:\n  fast: \"mise run min_version\"\n  integration: \"mise run validate:integration\"\n",
+    );
+    f.stage(
+        "mise.toml",
+        "min_version = \"2.1.0\"\n\n[tasks.\"validate:integration\"]\nrun = \"cargo test\"\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgCi002);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("min_version"), "{v:?}");
 }
 
 #[test]
@@ -1491,6 +1604,88 @@ fn skill001_valid_lock_with_gitignored_install_passes() {
     assert!(f.violations_for(None, AgRuleId::AgSkill001).is_empty());
 }
 
+/// A staged ignore whose content cannot be read (non-UTF-8) must discard
+/// the whole ignore-evidence set: Git would apply its rules byte-wise, so
+/// the remaining ignores cannot prove coverage (fail closed).
+#[test]
+fn skill001_unreadable_staged_gitignore_discards_ignore_evidence() {
+    let f = Fixture::new();
+    f.stage("skills-lock.json", LOCK_OK);
+    f.stage(".gitignore", ".agents/skills/\n.claude/skills/\n");
+    // Re-including negation in a child ignore that is not valid UTF-8:
+    // Git would apply it, so coverage cannot be proven from the rest.
+    f.stage_bytes(".agents/.gitignore", b"!skills/\n# \xff\xfe\n");
+    let v = f.violations_for(None, AgRuleId::AgSkill001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("modern-web-guidance"), "{v:?}");
+}
+
+/// T14: ignoring the skill contents (`*/SKILL.md`) rather than the
+/// directory is a valid --gitignore placement.
+#[test]
+fn skill001_contents_only_gitignore_passes() {
+    let f = Fixture::new();
+    f.stage("skills-lock.json", LOCK_OK);
+    f.stage(
+        ".gitignore",
+        ".agents/skills/*/SKILL.md\n.claude/skills/*/SKILL.md\n",
+    );
+    assert!(f.violations_for(None, AgRuleId::AgSkill001).is_empty());
+}
+
+/// T15: an unstaged worktree-only `.gitignore` rule is not alignment
+/// evidence — a fresh clone would not carry it.
+#[test]
+fn skill001_worktree_only_gitignore_rule_does_not_count() {
+    let f = Fixture::new();
+    f.stage("skills-lock.json", LOCK_OK);
+    f.stage(".gitignore", "node_modules/\n");
+    fs::write(
+        f.root.join(".gitignore"),
+        "node_modules/\n.agents/skills/\n.claude/skills/\n",
+    )
+    .unwrap();
+    let v = f.violations_of(AgRuleId::AgSkill001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("modern-web-guidance"), "{v:?}");
+}
+
+/// T15: `core.excludesFile` global excludes are not alignment evidence.
+#[test]
+fn skill001_global_excludes_do_not_count() {
+    let f = Fixture::new();
+    f.stage("skills-lock.json", LOCK_OK);
+    f.stage(".gitignore", "node_modules/\n");
+    let excludes = f.root.join("global-excludes");
+    fs::write(&excludes, ".agents/skills/\n.claude/skills/\n").unwrap();
+    git(
+        &f.root,
+        &["config", "core.excludesFile", excludes.to_str().unwrap()],
+    );
+    let v = f.violations_of(AgRuleId::AgSkill001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("modern-web-guidance"), "{v:?}");
+}
+
+/// T16: thousands of recorded unplaced skills exceed the 64 KiB pipe
+/// capacity of `git check-ignore --stdin`; stdout must be drained
+/// concurrently (regression: deadlock).
+#[test]
+fn skill001_check_ignore_completes_with_many_recorded_skills() {
+    let mut lock = String::from("{\"skills\": {");
+    for i in 0..5000 {
+        if i > 0 {
+            lock.push(',');
+        }
+        lock.push_str(&format!("\"skill-{i}\": {{\"computedHash\": \"h{i}\"}}"));
+    }
+    lock.push_str("}}");
+    let f = Fixture::new();
+    f.stage("skills-lock.json", &lock);
+    f.stage(".gitignore", ".agents/skills/\n.claude/skills/\n");
+    assert!(f.violations_for(None, AgRuleId::AgSkill001).is_empty());
+}
+
 #[test]
 fn skill001_no_lock_and_no_external_skills_passes() {
     let f = Fixture::new();
@@ -2257,6 +2452,43 @@ fn wt001_non_rust_repo_with_tooling_is_not_lifecycle_targeted() {
     let f = Fixture::new();
     f.stage(".config/wt.toml", "[pre-start]\nsetup = \"echo\"\n");
     f.stage("package.json", "{\"name\": \"x\"}");
+    assert!(f.violations_for(None, AgRuleId::AgWt001).is_empty());
+}
+
+/// T19: the dotted root form `build.target-dir` is equivalent to
+/// `target-dir` under `[build]`, and same-named keys in other tables are
+/// not misattributed.
+#[test]
+fn wt001_dotted_cargo_target_dir_fails_and_other_tables_pass() {
+    // Dotted root form is flagged.
+    let f = Fixture::new();
+    f.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+    f.stage(".worktreeinclude", "target/\n");
+    f.stage(
+        "mise.toml",
+        &format!("{MISE_TOML}\n[tasks.\"worktree:setup\"]\nrun = \"true\"\n\n[tasks.\"worktree:teardown\"]\nrun = \"true\"\n"),
+    );
+    f.stage(
+        ".cargo/config.toml",
+        "build.target-dir = \"/var/tmp/shared\" # shared across worktrees\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgWt001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("build.target-dir"), "{v:?}");
+
+    // A bare `target-dir` under a non-`[build]` table is not a Cargo
+    // build-dir setting.
+    let f = Fixture::new();
+    f.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+    f.stage(".worktreeinclude", "target/\n");
+    f.stage(
+        "mise.toml",
+        &format!("{MISE_TOML}\n[tasks.\"worktree:setup\"]\nrun = \"true\"\n\n[tasks.\"worktree:teardown\"]\nrun = \"true\"\n"),
+    );
+    f.stage(
+        ".cargo/config.toml",
+        "[alias]\ntarget-dir = \"/var/tmp/shared\"\n",
+    );
     assert!(f.violations_for(None, AgRuleId::AgWt001).is_empty());
 }
 
@@ -3769,4 +4001,248 @@ fn binary_check_reports_exec001_as_warning_and_keeps_exit_zero() {
             .any(|v| v["rule_id"] == "AG-EXEC-001" && v["severity"] == "error"),
         "--all escalates the warning to an error in the structured output"
     );
+}
+
+// ---- PR #141 review-thread regression coverage ----
+
+/// T2: a tracked symlink at a mandatory-config path must fail closed
+/// (required diagnostic), not look "untracked" and NOT_RUN.
+#[test]
+fn tracked_symlink_profile_fails_closed_instead_of_not_run() {
+    let f = Fixture::new();
+    f.stage_symlink("quality-profile.yaml", "../elsewhere/profile.yaml");
+    let out = f.audit(None);
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.required && (d.rule_id == "AG-WAIVER-001" || d.rule_id == "AG-CI-002")),
+        "symlinked profile must fail closed: {:?}",
+        out.diagnostics
+    );
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.message.contains("NOT_RUN") && d.rule_id == "AG-CI-002"),
+        "symlink must not look untracked: {:?}",
+        out.diagnostics
+    );
+}
+
+/// T21 e2e: a mapping-shaped `waivers:` is an invalid waiver configuration
+/// and fails closed.
+#[test]
+fn wtvr001_mapping_waivers_fail_closed() {
+    let f = Fixture::new();
+    f.stage("mise.toml", MISE_TOML);
+    f.stage("quality-profile.yaml", "schema_version: 1\nlanes:\n  fast: \"mise run validate:fast\"\n  integration: \"mise run validate:integration\"\nwaivers:\n  rule_id: \"AG-CI-001\"\n  reason: r\n  issue: \"rebuildup/guard#1\"\n  expires: \"2027-01-01\"\n");
+    let v = f.violations_for(None, AgRuleId::AgWaiver001);
+    assert!(!v.is_empty(), "{v:?}");
+    assert!(v[0].contains("`waivers` must be a list"), "{v:?}");
+}
+
+/// T9: keyword matching is case-insensitive like the date pattern.
+#[test]
+fn tmp001_dated_memo_keyword_is_case_insensitive() {
+    let f = Fixture::new();
+    f.stage(".gitignore", GITIGNORE_OK);
+    f.stage("PLAN_20260105.md", "memo\n");
+    let v = f.violations_for(None, AgRuleId::AgTmp001);
+    assert_eq!(v.len(), 1, "{v:?}");
+}
+
+/// T11: a negation after the `.tmp/` rule can re-include paths under
+/// `.tmp/` (Git last-match-wins); the contract must fail closed.
+#[test]
+fn tmp001_negation_reincluding_tmp_paths_fails_gitignore_contract() {
+    let f = Fixture::new();
+    f.stage(".gitignore", ".tmp/**\n!/.tmp/keep\n");
+    let v = f.violations_for(None, AgRuleId::AgTmp001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("does not ignore `.tmp/`"), "{v:?}");
+}
+
+/// T13: a later negation re-including `.env` defeats the ignore rule.
+#[test]
+fn sec001_negated_env_rule_fails_gitignore_contract() {
+    let f = Fixture::new();
+    f.stage(".gitignore", ".env\n!/.env\n");
+    let v = f.violations_for(None, AgRuleId::AgSec001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("no rule that ignores"), "{v:?}");
+}
+
+/// T17: gitignore-style `?` and `[...]` wildcards are glob shapes too.
+#[test]
+fn wt001_question_and_bracket_wildcards_are_glob_shapes() {
+    let f = Fixture::new();
+    f.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+    f.stage(".worktreeinclude", "logs/run?.log\ndocs/run[12].log\n");
+    let v = f.violations_for(None, AgRuleId::AgWt001);
+    // Both glob entries are flagged (plus, in this minimal fixture, the
+    // missing mise entry points); the glob shapes must be among them.
+    assert!(v.iter().any(|m| m.contains("logs/run?.log")), "{v:?}");
+    assert!(v.iter().any(|m| m.contains("docs/run[12].log")), "{v:?}");
+}
+
+/// T18: `.env.example.local` / `.env.schema.local` are local overrides and
+/// are flagged as secret entries.
+#[test]
+fn wt001_env_example_local_variants_fail() {
+    let f = Fixture::new();
+    f.stage(
+        ".worktreeinclude",
+        ".env.example.local\nconfig/.env.schema.local\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgWt001);
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+/// T49: a closing fence with trailing whitespace still closes the block.
+#[test]
+fn sot001_closing_fence_with_trailing_whitespace_reopens_prose() {
+    let f = Fixture::new();
+    f.stage(
+        "docs/guide.md",
+        "```md\n[nope](nope.md)\n```   \n\n[broken](missing.md)\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgSot001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("missing.md"), "{v:?}");
+}
+
+/// T50: balanced parentheses inside an inline link target do not break it.
+#[test]
+fn sot001_link_target_with_balanced_parens() {
+    let f = Fixture::new();
+    f.stage(
+        "docs/guide.md",
+        "See [docs](guide(v1).md) and [missing](missing(v1).md).\n",
+    );
+    f.stage("docs/guide(v1).md", "# Guide\n");
+    let v = f.violations_for(None, AgRuleId::AgSot001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("missing(v1).md"), "{v:?}");
+}
+
+/// T51: a code-span heading registers its GitHub anchor.
+#[test]
+fn sot001_code_span_heading_registers_anchor() {
+    let f = Fixture::new();
+    f.stage("docs/guide.md", "## `guard check`\n\n[run](#guard-check)\n");
+    assert!(f.violations_for(None, AgRuleId::AgSot001).is_empty());
+}
+
+/// T52: Setext headings register anchors; frontmatter and thematic breaks
+/// do not.
+#[test]
+fn sot001_setext_headings_register_anchors() {
+    let f = Fixture::new();
+    f.stage(
+        "docs/guide.md",
+        "Setup\n=====\n\nDetails\n---\n\n[設定](#setup) and [詳細](#details) and [無い](#nope)\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgSot001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("#nope"), "{v:?}");
+}
+
+/// An angle destination may contain unbalanced parentheses; they are path
+/// characters, and later links on the line are still extracted.
+#[test]
+fn sot001_angle_destination_parens_are_literal() {
+    let f = Fixture::new();
+    f.stage(
+        "docs/guide.md",
+        "See [資料](<メモ(草稿.md>) and [missing](missing.md).\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgSot001);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().any(|m| m.contains("メモ(草稿.md")), "{v:?}");
+    assert!(v.iter().any(|m| m.contains("missing.md")), "{v:?}");
+}
+
+/// A quoted title may contain unbalanced parentheses; the title is not
+/// part of the target and does not swallow later links.
+#[test]
+fn sot001_quoted_title_parens_are_literal() {
+    let f = Fixture::new();
+    f.stage(
+        "docs/guide.md",
+        "See [a](missing1.md \"v1 (draft\") and [b](missing2.md).\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgSot001);
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+/// The frontmatter opening delimiter starts the block instead of closing
+/// it: frontmatter content never registers as a Setext heading anchor.
+#[test]
+fn sot001_frontmatter_opening_delimiter_starts_the_block() {
+    let f = Fixture::new();
+    f.stage(
+        "docs/guide.md",
+        "---\ntitle: Intro\n---\n\n# Guide\n\n[無い](#title-intro) and [ok](#guide)\n",
+    );
+    let v = f.violations_for(None, AgRuleId::AgSot001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].contains("#title-intro"), "{v:?}");
+}
+
+/// T38 + T39: the AG-CI-004 finding points at the unref-ed checkout line
+/// (the second one), with the corrected line computation.
+#[test]
+fn ci004_violation_points_at_the_unrefed_checkout() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        "name: validate\non:\n  pull_request:\nconcurrency:\n  group: ci\n  cancel-in-progress: true\njobs:\n  rust:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - uses: actions/checkout@v4\n      - run: echo \"branch ${GITHUB_HEAD_REF}\"\n",
+    );
+    let v = f.violations_of(AgRuleId::AgCi004);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].line, Some(15), "{v:?}");
+}
+
+/// T40: a workflow name mentioning e2e is not an integration run.
+#[test]
+fn ci001_workflow_name_mentioning_e2e_is_not_an_integration_run() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        "name: e2e documentation\non:\n  pull_request:\nconcurrency:\n  group: ci\n  cancel-in-progress: true\njobs:\n  fmt:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: cargo fmt --check\n",
+    );
+    assert!(f.violations_for(None, AgRuleId::AgCi001).is_empty());
+}
+
+/// T40: E2E executed via a local composite action is still an integration
+/// run.
+#[test]
+fn ci001_e2e_via_action_uses_is_still_an_integration_run() {
+    let f = Fixture::new();
+    f.stage(
+        ".github/workflows/ci.yml",
+        "name: validate\non:\n  pull_request:\nconcurrency:\n  group: ci\n  cancel-in-progress: true\njobs:\n  e2e:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: ./.github/actions/run-e2e\n",
+    );
+    assert_eq!(f.violations_for(None, AgRuleId::AgCi001).len(), 1);
+}
+
+/// Quoted table headers (`["build"]` / `['build']`) denote the same table
+/// as `[build]` in TOML.
+#[test]
+fn wt001_quoted_build_table_header_is_recognized() {
+    for header in ["[\"build\"]", "['build']"] {
+        let f = Fixture::new();
+        f.stage("Cargo.toml", "[package]\nname = \"x\"\n");
+        f.stage(".worktreeinclude", "target/\n");
+        f.stage(
+            "mise.toml",
+            &format!("{MISE_TOML}\n[tasks.\"worktree:setup\"]\nrun = \"true\"\n\n[tasks.\"worktree:teardown\"]\nrun = \"true\"\n"),
+        );
+        f.stage(
+            ".cargo/config.toml",
+            &format!("{header}\ntarget-dir = \"/tmp/shared-rust-target\"\n"),
+        );
+        let v = f.violations_for(None, AgRuleId::AgWt001);
+        assert_eq!(v.len(), 1, "{header}: {v:?}");
+        assert!(v[0].contains("shared across worktrees"), "{v:?}");
+    }
 }

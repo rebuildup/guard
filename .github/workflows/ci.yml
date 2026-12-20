@@ -30,6 +30,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history so the PR base ref resolves for the AG-GATE
+          # differential audit below (fail-closed via explicit --base).
+          fetch-depth: 0
 
       - name: Install project toolchain
         uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
@@ -44,4 +48,12 @@ jobs:
         shell: bash
         run: |
           curl -sSfL "https://github.com/rebuildup/aude-skills/archive/80d7a93f20bf97d66d658c014e076a19c40047c8.tar.gz" | tar -xz
-          "$(pwd)/target/debug/guard" check --rules "aude-skills-80d7a93f20bf97d66d658c014e076a19c40047c8/rules"
+          # On PRs, pass the base ref explicitly: an explicitly requested
+          # base that does not resolve fails closed (required diagnostic),
+          # so AG-GATE-001/002 differential audits cannot silently NOT_RUN.
+          # On push events GITHUB_BASE_REF is unset; there is no diff base.
+          base_args=()
+          if [ -n "${GITHUB_BASE_REF:-}" ]; then
+            base_args=(--base "origin/${GITHUB_BASE_REF}")
+          fi
+          "$(pwd)/target/debug/guard" check "${base_args[@]}" --rules "aude-skills-80d7a93f20bf97d66d658c014e076a19c40047c8/rules"

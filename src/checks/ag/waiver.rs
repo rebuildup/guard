@@ -40,10 +40,13 @@ impl IsoDate {
             return Err(malformed());
         }
         let digits = |from: usize, to: usize| -> Result<i64, String> {
-            s.get(from..to)
-                .ok_or_else(malformed)?
-                .parse::<i64>()
-                .map_err(|_| malformed())
+            let part = s.get(from..to).ok_or_else(malformed)?;
+            // Integer `parse` accepts a leading `+`; the contract is ASCII
+            // digits only (`2027-+2-01` is not a date).
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(malformed());
+            }
+            part.parse::<i64>().map_err(|_| malformed())
         };
         let year = digits(0, 4)?;
         let month = digits(5, 7)? as u32;
@@ -135,10 +138,21 @@ pub fn load_waivers(
             return Vec::new();
         }
     };
-    let entries = profile_field(&value, "waivers")
-        .and_then(Value::as_sequence)
-        .map(|s| s.as_slice())
-        .unwrap_or(&[]);
+    let empty: [Value; 0] = [];
+    let entries = match profile_field(&value, "waivers") {
+        // Key omitted: nothing to validate.
+        None => &empty[..],
+        Some(v) => match v.as_sequence() {
+            Some(seq) => seq.as_slice(),
+            None => {
+                out.push_violation(waiver_violation(
+                    None,
+                    "`waivers` must be a list of waiver mappings; an invalid waiver configuration fails closed and suppresses nothing",
+                ));
+                &empty[..]
+            }
+        },
+    };
     let lines = waiver_entry_lines(profile_text);
     let mut valid = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
@@ -269,35 +283,67 @@ fn is_issue_ref(s: &str) -> bool {
     };
     !owner.is_empty()
         && !name.is_empty()
+        && !name.contains('/')
         && !num.is_empty()
         && num.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Best-effort 1-based line numbers for the `waivers:` entries, in document
-/// order. The parsed sequence order matches the `- ` items under `waivers:`;
-/// when the list is absent or the structure is unusual, line numbers stay
-/// `None` (file-scoped) instead of being guessed.
+/// order. A `- ` line counts as an entry only when it sits at the same
+/// indent as the first entry (block-scalar bodies such as `reason: |` are
+/// skipped, and any `- ` line that does not match the entry indent makes the
+/// whole scan non-determinable). When positions cannot be determined, they
+/// stay `None` (file-scoped) instead of being guessed.
 fn waiver_entry_lines(text: &str) -> Vec<Option<u32>> {
-    let lines = text.lines().enumerate();
     let mut in_waivers = false;
-    let mut indent = 0usize;
+    let mut waivers_indent = 0usize;
+    let mut entry_indent: Option<usize> = None;
+    // Indent of an open block scalar (`reason: |`); its more-indented
+    // content lines are body text, never sequence entries.
+    let mut block_scalar_indent: Option<usize> = None;
     let mut entries: Vec<Option<u32>> = Vec::new();
-    for (i, raw) in lines {
+    for (i, raw) in text.lines().enumerate() {
         let trimmed = raw.trim_end();
         if trimmed.trim().is_empty() || trimmed.trim_start().starts_with('#') {
             continue;
         }
         let current_indent = trimmed.len() - trimmed.trim_start().len();
-        if trimmed.trim_start().starts_with("waivers:") {
-            in_waivers = true;
-            indent = current_indent;
+        if block_scalar_indent.is_some_and(|bi| current_indent > bi) {
             continue;
         }
-        if in_waivers && current_indent <= indent && !trimmed.trim_start().starts_with('-') {
-            break;
+        block_scalar_indent = None;
+        let content = trimmed.trim_start();
+        if content.starts_with("waivers:") {
+            in_waivers = true;
+            waivers_indent = current_indent;
+            entry_indent = None;
+            continue;
         }
-        if in_waivers && trimmed.trim_start().starts_with('-') {
+        if !in_waivers {
+            continue;
+        }
+        if current_indent <= waivers_indent && !content.starts_with('-') {
+            break; // next top-level key: the `waivers:` block ended
+        }
+        if content.starts_with('-') {
+            match entry_indent {
+                None => entry_indent = Some(current_indent),
+                Some(ind) if ind != current_indent => {
+                    // A `- ` line at a different indent (nested list or
+                    // unrecognized structure) cannot be attributed to a
+                    // sequence position by this scanner; give up on line
+                    // numbers entirely rather than misattribute.
+                    return vec![None; entries.len()];
+                }
+                _ => {}
+            }
             entries.push(Some((i + 1) as u32));
+            continue;
+        }
+        if let Some((_, scalar)) = content.rsplit_once(':')
+            && (scalar.trim().starts_with('|') || scalar.trim().starts_with('>'))
+        {
+            block_scalar_indent = Some(current_indent);
         }
     }
     entries
@@ -382,6 +428,13 @@ mod tests {
         assert!(IsoDate::parse("2027-1-1").is_err());
         assert!(IsoDate::parse("2027/01/01").is_err());
         assert!(IsoDate::parse("2027-01-01T00:00:00Z").is_err());
+        // Only ASCII digits parse: a leading `+` or non-ASCII digits must
+        // not slip through integer parsing.
+        assert!(IsoDate::parse("2027-+2-01").is_err());
+        assert!(IsoDate::parse("2027-02-+1").is_err());
+        assert!(IsoDate::parse("２０２７-02-01").is_err());
+        assert!(IsoDate::parse("2027-０２-01").is_err());
+        assert!(IsoDate::parse("2027-02-01").is_ok());
     }
 
     #[test]
@@ -405,5 +458,42 @@ mod tests {
         let text = "lanes:\n  fast: x\nwaivers:\n  - rule_id: \"AG-CI-001\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n  - rule_id: \"AG-CI-003\"\n    reason: r\n    issue: \"o/r#2\"\n    expires: \"2027-01-01\"\n";
         let lines = waiver_entry_lines(text);
         assert_eq!(lines, vec![Some(4), Some(8)]);
+    }
+
+    #[test]
+    fn block_scalar_body_lines_are_not_counted_as_entries() {
+        let text = "waivers:\n  - rule_id: \"AG-CI-001\"\n    reason: |\n      - not an item\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n  - rule_id: \"AG-CI-003\"\n    reason: r\n    issue: \"o/r#2\"\n    expires: \"2027-01-01\"\n";
+        assert_eq!(waiver_entry_lines(text), vec![Some(2), Some(7)]);
+    }
+
+    #[test]
+    fn unrecognized_dash_indentation_yields_no_line_numbers() {
+        let text = "waivers:\n  - rule_id: \"AG-CI-001\"\n    tags:\n    - nested-at-entry-indent\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n";
+        assert_eq!(waiver_entry_lines(text), vec![None]);
+    }
+
+    #[test]
+    fn non_sequence_waivers_key_violates() {
+        // mapping instead of list
+        let (violations, valid) = audit(
+            "waivers:\n  rule_id: \"AG-CI-001\"\n  reason: r\n  issue: \"o/r#1\"\n  expires: \"2027-01-01\"\n",
+        );
+        assert!(valid.is_empty());
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("`waivers` must be a list"));
+
+        // scalar value
+        let (violations, _) = audit("waivers: \"oops\"\n");
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("`waivers` must be a list"));
+    }
+
+    #[test]
+    fn issue_ref_requires_exactly_owner_and_repo() {
+        assert!(is_issue_ref("rebuildup/guard#1"));
+        assert!(!is_issue_ref("owner/repo/extra#1"));
+        assert!(!is_issue_ref("owner/repo/#1"));
+        assert!(!is_issue_ref("/repo#1"));
+        assert!(!is_issue_ref("owner/#1"));
     }
 }

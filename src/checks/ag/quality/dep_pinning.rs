@@ -148,9 +148,13 @@ fn mise_latest_hints(path: &str, text: &str) -> Vec<AgViolation> {
             continue;
         };
         let value = value.trim();
-        let latest = value == "\"latest\""
-            || value == "'latest'"
-            || (value.starts_with('{') && value.contains("version = \"latest\""));
+        // Strip trailing comments and unquote: `bun = "latest" # why` and
+        // `bun = {version="latest"}` name `latest` just like `bun = "latest"`.
+        let core = toml_value_core(value);
+        let squeezed: String = core.split_whitespace().collect();
+        let latest = core == "latest"
+            || squeezed.contains("version=\"latest\"")
+            || squeezed.contains("version='latest'");
         if latest {
             violations.push(
                 AgViolation::warning(
@@ -165,6 +169,64 @@ fn mise_latest_hints(path: &str, text: &str) -> Vec<AgViolation> {
     violations
 }
 
+/// The payload of a TOML value with any trailing comment and the outer
+/// quoting / inline-table braces separated (the `[tools]` scan only needs
+/// string and inline-table shapes).
+fn toml_value_core(value: &str) -> &str {
+    if let Some(rest) = value.strip_prefix('{') {
+        // Inline table: stop at the closing brace matching the opening one,
+        // tracking nesting depth and skipping quoted strings, so an inner
+        // `{}` (e.g. `install_env = {}`) does not truncate the scan. Text
+        // after the table (e.g. ` # why`) is still not part of the value.
+        let bytes = rest.as_bytes();
+        let mut depth = 1usize;
+        let mut quote: Option<u8> = None;
+        let mut end = bytes.len();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == b'\\' {
+                        i += 1; // skip the escaped character
+                    } else if b == q {
+                        quote = None;
+                    }
+                }
+                None => match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+        return &rest[..end];
+    }
+    let bytes = value.as_bytes();
+    if bytes.first() == Some(&b'"') || bytes.first() == Some(&b'\'') {
+        // Quoted string: the value ends at the matching quote; anything
+        // after it (e.g. ` # explanation`) is a comment.
+        let quote = bytes[0] as char;
+        return match value[1..].find(quote) {
+            Some(i) => &value[1..1 + i],
+            None => &value[1..],
+        };
+    }
+    // Bare token: a TOML comment starts at ` #`.
+    match value.find(" #") {
+        Some(i) => value[..i].trim_end(),
+        None => value,
+    }
+}
+
 /// AG-DEP-001 hint: third-party GitHub Actions referenced by a mutable
 /// branch instead of a SHA / release tag.
 fn mutable_action_hints(path: &str, text: &str) -> Vec<AgViolation> {
@@ -175,7 +237,21 @@ fn mutable_action_hints(path: &str, text: &str) -> Vec<AgViolation> {
         let Some(value) = candidate.strip_prefix("uses:") else {
             continue;
         };
-        let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+        let value = value.trim();
+        // YAML scalar: a fully quoted scalar keeps its `#`; a plain scalar
+        // ends at the first ` #` (YAML comments require preceding
+        // whitespace), so `@main # v7` still names branch `@main`.
+        let value = if let Some(rest) = value.strip_prefix('"') {
+            rest.split('"').next().unwrap_or(rest)
+        } else if let Some(rest) = value.strip_prefix('\'') {
+            rest.split('\'').next().unwrap_or(rest)
+        } else {
+            match value.find(" #") {
+                Some(i) => value[..i].trim_end(),
+                None => value,
+            }
+        };
+        let value = value.trim_matches(|c| c == '"' || c == '\'');
         if value.starts_with("./") || value.starts_with("docker://") || !value.contains('@') {
             continue;
         }
@@ -221,6 +297,50 @@ fn permissions_hint(path: &str, text: &str) -> Vec<AgViolation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mise_latest_survives_comments_and_inline_table_spacing() {
+        let bad = "[tools]\nbun = \"latest\" # explanation\nnode = {version=\"latest\"}\nrust = { version = 'latest' }\n";
+        let hints = mise_latest_hints("mise.toml", bad);
+        assert_eq!(hints.len(), 3, "{hints:?}");
+        assert_eq!(hints[0].line, Some(2));
+        assert_eq!(hints[1].line, Some(3));
+        assert_eq!(hints[2].line, Some(4));
+        // Pinned versions and prefixed values stay quiet.
+        let ok = "[tools]\nbun = \"1.2.3\" # explanation\nnode = \"latest-1\"\n";
+        assert!(mise_latest_hints("mise.toml", ok).is_empty());
+    }
+
+    #[test]
+    fn mise_latest_scans_past_nested_inline_table_braces() {
+        // The inner `{}` of `install_env` must not cut the tool-value scan
+        // short: the trailing `version = "latest"` is still inspected.
+        let bad = "[tools]\nnode = { install_env = {}, version = \"latest\" }\n";
+        let hints = mise_latest_hints("mise.toml", bad);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].line, Some(2));
+        // Braces inside quoted strings do not confuse the depth scan, and a
+        // trailing comment after the table stays excluded.
+        let quoted = "[tools]\nnode = { desc = \"} not {}\", version = 'latest' } # why\n";
+        assert_eq!(mise_latest_hints("mise.toml", quoted).len(), 1);
+    }
+
+    #[test]
+    fn mutable_refs_ignore_inline_comments() {
+        let text = "\
+jobs:
+  a:
+    steps:
+      - uses: actions/checkout@main # explanation
+      - uses: actions/checkout@master#not-a-comment
+      - uses: \"actions/checkout@master\" # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+";
+        let hints = mutable_action_hints("w.yml", text);
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        assert_eq!(hints[0].line, Some(4));
+        assert_eq!(hints[1].line, Some(6));
+    }
 
     #[test]
     fn mise_latest_detection_scopes_to_tools_section() {

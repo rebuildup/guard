@@ -89,7 +89,11 @@ pub fn check_files(
 }
 
 /// AG-SEC-002: high-confidence secret tokens in tracked file content.
-pub fn check_tokens(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
+pub fn check_tokens(
+    snapshot: &IndexSnapshot,
+    cwd: &Path,
+    out: &mut super::AuditOutcome,
+) -> Vec<AgViolation> {
     let mut violations = Vec::new();
     for entry in &snapshot.entries {
         if entry.is_symlink() || entry.is_gitlink() {
@@ -103,12 +107,27 @@ pub fn check_tokens(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
         if denied_kind(basename).is_some() || ALLOWED_BASENAMES.contains(&basename) {
             continue;
         }
-        let text = match read_index_text(snapshot, cwd, &entry.path) {
+        let text = match super::super::read_index_blob(snapshot, cwd, &entry.path) {
             None => continue,
+            // Blob fetch failure: the content cannot be scanned at all, so
+            // AG-SEC-002 fails closed with a required diagnostic instead of
+            // silently skipping a mandatory scan.
+            Some(Err(e)) => {
+                out.push_diagnostic(
+                    AgRuleId::AgSec002,
+                    format!(
+                        "AG-SEC-002 could not read staged content of `{}`: {e}",
+                        entry.path
+                    ),
+                );
+                continue;
+            }
             // Binary (non-UTF-8) content is not pattern-scannable; key
             // material there is caught by AG-SEC-001 filename shapes.
-            Some(Err(_)) => continue,
-            Some(Ok(t)) => t,
+            Some(Ok(bytes)) => match String::from_utf8(bytes) {
+                Ok(t) => t,
+                Err(_) => continue,
+            },
         };
         for (line, kind) in token_hits(&text) {
             violations.push(
@@ -189,34 +208,74 @@ fn check_gitignore_contract(
 }
 
 /// Whether any gitignore pattern in `text` would ignore the root path
-/// `.env`. Blank lines, comments, and negations (`!`) do not satisfy the
-/// contract; a directory-only pattern (`trailing /`) is accepted as
-/// expressing the ignore intent for `.env`.
+/// `.env`. Git decides by the last matching pattern, so every rule is
+/// evaluated in order (negations included) and the final decision is kept:
+/// a later `!/.env` defeats an earlier `.env` rule. Blank lines and
+/// comments never match. A directory-only pattern (trailing `/`) is still
+/// accepted as expressing the ignore intent for `.env` (documented narrow
+/// reading); an unparsable pattern cannot prove the contract and is
+/// skipped, which fails closed.
 fn ignores_dotenv(text: &str) -> bool {
+    use globset::GlobBuilder;
     const TARGET: &str = ".env";
+    let mut ignored: Option<bool> = None;
     for raw in text.lines() {
         let line = raw.trim_end();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let (negated, pattern) = match line.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
         // Strip a directory-only marker and a root anchor: both still
         // express the ignore intent for the root path `.env`.
-        let pattern = line.trim_end_matches('/').trim_start_matches('/');
+        let pattern = pattern.trim_end_matches('/').trim_start_matches('/');
         if pattern.is_empty() {
             continue;
         }
-        let Ok(glob) = Glob::new(pattern) else {
-            // Uncompilable pattern cannot be shown to satisfy the contract;
-            // fail closed by ignoring it.
+        // Git gitignore has no brace alternation: `.{env,example}` is a
+        // literal name part, while globset would read `{...}` as
+        // alternates and wrongly match `.env`. Escape the braces so the
+        // match test follows Git syntax.
+        let pattern = git_literal_braces(pattern);
+        // For the single root-segment target, basename and full-path
+        // matching coincide; `literal_separator` keeps `*` inside one path
+        // segment, like Git.
+        let Ok(matcher) = GlobBuilder::new(&pattern).literal_separator(true).build() else {
             continue;
         };
-        // For the single root-segment target, basename and full-path
-        // matching coincide.
-        if glob.compile_matcher().is_match(TARGET) {
-            return true;
+        if matcher.compile_matcher().is_match(TARGET) {
+            ignored = Some(!negated);
         }
     }
-    false
+    ignored == Some(true)
+}
+
+/// Escape `{` / `}` so globset matches them literally, like Git gitignore
+/// does (Git has no brace alternation). Existing backslash escapes pass
+/// through unchanged; a trailing lone `\` stays unparsable and fails the
+/// glob build, which fails closed.
+fn git_literal_braces(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut escaped = false;
+    for c in pattern.chars() {
+        match c {
+            '\\' => {
+                escaped = !escaped;
+                out.push('\\');
+            }
+            '{' | '}' if !escaped => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => {
+                escaped = false;
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// A high-confidence secret token pattern and its reader-facing kind.
@@ -344,7 +403,9 @@ mod tests {
             "!.env\n.env.example\n",
             ".env.example\n",
             ".envrc\n",
-            "sub/.env\n", // anchored to sub/: does not ignore root .env
+            "sub/.env\n",       // anchored to sub/: does not ignore root .env
+            ".{env,example}\n", // literal for Git; globset alternation must not satisfy
+            "{.env,.envrc}\n",
         ] {
             assert!(!ignores_dotenv(bad), "should not satisfy: {bad:?}");
         }

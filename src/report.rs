@@ -39,7 +39,12 @@ const HARNESS_BLOCK: &[&str] = &[
      optional warning or out-of-scope obstacle.",
     "When in doubt, follow the rule — do not rationalize the block as a rule bug.",
     "Fix every error above autonomously NOW (including pre-existing files), stage \
-     the fixes, and re-run `guard check` until exit 0.",
+     the fixes, and re-run the same `guard check` invocation — same flags, \
+     including `--base <ref>` when one was used — until exit 0. Staging alone \
+     does not change an audit of committed differences: commit (or amend) the \
+     fixes and re-run with the same `--base`; a bare `guard check` without the \
+     original `--base` turns the diff scan into NOT_RUN and hides the \
+     remaining violations.",
     "Do NOT return this decision to the user, do NOT pause to wait for another \
      agent, and do NOT defer to a follow-up PR.",
 ];
@@ -195,8 +200,11 @@ impl Report {
 
     /// Minimal machine-readable report: each finding carries the structured
     /// contract fields (`rule_id`, `severity`, `file`, `line`, `message`,
-    /// `action`, `remediation_ref`). Diagnostics add their failure message
-    /// with the same shape. The `harness` object mirrors the Agent Harness
+    /// `action`, `remediation_ref`). `message` always carries the rule's
+    /// message; the adapter detail (checker code + message, external rules
+    /// only) is kept in the additive `condition` field and equals `message`
+    /// for AG-* rules. Diagnostics add their failure message with the same
+    /// shape. The `harness` object mirrors the Agent Harness
     /// Protocol: `mode: "block"` on blocking runs, `mode: "hint"` on
     /// warning-only runs, omitted on completely clean runs.
     fn render_json(&self) -> String {
@@ -209,10 +217,11 @@ impl Report {
                     "severity": severity(v.required),
                     "file": v.path,
                     "line": v.line,
-                    "message": if v.condition.is_empty() {
-                        v.message.clone()
+                    "message": v.message,
+                    "condition": if v.condition.is_empty() {
+                        serde_json::Value::Null
                     } else {
-                        v.condition.clone()
+                        serde_json::Value::String(v.condition.clone())
                     },
                     "action": v.action,
                     "remediation_ref": v.remediation_ref,
@@ -229,6 +238,7 @@ impl Report {
                     "file": serde_json::Value::Null,
                     "line": serde_json::Value::Null,
                     "message": d.message,
+                    "action": serde_json::Value::Null,
                     "remediation_ref": serde_json::Value::Null,
                 })
             })

@@ -86,9 +86,14 @@ fn parse_exceptions_text(text: &str) -> Result<Vec<MediaException>, String> {
     // The normative loader rejects the whole file when the size limits are
     // present but not positive integers, so such a file grants no
     // exemptions here either (guard validates but does not enforce sizes).
+    // The normative loader sees JSON numbers as JS `Number`s and checks
+    // `Number.isInteger(n) && n > 0`, so an integral float literal like
+    // `524288.0` is valid. `as_u64()` returns `None` for any float-backed
+    // `Number` and would reject such a config, voiding every exemption.
+    // Compare via `as_f64` instead.
     for field in ["maxImageBytes", "maxVideoBytes"] {
         if let Some(v) = obj.get(field)
-            && (!v.is_number() || v.as_u64().is_none_or(|n| n == 0))
+            && v.as_f64().is_none_or(|n| n.fract() != 0.0 || n <= 0.0)
         {
             return Err(format!(
                 "{EXCEPTIONS_PATH}: {field} must be a positive integer"
@@ -185,6 +190,15 @@ mod tests {
 
     fn exceptions_from(value: Value) -> Result<Vec<MediaException>, String> {
         parse_exceptions_text(&serde_json::to_string(&value).unwrap())
+    }
+
+    #[test]
+    fn integral_float_limits_are_accepted_like_number_is_integer() {
+        assert!(exceptions_from(json!({ "maxImageBytes": 524288.0 })).is_ok());
+        assert!(exceptions_from(json!({ "maxVideoBytes": 5242880.0 })).is_ok());
+        assert!(exceptions_from(json!({ "maxImageBytes": 524288.5 })).is_err());
+        assert!(exceptions_from(json!({ "maxVideoBytes": -1.0 })).is_err());
+        assert!(exceptions_from(json!({ "maxImageBytes": 0.0 })).is_err());
     }
 
     #[test]

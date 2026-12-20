@@ -60,7 +60,69 @@ fn is_dated_plan_or_sprint_memo(path: &str) -> bool {
     if path.contains('/') {
         return false;
     }
-    (path.contains("plan") || path.contains("sprint")) && dated_memo_pattern().is_match(path)
+    // Keyword matching is case-insensitive like the date pattern (the
+    // module doc promises "case-insensitive"); ASCII lowercasing suffices
+    // because the keywords are ASCII.
+    let lower = path.to_ascii_lowercase();
+    (lower.contains("plan") || lower.contains("sprint")) && dated_memo_pattern().is_match(path)
+}
+
+/// FR-3 contract over the staged root `.gitignore`: at least one accepted
+/// positive `.tmp/` ignore line, and no later negation that could
+/// re-include `.tmp` itself or a path under it. Git decides by the last
+/// matching pattern, so e.g. `.tmp/**` + `!/.tmp/keep` leaves `.tmp/keep`
+/// stageable without force; such a negation fails the contract closed.
+fn tmp_ignore_contract(text: &str) -> bool {
+    let mut last_accepted: Option<usize> = None;
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let stripped = line.strip_prefix('/').unwrap_or(line);
+        if !line.starts_with('!') && matches!(stripped, ".tmp/" | ".tmp" | ".tmp/**") {
+            last_accepted = Some(i);
+        }
+    }
+    let Some(last_accepted) = last_accepted else {
+        return false;
+    };
+    !text
+        .lines()
+        .enumerate()
+        .any(|(i, raw)| i > last_accepted && negation_reaches_tmp(raw))
+}
+
+/// Whether the negation line `raw` could match `.tmp` itself or a path
+/// under it. A pattern is anchored when it contains a slash other than a
+/// trailing one (a leading `/` anchors explicitly); an anchored pattern
+/// reaches `.tmp/...` only via its first segment, so e.g. `/README.md`
+/// matches just the root README and never a basename under `.tmp/`. A
+/// non-anchored pattern matches basenames at any depth, including under
+/// `.tmp/` (except a directory-only one, which cannot re-include files).
+/// Unparsable negations fail closed.
+fn negation_reaches_tmp(raw: &str) -> bool {
+    use globset::Glob;
+    let Some(pattern) = raw.trim().strip_prefix('!') else {
+        return false;
+    };
+    let dir_only = pattern.ends_with('/');
+    let core = pattern.trim_end_matches('/');
+    // Keep the leading `/`: like any inner slash, it anchors the pattern
+    // to this `.gitignore`'s directory.
+    let anchored = core.contains('/');
+    let pattern = core.trim_start_matches('/');
+    if pattern.is_empty() {
+        return false;
+    }
+    let first = pattern.split('/').next().unwrap_or(pattern);
+    if Glob::new(first)
+        .map(|g| g.compile_matcher().is_match(".tmp"))
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    !dir_only && !anchored
 }
 
 /// AG-TMP-001: flag committed temporary artifacts and `.gitignore`
@@ -68,7 +130,11 @@ fn is_dated_plan_or_sprint_memo(path: &str) -> bool {
 pub fn check(snapshot: &IndexSnapshot, cwd: &Path, out: &mut AuditOutcome) -> Vec<AgViolation> {
     let mut violations = Vec::new();
     for entry in &snapshot.entries {
-        if entry.is_symlink() || entry.is_gitlink() {
+        // AG-TMP-001 constrains the tracked path itself: a symlink is
+        // judged by the path it is tracked at, exactly like a regular
+        // file, and the link target is never read. Gitlinks (submodule
+        // mounts) are not this repository's file placement.
+        if entry.is_gitlink() {
             continue;
         }
         let path = &entry.path;
@@ -113,16 +179,7 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path, out: &mut AuditOutcome) -> Ve
     // FR-3: the root `.gitignore` must ignore `.tmp/`.
     match read_index_text(snapshot, cwd, GITIGNORE_PATH) {
         Some(Ok(text)) => {
-            let ignores_tmp = text.lines().any(|line| {
-                // Accept the equivalent anchored / glob spellings: a leading
-                // `/` anchors the pattern to the repository root and a
-                // trailing `/**` ignores the directory contents; both keep
-                // `.tmp/` out of the index.
-                let line = line.trim();
-                let line = line.strip_prefix('/').unwrap_or(line);
-                matches!(line, ".tmp/" | ".tmp" | ".tmp/**")
-            });
-            if !ignores_tmp {
+            if !tmp_ignore_contract(&text) {
                 violations.push(AgViolation::new(
                     AgRuleId::AgTmp001,
                     GITIGNORE_PATH,
@@ -177,5 +234,40 @@ mod tests {
         assert!(is_dated_plan_or_sprint_memo("sprint-2026-01-05.md"));
         assert!(!is_dated_plan_or_sprint_memo("docs/plan-2026-01-05.md"));
         assert!(!is_dated_plan_or_sprint_memo("README.md"));
+        // Keyword matching is case-insensitive like the date pattern.
+        assert!(is_dated_plan_or_sprint_memo("PLAN_20260105.md"));
+        assert!(is_dated_plan_or_sprint_memo("Sprint-2026-W03.md"));
+        assert!(!is_dated_plan_or_sprint_memo("PLAN.md"));
+    }
+
+    #[test]
+    fn tmp_ignore_contract_accepts_canonical_and_unrelated_negations() {
+        for ok in [
+            ".tmp/\n",
+            "/.tmp/\n.tmp\n",
+            ".tmp/**\n",
+            "!.tmp/keep\n.tmp/\n", // negation overridden by the later rule
+            ".tmp/\n!/.github/workflows/bench.yml\n",
+            ".tmp/**\n!/target/release/keep\n",
+            ".tmp/**\n!/README.md\n",
+            ".tmp/\n!/.github/README.md\n",
+        ] {
+            assert!(tmp_ignore_contract(ok), "should satisfy: {ok:?}");
+        }
+    }
+
+    #[test]
+    fn tmp_ignore_contract_rejects_missing_and_reincluding_negations() {
+        for bad in [
+            "",
+            "target/\n",
+            ".tmp/**\n!/.tmp/keep\n", // Git re-includes .tmp/keep
+            ".tmp/\n!.tmp\n",         // dir itself re-included
+            ".tmp/**\n!*.keep\n",     // non-anchored negation under .tmp/
+            ".tmp/**\n!README.md\n",  // unanchored basename re-included by Git
+            "!.tmp/keep\n.tmp/**\n!/.tmp/keep2\n",
+        ] {
+            assert!(!tmp_ignore_contract(bad), "should not satisfy: {bad:?}");
+        }
     }
 }

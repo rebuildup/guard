@@ -45,11 +45,11 @@
 //!   (model prefs, quality-gate Stop wiring, Worker checkouts) are
 //!   not evaluated — the adapter is installed only in a dedicated
 //!   Supervisor checkout (`supervisor-boundary/SKILL.md`).
-//! - Deny coverage is per tool token (the prefix before `(` of a
-//!   `permissions` entry): a deny entry for the tool in any form satisfies
-//!   the contract. Narrowing a deny to specific paths cannot be
-//!   distinguished from a full deny statically and is not flagged;
-//!   a missing deny or an allow-only grant is.
+//! - Deny coverage requires an unconditional tool entry (exactly `Bash`,
+//!   `PowerShell`, `Write`, `Edit`, no parenthesized specifier). A
+//!   narrowed entry (`Bash(rm *)`, `Edit(/path/**)`) is a weakening of the
+//!   deny and is reported as a violation; a missing deny or an
+//!   allow-only grant is.
 //! - Unparseable or non-UTF-8 settings fail closed with a required
 //!   diagnostic (the wiring they hold cannot be verified). Non-UTF-8 hook
 //!   scripts are skipped (not pattern-scannable).
@@ -177,11 +177,23 @@ fn is_settings_path(path: &str) -> bool {
 fn collect_stop_hook_refs(value: &Value, refs: &mut std::collections::BTreeSet<String>) {
     for s in hook_event_strings(value, "Stop") {
         if let Some(idx) = s.find(".claude/hooks/") {
-            let path = s[idx..]
-                .trim_end_matches(|c: char| {
-                    c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == '\\'
-                })
-                .to_string();
+            // A path quoted in the command (`bash ".claude/hooks/on
+            // stop.sh"`) may contain spaces: when the reference opens with
+            // a quote, it ends at the matching closing quote. Otherwise it
+            // ends where its token ends: at whitespace, a quote, or a
+            // separator — arguments such as `--check` that follow it are
+            // not part of the path.
+            let opening_quote = s[..idx]
+                .chars()
+                .next_back()
+                .filter(|c| *c == '"' || *c == '\'');
+            let path: String = match opening_quote {
+                Some(quote) => s[idx..].chars().take_while(|c| *c != quote).collect(),
+                None => s[idx..]
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | '\\'))
+                    .collect(),
+            };
             if path.len() > ".claude/hooks/".len() {
                 refs.insert(path);
             }
@@ -239,7 +251,7 @@ fn supervisor_findings(path: &str, value: &Value) -> Vec<AgViolation> {
         return Vec::new();
     }
     let perms = value.get("permissions");
-    let tokens = |field: &str| -> Vec<String> {
+    let entries = |field: &str| -> Vec<(String, String)> {
         perms
             .and_then(|p| p.get(field))
             .and_then(Value::as_array)
@@ -247,22 +259,34 @@ fn supervisor_findings(path: &str, value: &Value) -> Vec<AgViolation> {
             .flatten()
             .filter_map(Value::as_str)
             .map(|entry| {
-                entry
+                let token = entry
                     .split_once('(')
                     .map_or(entry, |(token, _)| token)
                     .trim()
-                    .to_string()
+                    .to_string();
+                (token, entry.trim().to_string())
             })
             .collect()
     };
-    let deny = tokens("deny");
-    let allow = tokens("allow");
+    let deny = entries("deny");
+    let allow = entries("allow");
     let mut findings = Vec::new();
     for tool in REQUIRED_DENY_TOOLS {
-        if deny.iter().any(|t| t == tool) {
+        // Only an unconditional tool deny satisfies the boundary contract:
+        // a narrowed entry (`Bash(rm *)`, `Edit(/path/**)`) is a weakening
+        // of the deny and must be reported, not credited.
+        if deny.iter().any(|(t, e)| t == tool && !e.contains('(')) {
             continue;
         }
-        let message = if allow.iter().any(|t| t == tool) {
+        let narrowed = deny
+            .iter()
+            .find(|(t, e)| t == tool && e.contains('('))
+            .map(|(_, e)| e.clone());
+        let message = if let Some(entry) = narrowed {
+            format!(
+                "Supervisor settings narrow the `{tool}` deny to `{entry}`; the supervisor boundary requires an unconditional deny of `{tool}` (direct Edit/Write/arbitrary shell)"
+            )
+        } else if allow.iter().any(|(t, _)| t == tool) {
             format!(
                 "Supervisor settings grant `{tool}` via permissions.allow without a deny rule; the supervisor boundary denies direct Edit/Write/arbitrary shell"
             )
@@ -279,9 +303,12 @@ fn supervisor_findings(path: &str, value: &Value) -> Vec<AgViolation> {
 /// Stop-decision findings for one stop-gate candidate script: `exit 1`
 /// (swallowed stop decision) anywhere, and a rejection path
 /// (`exit 2` / equivalent) with no stdout-emitting primitive at all.
+/// Comments are blanked before matching so a commented-out `exit` mention
+/// is not evaluated as an exit statement (string contents stay intact).
 fn stop_decision_findings(path: &str, text: &str) -> Vec<AgViolation> {
     let mut findings = Vec::new();
-    if let Some(line) = first_matching_line(text, &EXIT_1_RE) {
+    let code = strip_comments(path, text);
+    if let Some(line) = first_matching_line(&code, &EXIT_1_RE) {
         findings.push(
             AgViolation::new(
                 AgRuleId::AgHarness001,
@@ -291,8 +318,8 @@ fn stop_decision_findings(path: &str, text: &str) -> Vec<AgViolation> {
             .at_line(line),
         );
     }
-    if EXIT_2_RE.is_match(text) && !STDOUT_PRIMITIVES.iter().any(|p| text.contains(p)) {
-        let line = first_matching_line(text, &EXIT_2_RE).unwrap_or(1);
+    if EXIT_2_RE.is_match(&code) && !STDOUT_PRIMITIVES.iter().any(|p| text.contains(p)) {
+        let line = first_matching_line(&code, &EXIT_2_RE).unwrap_or(1);
         findings.push(
             AgViolation::new(
                 AgRuleId::AgHarness001,
@@ -305,6 +332,224 @@ fn stop_decision_findings(path: &str, text: &str) -> Vec<AgViolation> {
     findings
 }
 
+/// Per-language lexing rules for [`strip_comments`]: which comment
+/// starters exist, and how string literals behave.
+#[derive(Clone, Copy)]
+struct LexRules {
+    /// `#` starts a line comment (shell, Python, Ruby).
+    hash_comments: bool,
+    /// `//` line comments and `/* ... */` block comments (JS/TS).
+    slash_comments: bool,
+    /// A backslash escapes the next character inside `'...'` (true for
+    /// Python and JavaScript; in shell and Ruby single quotes a backslash
+    /// is literal).
+    escape_in_single: bool,
+    /// `"""` / `'''` open multi-line strings (Python).
+    triple_quotes: bool,
+    /// Backticks open multi-line template literals (JavaScript).
+    template_literals: bool,
+}
+
+impl LexRules {
+    const SHELL: Self = Self {
+        hash_comments: true,
+        slash_comments: false,
+        escape_in_single: false,
+        triple_quotes: false,
+        template_literals: false,
+    };
+    const PYTHON: Self = Self {
+        hash_comments: true,
+        slash_comments: false,
+        escape_in_single: true,
+        triple_quotes: true,
+        template_literals: false,
+    };
+    const RUBY: Self = Self {
+        hash_comments: true,
+        slash_comments: false,
+        escape_in_single: false,
+        triple_quotes: false,
+        template_literals: false,
+    };
+    const JS: Self = Self {
+        hash_comments: false,
+        slash_comments: true,
+        escape_in_single: true,
+        triple_quotes: false,
+        template_literals: true,
+    };
+    /// Unknown extension without a shebang: only C-like comments are
+    /// recognized; `#` is not treated as a comment starter.
+    const FALLBACK: Self = Self {
+        hash_comments: false,
+        slash_comments: true,
+        escape_in_single: true,
+        triple_quotes: false,
+        template_literals: false,
+    };
+}
+
+/// Lexing rules for one hook script, by extension, falling back to the
+/// shebang line for scripts without a recognized extension.
+fn lex_rules(path: &str, text: &str) -> LexRules {
+    if path.ends_with(".sh") || path.ends_with(".bash") {
+        return LexRules::SHELL;
+    }
+    if path.ends_with(".py") || path.ends_with(".pyw") {
+        return LexRules::PYTHON;
+    }
+    if path.ends_with(".rb") {
+        return LexRules::RUBY;
+    }
+    if path.ends_with(".js")
+        || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
+        || path.ends_with(".ts")
+        || path.ends_with(".mts")
+        || path.ends_with(".cts")
+    {
+        return LexRules::JS;
+    }
+    if text.starts_with("#!") {
+        let shebang = text.lines().next().unwrap_or("");
+        if shebang.contains("python") {
+            return LexRules::PYTHON;
+        }
+        if shebang.contains("node") {
+            return LexRules::JS;
+        }
+        return LexRules::SHELL;
+    }
+    LexRules::FALLBACK
+}
+
+/// `text` with comment text blanked out (replaced with spaces), per the
+/// script's language, so commented-out `exit` mentions are not evaluated
+/// as exit statements. Line breaks are preserved so line numbers from
+/// [`first_matching_line`] stay correct. Only comment ranges are removed:
+/// code on the same line before or after a comment is kept, and string
+/// state (quotes, escapes, Python triple quotes, JS template literals) is
+/// tracked across lines — so a `#` inside a multi-line string is not taken
+/// for a comment, an escaped quote does not end the string, and code on a
+/// `*`-led line (shell `case` patterns, code after a block comment) stays
+/// in scope. A quote left open at end of line closes there unless the
+/// string kind is multi-line, so a stray quote cannot leak string state
+/// across the rest of the file.
+fn strip_comments(path: &str, text: &str) -> String {
+    let rules = lex_rules(path, text);
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut quote: Option<char> = None;
+    let mut triple = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            // Line comments end here. A non-multi-line string cannot span
+            // a newline either: an unterminated quote is a syntax error,
+            // so recover at the line boundary.
+            in_line_comment = false;
+            if let Some(q) = quote
+                && !triple
+                && q != '`'
+            {
+                quote = None;
+                escaped = false;
+            }
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if in_line_comment {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if c == '*' && chars.get(i + 1) == Some(&'/') {
+                in_block_comment = false;
+                out.push_str("  ");
+                i += 2;
+            } else {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            // String content is copied verbatim; only escapes and the
+            // closing quote (per the language's rules) change state.
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && (q != '\'' || rules.escape_in_single) {
+                escaped = true;
+            } else if c == q {
+                if triple {
+                    if chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
+                        quote = None;
+                        triple = false;
+                        out.push(q);
+                        out.push(q);
+                        out.push(q);
+                        i += 3;
+                        continue;
+                    }
+                } else {
+                    quote = None;
+                }
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        // Code context: comment and string openers.
+        if rules.slash_comments && c == '/' {
+            if chars.get(i + 1) == Some(&'/') {
+                in_line_comment = true;
+                out.push_str("  ");
+                i += 2;
+                continue;
+            }
+            if chars.get(i + 1) == Some(&'*') {
+                in_block_comment = true;
+                out.push_str("  ");
+                i += 2;
+                continue;
+            }
+        }
+        if rules.hash_comments && c == '#' {
+            in_line_comment = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if c == '\'' || c == '"' || (rules.template_literals && c == '`') {
+            if rules.triple_quotes
+                && (c == '\'' || c == '"')
+                && chars.get(i + 1) == Some(&c)
+                && chars.get(i + 2) == Some(&c)
+            {
+                triple = true;
+                quote = Some(c);
+                out.push(c);
+                out.push(c);
+                out.push(c);
+                i += 3;
+                continue;
+            }
+            quote = Some(c);
+            escaped = false;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// 1-based line of the first regex match, or `None`.
 fn first_matching_line(text: &str, re: &regex::Regex) -> Option<u32> {
     let m = re.find(text)?;
@@ -315,6 +560,78 @@ fn first_matching_line(text: &str, re: &regex::Regex) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::checks::ag::Severity;
+
+    #[test]
+    fn quoted_paths_with_spaces_are_extracted_whole() {
+        let value = serde_json::from_str::<Value>(
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"bash \".claude/hooks/on stop.sh\" --check"}]}]}}"#,
+        )
+        .unwrap();
+        let mut refs = std::collections::BTreeSet::new();
+        collect_stop_hook_refs(&value, &mut refs);
+        assert_eq!(
+            refs,
+            std::collections::BTreeSet::from([".claude/hooks/on stop.sh".to_string()])
+        );
+    }
+
+    #[test]
+    fn multiline_string_state_survives_line_breaks() {
+        // The `#` on line 2 is inside a triple-quoted string; `sys.exit(1)`
+        // after the closing quotes is live code and must be detected.
+        let py = "message = \"\"\"first\n#\"\"\"; sys.exit(1)\n";
+        let findings = stop_decision_findings("hook.py", py);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].line, Some(2));
+    }
+
+    #[test]
+    fn case_patterns_and_post_comment_code_stay_in_scope() {
+        // A shell `case` pattern line is executable, not a comment.
+        let sh = "#!/bin/sh\ncase \"$status\" in\n  *) exit 1 ;;\nesac\n";
+        let findings = stop_decision_findings(".claude/hooks/on-stop.sh", sh);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].line, Some(3));
+
+        // Code after a block comment on the same line stays in scope.
+        let js = "/* failure */ process.exit(1);\n";
+        let findings = stop_decision_findings("hook.js", js);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].line, Some(1));
+
+        // Genuine multi-line block comments (and their `*` continuation
+        // lines) are still blanked, with line numbers preserved: the
+        // blanked `exit` mentions inside the comment do not satisfy the
+        // exit scan, and the real `process.exit(2)` after the comment is
+        // found (no stdout primitive anywhere, so the empty-stdout
+        // rejection finding fires).
+        let js = "let a = 1;\n/* start\nstill comment exit 2 */\nprocess.exit(2);\n";
+        let findings = stop_decision_findings("hook.js", js);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].line, Some(4));
+    }
+
+    #[test]
+    fn escaped_quotes_do_not_flip_string_state() {
+        // `\"` does not end the string, so the `#` inside `"#"` is string
+        // content and the executed `sys.exit(1)` stays in scope.
+        let py = "print(\"\\\"\", \"#\"); sys.exit(1)\n";
+        let findings = stop_decision_findings("hook.py", py);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].line, Some(1));
+    }
+
+    #[test]
+    fn shell_single_quotes_do_not_process_escapes() {
+        // In shell, a backslash inside single quotes is literal: the string
+        // ends at the next quote and the trailing comment is still stripped.
+        let sh = "msg='C:\\' # note: never exit 1 here\necho done\nexit 2\n";
+        assert!(
+            stop_decision_findings(".claude/hooks/on-stop.sh", sh).is_empty(),
+            "{:?}",
+            stop_decision_findings(".claude/hooks/on-stop.sh", sh)
+        );
+    }
 
     const STOP_SETTINGS: &str = r#"{
   "hooks": {
@@ -361,6 +678,71 @@ mod tests {
         let mut refs = std::collections::BTreeSet::new();
         collect_stop_hook_refs(&value, &mut refs);
         assert!(refs.is_empty());
+    }
+
+    #[test]
+    fn stop_ref_extraction_stops_at_quotes_and_arguments() {
+        let value = serde_json::from_str::<Value>(
+            r#"{"hooks":{"Stop":[{"hooks":[
+              {"type":"command","command":"bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/on-stop.sh\" --check"},
+              {"type":"command","command":"bash","args":[".claude/hooks/other.sh"]}
+            ]}]}}"#,
+        )
+        .unwrap();
+        let mut refs = std::collections::BTreeSet::new();
+        collect_stop_hook_refs(&value, &mut refs);
+        assert_eq!(
+            refs,
+            std::collections::BTreeSet::from([
+                ".claude/hooks/on-stop.sh".to_string(),
+                ".claude/hooks/other.sh".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn narrowed_deny_is_a_weakening_violation() {
+        let value = serde_json::from_str::<Value>(
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"node","args":["supervisor-boundary/guard.mts"]}]}]},"permissions":{"deny":["Bash(rm *)","PowerShell","Write","Edit"]}}"#,
+        )
+        .unwrap();
+        let findings = supervisor_findings(".claude/settings.json", &value);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0]
+                .message
+                .contains("narrow the `Bash` deny to `Bash(rm *)`"),
+            "{findings:?}"
+        );
+        assert_eq!(findings[0].severity, Severity::Error);
+
+        // An unconditional deny alongside a narrowed one still satisfies.
+        let ok = serde_json::from_str::<Value>(
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"node","args":["supervisor-boundary/guard.mts"]}]}]},"permissions":{"deny":["Bash","Bash(rm *)","PowerShell","Write","Edit"]}}"#,
+        )
+        .unwrap();
+        assert!(supervisor_findings(".claude/settings.json", &ok).is_empty());
+    }
+
+    #[test]
+    fn commented_exit_mentions_are_not_exit_statements() {
+        let ok_sh = "#!/usr/bin/env bash\n# Do not use exit 1 for the stop decision\nif ! bash scripts/check.sh; then\n  echo \"Checks failed\"\n  exit 2\nfi\nexit 0\n";
+        assert!(
+            stop_decision_findings(".claude/hooks/on-stop.sh", ok_sh).is_empty(),
+            "{:?}",
+            stop_decision_findings(".claude/hooks/on-stop.sh", ok_sh)
+        );
+
+        // Removing the comment must not change the verdict either way.
+        let same = ok_sh.replace("# Do not use exit 1 for the stop decision\n", "");
+        assert!(stop_decision_findings(".claude/hooks/on-stop.sh", &same).is_empty());
+
+        // A real `exit 1` next to a comment is still detected, with the
+        // correct line number.
+        let real = "#!/usr/bin/env bash\n# guidance: never exit 1\nif ! bash scripts/check.sh; then\n  exit 1\nfi\n";
+        let findings = stop_decision_findings(".claude/hooks/on-stop.sh", real);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line, Some(4));
     }
 
     #[test]

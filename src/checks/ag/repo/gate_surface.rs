@@ -39,18 +39,47 @@ pub fn check(
     else {
         return (Vec::new(), diagnostics);
     };
-    let name_status = crate::checks::ag::gate_diff::git_out(
+    let name_status = match crate::checks::ag::gate_diff::git_out(
         cwd,
-        &["diff", "--name-status", "-z", &base_commit, "HEAD"],
-    )
-    .unwrap_or_default();
-    let violations = crate::checks::ag::gate_diff::parse_name_status(&name_status)
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base_commit,
+            "HEAD",
+        ],
+    ) {
+        Ok(out) => out,
+        Err(e) => {
+            diagnostics.push(crate::checks::CheckDiagnostic {
+                rule_id: AgRuleId::AgGate002.as_str().to_string(),
+                message: format!(
+                    "failed to retrieve the base..HEAD name-status; AG-GATE-002 scan NOT_RUN: {e}"
+                ),
+                required: true,
+            });
+            return (Vec::new(), diagnostics);
+        }
+    };
+    // Audit both sides of a rename/copy: the origin was a protected (or
+    // formerly protected) path and is gone or moved, the destination is the
+    // protected path now. Only single-path records carry `orig_path: None`.
+    let mut paths = std::collections::BTreeSet::new();
+    for entry in crate::checks::ag::gate_diff::parse_name_status(&name_status) {
+        if entry.status.is_empty() {
+            continue;
+        }
+        if let Some(orig) = entry.orig_path {
+            paths.insert(orig);
+        }
+        paths.insert(entry.path);
+    }
+    let violations = paths
         .iter()
-        .filter(|(status, path)| {
-            // `status` may carry a score for renames/copies (e.g. `R100`).
-            !status.is_empty() && is_protected(path)
-        })
-        .map(|(_, path)| {
+        .filter(|path| is_protected(path))
+        .map(|path| {
             AgViolation::new(
                 AgRuleId::AgGate002,
                 path,
@@ -70,9 +99,12 @@ pub(crate) fn is_protected(path: &str) -> bool {
     if path.starts_with(".github/workflows/") {
         return true;
     }
+    // `.claude/settings*.json` is not a recursive glob: `*` must not match
+    // `/`, so only files directly under `.claude/` are protected (same
+    // semantics as `supervisor/harness.rs::is_settings_path`).
     if path
         .strip_prefix(".claude/settings")
-        .is_some_and(|rest| rest.ends_with(".json"))
+        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".json"))
     {
         return true;
     }
@@ -114,6 +146,7 @@ mod tests {
             ".github/workflow/x.yml",
             ".claude/settings.yaml",
             ".claude/settings.local.json5",
+            ".claude/settings-old/sample.json",
             "scripts/CODEOWNERS",
             "sub/CODEOWNERS",
         ] {
@@ -161,5 +194,70 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+
+    #[test]
+    fn temp_repo_renamed_protected_surface_is_caught_by_destination() {
+        let dir = std::env::temp_dir().join(format!("guard-gate-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.email", "t@e.st"]);
+        git(&dir, &["config", "user.name", "t"]);
+        std::fs::write(dir.join("notes.md"), "hi\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = crate::checks::ag::gate_diff::git_out(&dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        // Rename onto a protected destination; rename detection must
+        // surface `REVIEW.md` as the changed protected path.
+        std::fs::rename(dir.join("notes.md"), dir.join("REVIEW.md")).unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "rename"]);
+        let (violations, diagnostics) = check(&dir, &base, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule_id == AgRuleId::AgGate002 && v.file == "REVIEW.md"),
+            "{violations:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_retrieval_failure_fails_closed() {
+        let dir =
+            std::env::temp_dir().join(format!("guard-gate-surface-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.email", "t@e.st"]);
+        git(&dir, &["config", "user.name", "t"]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = crate::checks::ag::gate_diff::git_out(&dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(dir.join("file.txt"), "x\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "head"]);
+        // A broken diff config makes `git diff` fail; the scan must fail
+        // closed with a required diagnostic, never pass as empty.
+        git(
+            &dir,
+            &["config", "diff.orderFile", "/nonexistent/orderfile"],
+        );
+        let (violations, diagnostics) = check(&dir, &base, true);
+        assert!(violations.is_empty(), "{violations:?}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.required && d.message.contains("NOT_RUN")),
+            "{diagnostics:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

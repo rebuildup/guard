@@ -116,25 +116,219 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
     violations
 }
 
+/// Per-line code-brace stats for Rust sources: `(net brace delta, a code
+/// `{` occurred)`. Braces inside string literals, raw strings, char
+/// literals, and comments do not count, so a fixture like
+/// `const S: &str = "{"` cannot break the module span (round-2 thread 9).
+/// `'` opens a char literal only before `\` or a closing `'` (otherwise
+/// it is a lifetime such as `'static`); block comments nest.
+fn rust_code_line_braces(text: &str) -> Vec<(i32, bool)> {
+    #[derive(PartialEq)]
+    enum St {
+        Code,
+        LineComment,
+        BlockComment(usize),
+        Str,
+        RawStr(usize),
+        Char,
+    }
+    let mut stats = vec![(0i32, false); text.lines().count().max(1)];
+    let mut state = St::Code;
+    let mut line = 0usize;
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            if state == St::LineComment {
+                state = St::Code;
+            }
+            if line + 1 < stats.len() {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+        match state {
+            St::Code => match c {
+                '/' if chars.get(i + 1) == Some(&'/') => {
+                    state = St::LineComment;
+                    i += 2;
+                }
+                '/' if chars.get(i + 1) == Some(&'*') => {
+                    state = St::BlockComment(1);
+                    i += 2;
+                }
+                '"' => {
+                    state = St::Str;
+                    i += 1;
+                }
+                'r' => {
+                    let mut hashes = 0usize;
+                    let mut k = i + 1;
+                    while chars.get(k) == Some(&'#') {
+                        hashes += 1;
+                        k += 1;
+                    }
+                    if chars.get(k) == Some(&'"') {
+                        state = St::RawStr(hashes);
+                        i = k + 1;
+                    } else {
+                        i += 1; // plain identifier starting with 'r'
+                    }
+                }
+                '\'' => {
+                    if chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\'') {
+                        state = St::Char;
+                    }
+                    i += 1;
+                }
+                '{' => {
+                    stats[line].0 += 1;
+                    stats[line].1 = true;
+                    i += 1;
+                }
+                '}' => {
+                    stats[line].0 -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+            St::LineComment => i += 1,
+            St::BlockComment(d) => match c {
+                '/' if chars.get(i + 1) == Some(&'*') => {
+                    state = St::BlockComment(d + 1);
+                    i += 2;
+                }
+                '*' if chars.get(i + 1) == Some(&'/') => {
+                    state = if d == 1 {
+                        St::Code
+                    } else {
+                        St::BlockComment(d - 1)
+                    };
+                    i += 2;
+                }
+                _ => i += 1,
+            },
+            St::Str => match c {
+                '\\' => i += 2,
+                '"' => {
+                    state = St::Code;
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+            St::RawStr(h) => {
+                if c == '"' {
+                    let mut k = i + 1;
+                    let mut seen = 0usize;
+                    while chars.get(k) == Some(&'#') {
+                        seen += 1;
+                        k += 1;
+                    }
+                    if seen == h {
+                        state = St::Code;
+                        i = k;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            St::Char => match c {
+                '\\' => i += 2,
+                '\'' => {
+                    state = St::Code;
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    stats
+}
+
+/// 0-based inclusive line spans of `#[cfg(test)] mod … { … }` bodies.
+/// A `#[cfg(test)]` attribute counts only when a `mod <name> {` follows
+/// (attributes/blank lines may sit between); the span ends where the
+/// module's braces balance. Only *code* braces count: braces inside
+/// string literals, raw strings, char literals, and comments are ignored
+/// ([`rust_code_line_braces`]). Code outside the module stays scanned.
+fn rust_cfg_test_module_spans(text: &str) -> Vec<(usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let braces = rust_code_line_braces(text);
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim_start().starts_with("#[cfg(test)]") {
+            let mut depth = 0i32;
+            // `mod_seen`: declaration found. `opened`: its code `{` read.
+            // They differ when `{` sits on a later line; setting `opened`
+            // at the declaration ended the span there (round-2 thread 8).
+            let mut mod_seen = false;
+            let mut opened = false;
+            let mut j = i + 1;
+            let mut end = None;
+            while j < lines.len() {
+                let trimmed = lines[j].trim_start();
+                if !mod_seen
+                    && !trimmed.is_empty()
+                    && !trimmed.starts_with("//")
+                    && !trimmed.starts_with("#[")
+                {
+                    if trimmed.starts_with("mod ") {
+                        mod_seen = true; // brace may be on this or a later line
+                    } else {
+                        break; // not a test module header after all
+                    }
+                }
+                let (delta, has_open) = braces[j];
+                depth += delta;
+                if has_open {
+                    opened = true;
+                }
+                if opened && depth <= 0 {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end {
+                spans.push((i, end));
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
 /// Pattern engine over one file's text. `scan_test_infrastructure` keeps
 /// the test-infrastructure scoping (`tests/**`, Rust `#[cfg(test)]` module
 /// bodies) active; the unit tests pass `false` where they exercise the raw
 /// pattern shape itself.
 fn hints_in(path: &str, text: &str, scan_test_infrastructure: bool) -> Vec<AgViolation> {
     let in_rust = path.ends_with(".rs");
-    let cfg_test_line = if in_rust {
-        text.lines()
-            .position(|l| l.trim_start().starts_with("#[cfg(test)]"))
+    let rust_test_spans = if in_rust && scan_test_infrastructure {
+        rust_cfg_test_module_spans(text)
     } else {
-        None
+        Vec::new()
     };
-    let test_infrastructure = scan_test_infrastructure
-        && (path == "tests" || path.starts_with("tests/") || cfg_test_line.is_some());
+    let test_infrastructure =
+        scan_test_infrastructure && (path == "tests" || path.starts_with("tests/"));
     if test_infrastructure {
         return Vec::new();
     }
     let mut violations: Vec<AgViolation> = Vec::new();
     for (line_no, line) in text.lines().enumerate() {
+        if rust_test_spans
+            .iter()
+            .any(|(first, last)| line_no >= *first && line_no <= *last)
+        {
+            continue;
+        }
         let trimmed = line.trim_start();
         // Prose in comments is not executable code.
         if trimmed.is_empty()
@@ -147,14 +341,18 @@ fn hints_in(path: &str, text: &str, scan_test_infrastructure: bool) -> Vec<AgVio
             continue;
         }
         for pattern in RISK_PATTERNS.iter() {
-            let Some(hit) = pattern.re.find(line) else {
-                continue;
+            // Check every candidate: one excluded host must not hide a
+            // later external endpoint on the same line.
+            let flagged = if pattern.host_endpoint {
+                pattern.re.find_iter(line).any(|hit| {
+                    let host = hit.as_str().trim_start_matches("http://");
+                    !non_endpoint_host(host)
+                })
+            } else {
+                pattern.re.is_match(line)
             };
-            if pattern.host_endpoint {
-                let host = hit.as_str().trim_start_matches("http://");
-                if non_endpoint_host(host) {
-                    continue;
-                }
+            if !flagged {
+                continue;
             }
             let line_number = line_no as u32 + 1;
             if violations
@@ -282,6 +480,62 @@ mod tests {
     fn comment_lines_are_not_scanned() {
         let text = format!("# {FIX_EVAL} in docs\n// {FIX_CHMOD}\n/* {FIX_HTTP} */\n");
         assert!(hints_in("src/a.py", &text, true).is_empty());
+    }
+
+    #[test]
+    fn rust_cfg_test_module_brace_on_next_line_spans_whole_body() {
+        // The declaration's `{` sits on its own line; the body must stay
+        // excluded and code after the module stay scanned.
+        let next_line_brace = format!(
+            "let u = \"{FIX_HTTP}\";\n#[cfg(test)]\nmod tests\n{{\n    git commit {FIX_NO_VERIFY}\n}}\nlet w = \"{FIX_HTTP}\";\n"
+        );
+        let v = hints_in("src/lib.rs", &next_line_brace, true);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!(v[0].line, Some(1));
+        assert_eq!(v[1].line, Some(7));
+    }
+
+    #[test]
+    fn rust_cfg_test_module_spans_ignore_braces_in_strings_and_comments() {
+        // A `{` inside a fixture string/raw string/comment is not a code
+        // brace: the module span still covers the whole body, so the
+        // fixture `http://` endpoint stays excluded.
+        let fixture_braces = format!(
+            "#[cfg(test)]\nmod tests {{\n    const JSON_PREFIX: &str = \"{{\";\n    const RAW: &str = r#\"braces {{ }} here\"#;\n    // }} stray comment brace\n    const URL: &str = \"{FIX_HTTP}\";\n}}\nlet u = \"{FIX_HTTP}\";\n"
+        );
+        let v = hints_in("src/lib.rs", &fixture_braces, true);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].line, Some(8));
+    }
+
+    #[test]
+    fn rust_cfg_test_module_body_only_is_scoped_out() {
+        // Production code before the test module must still be scanned.
+        let rust_src = format!(
+            "pub fn endpoint() -> &'static str {{ \"x\" }}\nlet u = \"{FIX_HTTP}\";\n#[cfg(test)]\nmod tests {{\n    git commit {FIX_NO_VERIFY}\n}}\n"
+        );
+        let v = hints_in("src/lib.rs", &rust_src, true);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].line, Some(2));
+
+        // Non-module code after the attribute is not a module body: scanned.
+        let no_mod = format!("#[cfg(test)]\npub const X: &str = \"y\";\nlet u = \"{FIX_HTTP}\";\n");
+        let v = hints_in("src/lib.rs", &no_mod, true);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].line, Some(3));
+    }
+
+    #[test]
+    fn external_endpoint_after_excluded_host_on_same_line_is_flagged() {
+        let text = format!("const urls = [\"{FIX_HTTP_LOCALHOST}\", \"{FIX_HTTP}\"];\n");
+        let v = hints_in("src/client.go", &text, true);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].line, Some(1));
+        // Reversed order behaves the same; all-excluded stays quiet.
+        let reversed = format!("const urls = [\"{FIX_HTTP}\", \"{FIX_HTTP_LOCALHOST}\"];\n");
+        assert_eq!(hints_in("src/client.go", &reversed, true).len(), 1);
+        let only_local = format!("const urls = [\"{FIX_HTTP_LOCALHOST}\", \"{FIX_W3_NS}\"];\n");
+        assert!(hints_in("src/client.go", &only_local, true).is_empty());
     }
 
     #[test]

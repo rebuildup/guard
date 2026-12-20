@@ -16,8 +16,8 @@ guard doctor                # hook/規約/tool/cache の診断
 - `--all` は advisory (`required: false`) 規約の違反・診断を failure に昇格する。通常の `check` では warning として報告され exit code に影響しない (rule-file-contract の `required` 契約)。
 - `--no-cache` は conformance cache (ADR-0001 の derived cache) を使わず全件評価する。
 - `--emit-baseline <path>` は今回観測した全 external finding (baseline 抑制分を含む) を `.guard/baseline.json` 形式で書き出す。cache を使わず全件評価するため、採用時の負債固定と負債解消後の台帳縮小の両方に使う。書き出し先を commit すれば次回以降その finding は accepted debt として報告されなくなる (ADR-0008)。
-- `--base <ref>` は `AG-GATE-001` の差分監査 (`base..HEAD`) の基底を指定する。未指定時は CI 環境変数 `GITHUB_BASE_REF` へフォールバックし、どちらもなければ AG-GATE-001 は NOT_RUN (warning) になる。基底が解決できない場合は required diagnostic で fail-closed する。
-- `--format json` は機械可読な最小レポートを出力する。各 finding は構造化契約 (`guard-rules.md`) に従い、`rule_id` / `severity` (`error` | `warning`) / `file` (repo-relative POSIX) / `line` (1-based、ファイル単位のとき `null`) / `message` / `remediation_ref` を持つ。既定の `--format text` は人間可読行形式で、行番号が確定できる finding は `path:line` を表示し、AG-* 違反には `remediation:` 行を付ける。
+- `--base <ref>` は `AG-GATE-001` の差分監査 (`base..HEAD`) の基底を指定する。未指定時は CI 環境変数 `GITHUB_BASE_REF` へフォールバックし、どちらもなければ AG-GATE-001 は NOT_RUN (warning) になる。失敗条件は基底の指定方法で区別する: 明示 `--base` で指定した基底が解決できない場合は required diagnostic で fail-closed する一方、`GITHUB_BASE_REF` 由来の基底がローカルに存在しない (fetch 範囲外など) 場合は非必須の NOT_RUN warning になる。CI 上で差分監査の未実施を必ず失敗として検出するには、workflow 側で明示 `--base` を渡すこと。
+- `--format json` は機械可読な最小レポートを出力する。各 finding は構造化契約 (`guard-rules.md`) に従い、`rule_id` / `severity` (`error` | `warning`) / `file` (repo-relative POSIX) / `line` (1-based、ファイル単位のとき `null`) / `message` / `remediation_ref` を持つ。`message` は常に規約の message を保持し、外部 checker の詳細 (`code: message`) が必要な場合は追加フィールド `condition` に入る (AG-* 違反では両者は同値)。既定の `--format text` は人間可読行形式で、行番号が確定できる finding は `path:line` を表示し、AG-* 違反には `remediation:` 行を付ける。
 
 ### AG-* 規則の常時監査
 

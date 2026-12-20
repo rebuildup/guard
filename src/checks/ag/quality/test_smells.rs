@@ -74,6 +74,20 @@ static JS_TEST_DECLARATION: LazyLock<Regex> =
 static RUST_TEST_DECLARATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"#\[\s*test\s*\]").unwrap());
 
+/// The test's own title (first quoted string of a JS declaration) — not
+/// assertion evidence: `it('should load', () => {})` must stay flagged.
+/// The closing quote matches the opening one and `\`-escapes are
+/// honored, so a title like `"user's settings should load"` is stripped
+/// whole instead of stopping at the apostrophe (round-2 thread 10).
+static JS_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"#).unwrap()
+});
+
+/// The test's own function name (`fn test_assertion`) — not assertion
+/// evidence: an empty body named after an assertion token must stay
+/// flagged.
+static RUST_FN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bfn\s+\w+").unwrap());
+
 /// Assertion tokens that satisfy the assertion-less check.
 const JS_ASSERTIONS: &[&str] = &[
     "expect(",
@@ -187,7 +201,19 @@ fn assertionless_blocks(text: &str) -> Vec<u32> {
             .get(n + 1)
             .map(|(e, _)| *e)
             .unwrap_or(lines.len());
-        let window = lines[*i..end].join("\n");
+        let mut window = lines[*i..end].join("\n");
+        // The test's own title / function name sits at the head of the
+        // window and is not assertion evidence: `it('should load', ...)`
+        // and `fn test_assertion() {}` must still be flagged when the body
+        // has no assertion.
+        let blank = if *is_rust {
+            RUST_FN_NAME_RE.find(&window).map(|m| m.range())
+        } else {
+            JS_TITLE_RE.find(&window).map(|m| m.range())
+        };
+        if let Some(range) = blank {
+            window.replace_range(range, "");
+        }
         let tokens: &[&str] = if *is_rust {
             RUST_ASSERTIONS
         } else {
@@ -203,6 +229,23 @@ fn assertionless_blocks(text: &str) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_title_is_stripped_through_matching_quote() {
+        // The title's apostrophe must not truncate the strip: the leftover
+        // `should load` is not assertion evidence.
+        let js = "it(\"user's settings should load\", () => {});\nit('loads', () => {\n  expect(1).toBe(1);\n});\n";
+        assert_eq!(assertionless_blocks(js), vec![1]);
+        // An escaped quote of the same kind inside the title is skipped.
+        let esc = "it(\"say \\\"should\\\" now\", () => {});\n";
+        assert_eq!(assertionless_blocks(esc), vec![1]);
+        // A backtick title containing other quote kinds is stripped whole.
+        let bt = "it(`says \"should\"`, () => {});\n";
+        assert_eq!(assertionless_blocks(bt), vec![1]);
+        // A real body assertion after a quoted title still counts.
+        let body = "it(\"user's settings should load\", () => {\n  expect(x).toBe(1);\n});\n";
+        assert!(assertionless_blocks(body).is_empty());
+    }
 
     #[test]
     fn scope_matches_naming_on_basename_and_directory() {
@@ -255,5 +298,16 @@ mod tests {
     #[test]
     fn non_empty_catch_is_not_flagged() {
         assert!(!EMPTY_CATCH.is_match("} catch (e) {\n  log(e);\n}"));
+    }
+
+    #[test]
+    fn title_and_fn_name_are_not_assertion_evidence() {
+        // The JS title contains `should`; the block body has no assertion.
+        let js = "it('should load', () => {});\nit('loads', () => {\n  expect(1).toBe(1);\n});\n";
+        assert_eq!(assertionless_blocks(js), vec![1]);
+        // The Rust fn name contains `assert`; the block body has no
+        // assertion.
+        let rust = "#[test]\nfn test_assertion() {}\n\n#[test]\nfn with_assert() {\n  assert_eq!(1, 1);\n}\n";
+        assert_eq!(assertionless_blocks(rust), vec![1]);
     }
 }

@@ -584,7 +584,7 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     for v in secrets::check_files(input.snapshot, cwd, &mut out) {
         out.push_violation(v);
     }
-    for v in secrets::check_tokens(input.snapshot, cwd) {
+    for v in secrets::check_tokens(input.snapshot, cwd, &mut out) {
         out.push_violation(v);
     }
 
@@ -699,24 +699,53 @@ pub(crate) fn resolve_base(
     Some(commit)
 }
 
+/// Read a file's staged bytes from the index. `None` when the path is
+/// not in the index (or is tracked as a symlink/gitlink); `Some(Err(..))`
+/// when the blob could not be fetched from the object store. Fetch failure
+/// and content decoding are deliberately distinct: content scanners can
+/// treat a fetch failure as fail-closed while still skipping undecodable
+/// bytes.
+pub(crate) fn read_index_blob(
+    snapshot: &IndexSnapshot,
+    cwd: &Path,
+    path: &str,
+) -> Option<Result<Vec<u8>, String>> {
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|e| e.path == path && !e.is_symlink() && !e.is_gitlink())?;
+    Some(crate::index::read_blob(cwd, &entry.oid))
+}
+
 /// Read a text file's staged content from the index. `None` when the path is
-/// not in the index; `Some(Err(..))` when the blob exists but is not UTF-8.
+/// not in the index; `Some(Err(..))` when the blob exists but is not UTF-8,
+/// or when the path is tracked as a symlink/gitlink rather than a regular
+/// file (tracked non-regular config fails closed; the link target is never
+/// followed).
 pub(crate) fn read_index_text(
     snapshot: &IndexSnapshot,
     cwd: &Path,
     path: &str,
 ) -> Option<Result<String, String>> {
-    let entry = snapshot
-        .entries
-        .iter()
-        .find(|e| e.path == path && !e.is_symlink() && !e.is_gitlink())?;
-    match crate::index::read_blob(cwd, &entry.oid) {
-        Ok(bytes) => Some(
-            String::from_utf8(bytes)
-                .map_err(|e| format!("{path}: staged content is not valid UTF-8: {e}")),
-        ),
-        Err(e) => Some(Err(e)),
+    let entry = snapshot.entries.iter().find(|e| e.path == path)?;
+    if entry.is_symlink() || entry.is_gitlink() {
+        return Some(Err(format!(
+            "{path} is tracked as a {} rather than a regular file; refusing to read the link target",
+            if entry.is_gitlink() {
+                "gitlink (submodule)"
+            } else {
+                "symlink"
+            }
+        )));
     }
+    let bytes = match read_index_blob(snapshot, cwd, path)? {
+        Ok(bytes) => bytes,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(
+        String::from_utf8(bytes)
+            .map_err(|e| format!("{path}: staged content is not valid UTF-8: {e}")),
+    )
 }
 
 #[cfg(test)]

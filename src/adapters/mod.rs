@@ -1089,8 +1089,21 @@ fn sweep_legacy_clippy_targets(common_dir: &Path) {
         let Ok(gitdir) = std::fs::read_to_string(wt_git_dir.join("gitdir")) else {
             continue;
         };
-        // `gitdir` holds the absolute path of the worktree's `.git` file.
-        if PathBuf::from(gitdir.trim()).exists() {
+        // `gitdir` holds the path of the worktree's `.git` file: absolute,
+        // or — with `git worktree add --relative-paths` /
+        // `worktree.useRelativePaths` — relative to this worktree admin
+        // directory.
+        let raw = gitdir.trim();
+        let target = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            wt_git_dir.join(raw)
+        };
+        // `try_exists`, not `exists`: a lookup error (e.g. an unreadable
+        // parent directory) is inconclusive, and only a definite `Ok(false)`
+        // proves the worktree was removed. Fail-closed: keep the cache on
+        // any error.
+        if !matches!(target.try_exists(), Ok(false)) {
             continue;
         }
         let _ = std::fs::remove_dir_all(wt_git_dir.join("guard").join("clippy-target"));
@@ -1514,7 +1527,20 @@ mod tests {
         .unwrap();
         // No gitdir file at all: unverifiable, must be skipped.
         std::fs::create_dir_all(&no_gitdir).unwrap();
-        for git_dir in [&live_git, &orphan_git, &no_gitdir] {
+        // A live worktree recorded with relative paths: `gitdir` is
+        // relative to this admin dir and must resolve to the live `.git`
+        // file, keeping the legacy cache.
+        let relative_wt = base.join("relative-worktree");
+        std::fs::create_dir_all(&relative_wt).unwrap();
+        std::fs::write(relative_wt.join(".git"), "gitdir: x\n").unwrap();
+        let relative_git = worktrees.join("relative");
+        std::fs::create_dir_all(&relative_git).unwrap();
+        std::fs::write(
+            relative_git.join("gitdir"),
+            "../../../relative-worktree/.git\n",
+        )
+        .unwrap();
+        for git_dir in [&live_git, &orphan_git, &no_gitdir, &relative_git] {
             let cache = git_dir.join("guard").join("clippy-target");
             std::fs::create_dir_all(&cache).unwrap();
             std::fs::write(cache.join("dep.bin"), "x").unwrap();
@@ -1529,11 +1555,48 @@ mod tests {
         assert!(live_git.join("guard").join("clippy-target").exists());
         assert!(!orphan_git.join("guard").join("clippy-target").exists());
         assert!(no_gitdir.join("guard").join("clippy-target").exists());
+        assert!(relative_git.join("guard").join("clippy-target").exists());
         assert!(shared.exists());
-        for git_dir in [&live_git, &orphan_git, &no_gitdir] {
+        for git_dir in [&live_git, &orphan_git, &no_gitdir, &relative_git] {
             assert!(git_dir.join("refs").exists());
             assert!(git_dir.join("gitdir").exists() || git_dir == &no_gitdir);
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A lookup error on the worktree's `.git` file (parent made
+    /// unsearchable) is inconclusive: the sweep must keep the cache
+    /// (fail-closed), never treat the error as "worktree removed".
+    #[cfg(unix)]
+    #[test]
+    fn sweep_keeps_cache_when_existence_lookup_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "guard-legacy-sweep-perm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let common = base.join("common");
+        let admin = common.join("worktrees").join("secret");
+        let wt = base.join("secret-worktree");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: x\n").unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        let cache = admin.join("guard").join("clippy-target");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("dep.bin"), "x").unwrap();
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o000)).unwrap();
+        super::sweep_legacy_clippy_targets(&common);
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(cache.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

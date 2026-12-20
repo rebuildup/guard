@@ -346,10 +346,17 @@ fn fence_line(fence: &mut Option<(char, usize)>, trimmed: &str) -> bool {
                 *fence = Some((c, n));
                 return true;
             }
-            Some((open, open_len))
-                if c == open && n >= open_len && trimmed.chars().all(|c| c == open) =>
-            {
-                *fence = None;
+            Some((open, open_len)) if c == open && n >= open_len => {
+                // CommonMark: the closing fence may be followed only by
+                // spaces or tabs.
+                if trimmed
+                    .trim_end_matches([' ', '\t'])
+                    .chars()
+                    .all(|c| c == open)
+                {
+                    *fence = None;
+                    return true;
+                }
                 return true;
             }
             Some(_) => return true,
@@ -413,7 +420,7 @@ fn inline_link_targets(text: &str) -> Vec<String> {
     let mut rest = text;
     while let Some(pos) = rest.find("](") {
         let after = &rest[pos + 2..];
-        let Some(close) = after.find(')') else {
+        let Some(close) = link_target_end(after) else {
             break;
         };
         // A link needs a `[` somewhere before the `]` in the remaining text.
@@ -423,6 +430,90 @@ fn inline_link_targets(text: &str) -> Vec<String> {
         rest = &after[close + 1..];
     }
     out
+}
+
+/// Byte index of the `)` that closes a Markdown inline-link destination.
+/// The destination is either an angle form (`<...>`, ended by the first
+/// unescaped `>`) or a bare form; only a bare destination's parentheses
+/// take part in the balancing (CommonMark), so parentheses inside an
+/// angle destination or a quoted title (`"..."`, `'...'`, `(...)`) after
+/// the destination are ordinary characters. Backslash escapes are
+/// skipped; multibyte UTF-8 is safe (continuation bytes are >= 0x80).
+fn link_target_end(after: &str) -> Option<usize> {
+    let bytes = after.as_bytes();
+    let mut i = 0usize;
+    if bytes.first() == Some(&b'<') {
+        // Angle destination: `(`/`)` inside are path characters.
+        i = 1;
+        loop {
+            if i >= bytes.len() {
+                return None;
+            }
+            match bytes[i] {
+                b'\\' => i += 1,
+                b'>' => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        i += 1; // past the `>`
+    } else {
+        // Bare destination: balanced parentheses, ended by whitespace or
+        // the closing `)`.
+        let mut depth = 0usize;
+        loop {
+            if i >= bytes.len() {
+                return None;
+            }
+            match bytes[i] {
+                b'\\' => i += 1,
+                b'(' => depth += 1,
+                b')' if depth == 0 => return Some(i),
+                b')' => depth -= 1,
+                b' ' | b'\t' if depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    // Optional whitespace and an optional quoted title before the `)`;
+    // parentheses inside the title do not participate in the balancing.
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let title_end = match bytes[i] {
+        b')' => return Some(i),
+        b'"' => b'"',
+        b'\'' => b'\'',
+        b'(' => b')',
+        _ => return None,
+    };
+    i += 1;
+    loop {
+        if i >= bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b'\\' => i += 1,
+            c if c == title_end => {
+                i += 1;
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b')' {
+        Some(i)
+    } else {
+        None
+    }
 }
 
 /// Reference-style link definition target: `[label]: target` at the start
@@ -471,35 +562,75 @@ fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
+/// Number of leading lines forming a YAML frontmatter block: an opening
+/// `---` on the first line and a subsequent `---` / `...` delimiter line.
+/// 0 when the text does not start with a closed frontmatter block.
+fn frontmatter_len(text: &str) -> usize {
+    if !(text.starts_with("---\n") || text.starts_with("---\r\n")) {
+        return 0;
+    }
+    for (i, line) in text.lines().enumerate() {
+        if i == 0 {
+            continue; // the opening `---` line
+        }
+        let trimmed = line.trim_start();
+        if trimmed == "---" || trimmed == "..." {
+            return i + 1;
+        }
+    }
+    0
+}
+
 /// Anchors available in a Markdown file: GitHub-style heading slugs (with
-/// `-N` disambiguation for duplicate headings) and explicit HTML `id` /
-/// `name` anchors, all lowercased for case-insensitive comparison.
+/// `-N` disambiguation for duplicate headings) from ATX and Setext
+/// headings, and explicit HTML `id` / `name` anchors, all lowercased for
+/// case-insensitive comparison.
 fn anchors_of(text: &str) -> HashSet<String> {
     let mut set = HashSet::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut fence: Option<(char, usize)> = None;
-    for line in text.lines() {
+    // Paragraph lines accumulated since the last blank line / block start,
+    // promoted to a heading by a Setext underline.
+    let mut paragraph: Vec<String> = Vec::new();
+    // Leading YAML frontmatter (`---` on the first line ... a later
+    // `---` / `...` line) is stripped by GitHub before Markdown rendering
+    // and yields no anchors. The opening delimiter only starts the block;
+    // without a closing delimiter there is no frontmatter (the leading
+    // `---` is a thematic break).
+    let frontmatter = frontmatter_len(text);
+    for (i, line) in text.lines().enumerate() {
+        if i < frontmatter {
+            paragraph.clear();
+            continue;
+        }
         let trimmed = line.trim_start();
         if fence_line(&mut fence, trimmed) {
+            paragraph.clear();
             continue;
         }
         let prose = strip_inline_code(line);
-        let trimmed = prose.trim_start();
+        // Heading detection runs on the raw line: code-span content is part
+        // of the heading text (`github_slug` drops the backtick markers), so
+        // `` ## `guard check` `` still yields the anchor `#guard-check`. The
+        // `id` / `name` scan below keeps using the code-stripped prose.
         let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&hashes)
-            && let Some(after) = trimmed[hashes..].strip_prefix([' ', '\t'])
-        {
-            let content = after.trim();
-            if !content.is_empty() {
-                let slug = github_slug(content);
-                let count = seen.entry(slug.clone()).or_insert(0);
-                if *count == 0 {
-                    set.insert(slug);
-                } else {
-                    set.insert(format!("{slug}-{}", *count));
-                }
-                *count += 1;
+        let atx = (1..=6).contains(&hashes) && trimmed[hashes..].starts_with([' ', '\t']);
+        let underline = trimmed.trim_end_matches([' ', '\t']);
+        let setext = !underline.is_empty()
+            && (underline.chars().all(|c| c == '=') || underline.chars().all(|c| c == '-'));
+        if atx {
+            let content = trimmed[hashes..][1..].trim();
+            register_anchor(&mut set, &mut seen, content);
+            paragraph.clear();
+        } else if setext {
+            if !paragraph.is_empty() {
+                register_anchor(&mut set, &mut seen, &paragraph.join(" "));
             }
+            paragraph.clear();
+        } else if paragraph_candidate(trimmed) {
+            paragraph.push(trimmed.to_string());
+        } else {
+            paragraph.clear();
         }
         for attribute in ["id=\"", "name=\""] {
             let mut rest = prose.as_str();
@@ -517,6 +648,44 @@ fn anchors_of(text: &str) -> HashSet<String> {
         }
     }
     set
+}
+
+/// Register a heading slug with GitHub-style `-N` disambiguation.
+fn register_anchor(set: &mut HashSet<String>, seen: &mut HashMap<String, usize>, content: &str) {
+    if content.is_empty() {
+        return;
+    }
+    let slug = github_slug(content);
+    let count = seen.entry(slug.clone()).or_insert(0);
+    if *count == 0 {
+        set.insert(slug);
+    } else {
+        set.insert(format!("{slug}-{}", *count));
+    }
+    *count += 1;
+}
+
+/// Whether a line can be paragraph text for Setext purposes. Block starts
+/// (blockquotes, list items, thematic breaks) end the paragraph instead.
+fn paragraph_candidate(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('>') {
+        return false;
+    }
+    if trimmed.chars().all(|c| matches!(c, '-' | '*' | '_')) {
+        return false;
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return false;
+    }
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0
+        && let Some(rest) = trimmed
+            .get(digits..)
+            .and_then(|r| r.strip_prefix(['.', ')']))
+    {
+        return !rest.starts_with(' ');
+    }
+    true
 }
 
 /// GitHub-style anchor slug for a heading: lowercase, markdown formatting

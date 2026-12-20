@@ -144,22 +144,58 @@ fn head_blob_size(cwd: &Path, path: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// `(fence character, length)` when a trimmed line is a fence line: a run
+/// of one fence character at least 3 long.
+fn fence_run(trimmed: &str) -> Option<(char, usize)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == ch).count();
+    if len < 3 {
+        return None;
+    }
+    Some((ch, len))
+}
+
 /// The 1-based line of the first item of a run of >= [`INDEX_RUN_ITEMS`]
 /// consecutive list items that each reference a repo-relative file path,
 /// or `None`. Blank lines do not break a run; any other line does. Fenced
-/// code blocks are skipped entirely.
+/// code blocks are skipped entirely (closed only by a matching,
+/// at-least-as-long, bare fence line).
 fn index_sign_run(text: &str) -> Option<u32> {
-    let mut in_fence = false;
+    // Open fence: (character, length). Per CommonMark, a closing fence uses
+    // the same character, is at least as long as the opening fence, and has
+    // nothing but whitespace after it; opening fences may carry an info
+    // string. A shorter or differently-charactered fence line inside is
+    // content, not a close.
+    let mut fence: Option<(char, usize)> = None;
     let mut run: Option<(u32, usize)> = None; // (start line, items so far)
     for (i, raw) in text.lines().enumerate() {
         let line_no = (i + 1) as u32;
         let trimmed = raw.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if let Some((ch, len)) = fence_run(trimmed) {
+            match fence {
+                None => {
+                    // Per CommonMark the info string of a backtick fence may
+                    // not contain a backtick; a line like ```code``` is an
+                    // inline code span (ordinary content), not a fence
+                    // opener, and must not hide the lines after it.
+                    let info_has_backtick = ch == '`' && trimmed[len..].contains('`');
+                    if !info_has_backtick {
+                        fence = Some((ch, len));
+                    }
+                }
+                Some((open_ch, open_len)) => {
+                    if ch == open_ch && len >= open_len && trimmed[len..].trim().is_empty() {
+                        fence = None;
+                    }
+                }
+            }
             run = None;
             continue;
         }
-        if in_fence {
+        if fence.is_some() {
             continue;
         }
         if trimmed.is_empty() {
@@ -191,6 +227,15 @@ mod tests {
         // Four items: below the run threshold.
         let four = items.lines().take(4).collect::<Vec<_>>().join("\n");
         assert_eq!(index_sign_run(&four), None);
+    }
+
+    #[test]
+    fn index_sign_inline_code_spans_are_not_fences() {
+        // ```code``` lines carry backticks in their would-be info string, so
+        // per CommonMark they are inline code spans, not fences; the list
+        // following them is still scanned.
+        let text = "```a.md```\n```b.md```\n- docs/c.md\n- docs/d.md\n- docs/e.md\n- docs/f.md\n- docs/g.md\n";
+        assert_eq!(index_sign_run(text), Some(3));
     }
 
     #[test]

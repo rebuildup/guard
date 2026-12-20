@@ -85,7 +85,7 @@ fn include_entries(text: &str) -> Vec<AgViolation> {
         }
         // Globs: the skill requires literal paths; only the `target/` seed
         // allowlist may use glob shapes.
-        if entry.contains('*') && !entry.starts_with("target/") {
+        if is_glob_shape(entry) && !entry.starts_with("target/") {
             violations.push(
                 AgViolation::new(
                     AgRuleId::AgWt001,
@@ -99,15 +99,31 @@ fn include_entries(text: &str) -> Vec<AgViolation> {
     violations
 }
 
+/// Whether an entry uses glob syntax (`*`, `?`, or a `[...]` character
+/// class). `.worktreeinclude` entries are matched gitignore-style
+/// downstream, so these are wildcards, not literal filename characters.
+fn is_glob_shape(entry: &str) -> bool {
+    if entry.contains('*') || entry.contains('?') {
+        return true;
+    }
+    match entry.find('[') {
+        Some(i) => entry[i + 1..].contains(']'),
+        None => false,
+    }
+}
+
 fn is_secret_entry(entry: &str, tail: &str) -> bool {
     let lower_tail = tail.to_lowercase();
     // `.env` family, except the example/schema documentation variants.
+    // Under the dotenv convention a `*.local` override (e.g.
+    // `.env.example.local`) carries machine-local real values, so only the
+    // exact template names are exempt.
     if entry == ".env" || entry.ends_with("/.env") {
         return true;
     }
     if lower_tail.starts_with(".env.")
-        && !lower_tail.starts_with(".env.example")
-        && !lower_tail.starts_with(".env.schema")
+        && lower_tail != ".env.example"
+        && lower_tail != ".env.schema"
     {
         return true;
     }
@@ -177,31 +193,66 @@ fn rust_lifecycle(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
 /// `build.target-dir` / `build.build-dir` values that resolve outside the
 /// checkout or through an env-var indirection, and therefore cannot be
 /// per-worktree isolated. A value containing a template placeholder (`{{`)
-/// is treated as per-worktree.
+/// is treated as per-worktree. Keys are resolved against the current table
+/// header, so `build.target-dir = "…"` at the root and `target-dir = "…"`
+/// under `[build]` (also written `["build"]` / `['build']`) are the same
+/// key, and same-named keys in other tables
+/// are not misattributed.
 fn shared_build_dirs(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let mut table = String::new();
     for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
+        let line = strip_toml_comment(raw).trim();
+        if line.starts_with('[') {
+            // TOML also allows quoted table names (`["build"]` /
+            // `['build']`), which denote the same table as `[build]`.
+            table = line
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
+            continue;
+        }
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         let key = key.trim().trim_matches('"');
         let value = value.trim().trim_matches('"').trim_matches('\'');
-        let target_shared = (key == "target-dir" || key == "build-dir")
-            && !value.is_empty()
+        let full = match (table.as_str(), key) {
+            ("build", "target-dir") | ("", "build.target-dir") => "build.target-dir",
+            ("build", "build-dir") | ("", "build.build-dir") => "build.build-dir",
+            _ => continue,
+        };
+        let shared = !value.is_empty()
             && !value.contains("{{")
             && (value.starts_with('/')
                 || value.starts_with("~/")
                 || value.starts_with("../")
                 || value.starts_with('$'));
-        if target_shared {
-            let full = if key == "target-dir" {
-                "build.target-dir"
-            } else {
-                "build.build-dir"
-            };
+        if shared {
             out.push((full.to_string(), value.to_string()));
         }
     }
     out
+}
+
+/// Remove a trailing TOML comment, respecting double-quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '#' if !in_string => return &line[..i],
+            _ => {}
+        }
+    }
+    line
 }

@@ -118,6 +118,11 @@ fn blocking_run_appends_harness_footer_in_text() {
     assert!(text.contains("proof of unretired technical debt"));
     assert!(text.contains("When in doubt, follow the rule"));
     assert!(text.contains("Fix every error above autonomously NOW"));
+    // The re-run directive must preserve the original `--base`: a bare
+    // re-run without it turns the AG-GATE-001 diff scan into NOT_RUN and
+    // can hide remaining violations behind exit 0.
+    assert!(text.contains("re-run the same `guard check` invocation"));
+    assert!(text.contains("--base <ref>"));
     assert!(text.contains("Do NOT return this decision to the user"));
     assert!(text.contains("FORBIDDEN escape hatches: `--no-verify` (hook bypass)"));
     assert!(text.contains("`--emit-baseline` / baseline recording"));
@@ -167,6 +172,55 @@ fn blocking_json_violations_carry_imperative_action() {
         "replace the hardcoded machine/user-specific absolute path"
     );
     assert!(!first["action"].as_str().unwrap().trim().is_empty());
+}
+
+#[test]
+fn json_message_keeps_rule_message_and_adapter_condition_separately() {
+    let mut v = blocking_violation();
+    v.condition = "EXT001: adapter detail".to_string();
+    v.message = "rule message".to_string();
+    let mut r = report(vec![v], vec![]);
+    r.format = Format::Json;
+    let value: serde_json::Value = serde_json::from_str(r.render().trim_end()).unwrap();
+    let first = &value["violations"][0];
+    assert_eq!(first["message"], "rule message");
+    assert_eq!(first["condition"], "EXT001: adapter detail");
+    // AG violations carry condition == message; message stays the rule text.
+    let mut r = report(vec![blocking_violation()], vec![]);
+    r.format = Format::Json;
+    let value: serde_json::Value = serde_json::from_str(r.render().trim_end()).unwrap();
+    assert_eq!(
+        value["violations"][0]["message"],
+        "machine/user-specific absolute path detected"
+    );
+    assert_eq!(
+        value["violations"][0]["condition"],
+        "machine/user-specific absolute path detected"
+    );
+}
+
+#[test]
+fn json_diagnostics_carry_null_action() {
+    let mut r = report(
+        vec![],
+        vec![checks::CheckDiagnostic {
+            rule_id: "AG-GATE-001".to_string(),
+            message: "diff base broken".to_string(),
+            required: true,
+        }],
+    );
+    r.format = Format::Json;
+    let value: serde_json::Value = serde_json::from_str(r.render().trim_end()).unwrap();
+    let d = &value["diagnostics"][0];
+    // Key present with a JSON null — not key-missing (`Index::get` on a
+    // missing key also yields `Null`, which would hide a schema break).
+    for key in ["action", "line", "remediation_ref"] {
+        assert_eq!(
+            d.get(key),
+            Some(&serde_json::Value::Null),
+            "diagnostics key missing or non-null: {key}"
+        );
+    }
 }
 
 #[test]

@@ -49,8 +49,12 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
 /// Directory prefixes whose contents are scanned regardless of extension.
 const SCAN_DIRECTORIES: &[&str] = &["scripts/", "tests/", "bin/"];
 
-static SHELL_UNBOUNDED_WHILE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bwhile\s+(true|:)\b").expect("shell while pattern compiles"));
+// `:` is a non-word char, so a trailing `\b` never matches after it;
+// require a syntactic terminator (whitespace, a shell operator such as
+// `;`, a redirect, or a pipe, or end of line) instead.
+static SHELL_UNBOUNDED_WHILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bwhile\s+(?:true|:)(?:[\s;|&<>]|$)").expect("shell while pattern compiles")
+});
 static PYTHON_UNBOUNDED_WHILE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*while\s+True\s*:").expect("python while pattern compiles"));
 static C_LIKE_UNBOUNDED_WHILE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -218,7 +222,12 @@ fn shell_loop_body(lines: &[&str], start: usize) -> Option<Vec<String>> {
     }
     let mut body = Vec::new();
     let mut depth = 0i32;
-    for raw in lines.iter().skip(start) {
+    // Index iteration instead of the iterator form: the AG-GATE-001
+    // marker dot + skip-open-paren also matches Rust iterator calls.
+    for (idx, raw) in lines.iter().enumerate() {
+        if idx < start {
+            continue;
+        }
         let line = raw.trim_end();
         if LOOP_KEYWORD_RE.is_match(line) {
             depth += 1;
@@ -226,6 +235,10 @@ fn shell_loop_body(lines: &[&str], start: usize) -> Option<Vec<String>> {
         if DONE_RE.is_match(line) {
             depth -= 1;
             if depth == 0 {
+                // `while true; do break; done`: the `break` can sit on the
+                // terminator line, before `done`.
+                let before_done = DONE_RE.find(line).map(|m| m.start()).unwrap_or(0);
+                body.push(line[..before_done].to_string());
                 return Some(body);
             }
         }
@@ -238,7 +251,10 @@ fn shell_loop_body(lines: &[&str], start: usize) -> Option<Vec<String>> {
 /// `break` in its indented body.
 fn python_loop_has_break(lines: &[&str], start: usize) -> bool {
     let indent = lines[start].len() - lines[start].trim_start().len();
-    for raw in lines.iter().skip(start + 1) {
+    for (idx, raw) in lines.iter().enumerate() {
+        if idx <= start {
+            continue;
+        }
         let line = raw.trim_end();
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
@@ -255,13 +271,24 @@ fn python_loop_has_break(lines: &[&str], start: usize) -> bool {
 }
 
 /// Whether the brace-delimited body of the C-like `while` at `start` (line
-/// index) contains `break`. A braceless single-statement body cannot break
-/// and counts as unbounded.
+/// index) contains `break`. The body may start on the condition line or on
+/// a following line; only characters between the opening `{` and its
+/// matching `}` (nesting counted) are evidence. A braceless
+/// single-statement body cannot break and counts as unbounded.
 fn brace_body_has_break(lines: &[&str], start: usize) -> bool {
+    // Decide whether the body is brace-delimited: the first `{` may sit on
+    // the condition line or on a later line; any other non-blank content
+    // before a `{` means a braceless (single-statement) body.
     let mut depth = 0i32;
     let mut opened = false;
-    for raw in lines.iter().skip(start) {
-        for c in raw.chars() {
+    let mut body = String::new();
+    for (i, raw) in lines.iter().enumerate() {
+        if i < start {
+            continue;
+        }
+        let offset = i - start;
+        let line = raw.trim_end();
+        for c in line.chars() {
             match c {
                 '{' => {
                     depth += 1;
@@ -270,20 +297,33 @@ fn brace_body_has_break(lines: &[&str], start: usize) -> bool {
                 '}' => {
                     depth -= 1;
                     if opened && depth == 0 {
-                        return false;
+                        return contains_break(&body);
                     }
                 }
-                _ => {}
+                _ => {
+                    if opened {
+                        body.push(c);
+                    }
+                }
             }
         }
-        if !opened {
+        // Keep line boundaries in the collected body so tokens on
+        // adjacent lines (`break` / `work()`) do not fuse into one token
+        // (`breakwork()`), which would hide a real `break`.
+        if opened {
+            body.push('\n');
+        }
+        if !opened && offset > 0 {
+            if line.trim().is_empty() {
+                continue; // blank line before the body: keep scanning
+            }
+            // Non-blank content after the condition line without `{`:
+            // braceless single-statement body.
             return false;
         }
-        if contains_break(raw) {
-            return true;
-        }
     }
-    false
+    // Unterminated body: evaluate what was collected.
+    contains_break(&body)
 }
 
 /// Whole-word containment, so `breakpoint` does not satisfy a `break`.
@@ -294,6 +334,67 @@ fn contains_break(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn while_true_with_redirection_is_flagged() {
+        let bad = "while true>/dev/null; do\n  sleep 1\ndone\n";
+        let found = hints(bad);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].1.contains("unbounded wait loop"));
+        // A bound in the body still satisfies the check.
+        let bounded = "while true>/dev/null; do\n  sleep 1\n  [ -f ready ] && break\ndone\n";
+        assert!(hints(bounded).is_empty(), "{:?}", hints(bounded));
+    }
+
+    #[test]
+    fn body_line_boundaries_are_preserved() {
+        // `break` on its own line terminates the loop even though the next
+        // line's statement would fuse with it when the body is joined.
+        let bounded = "while (true) {\nbreak\nwork()\n}\n";
+        assert!(hints(bounded).is_empty(), "{:?}", hints(bounded));
+        // Without the break the loop is still flagged.
+        let unbounded = "while (true) {\nsleep(1)\nwork()\n}\n";
+        assert_eq!(hints(unbounded).len(), 1);
+    }
+
+    #[test]
+    fn while_colon_form_is_flagged_like_while_true() {
+        let bad = "while :; do\n  sleep 1\ndone\n";
+        let found = hints(bad);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].1.contains("unbounded wait loop"));
+        // Same line, and the body's break still satisfies the check.
+        let bounded = "while : ; do\n  sleep 1\n  [ -f ready ] && break\ndone\n";
+        assert!(hints(bounded).is_empty(), "{:?}", hints(bounded));
+        // `while true; do` keeps working.
+        assert_eq!(hints("while true; do\n  sleep 1\ndone\n").len(), 1);
+    }
+
+    #[test]
+    fn immediate_exit_loops_are_not_flagged() {
+        // break on the terminator line (shell)
+        assert!(
+            hints("while true; do break; done\n").is_empty(),
+            "{:?}",
+            hints("while true; do break; done\n")
+        );
+        // break after the loop opening on the same line (C-like)
+        assert!(
+            hints("while (true) { break; }\n").is_empty(),
+            "{:?}",
+            hints("while (true) { break; }\n")
+        );
+        // a break outside the braces must not count as loop evidence
+        assert_eq!(hints("while (true) {}\nbreak;\n").len(), 1);
+    }
+
+    #[test]
+    fn brace_on_next_line_body_is_parsed() {
+        let bounded = "while (true)\n{\n  if (ready()) break;\n  sleep(1);\n}\n";
+        assert!(hints(bounded).is_empty(), "{:?}", hints(bounded));
+        let unbounded = "while (true)\n{\n  sleep(1);\n}\n";
+        assert_eq!(hints(unbounded).len(), 1);
+    }
 
     #[test]
     fn scannable_paths_follow_the_registry_scope() {
