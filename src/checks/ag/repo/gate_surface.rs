@@ -190,6 +190,7 @@ mod tests {
                     "GIT_CONFIG_GLOBAL",
                     std::env::temp_dir().join("guard-test-gitconfig")
                 )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .status()
                 .unwrap()
                 .success()
