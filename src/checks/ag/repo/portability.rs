@@ -45,6 +45,11 @@
 //!   `harness/story/evidence/**`, ...) — captured review / runner /
 //!   session logs whose fidelity is the point of the file; and `*.pen`
 //!   files (Pen design documents embedding absolute asset paths).
+//!   Repos whose committed artifact tree lives under a different root
+//!   name (e.g. `docs/verification/**` issue-closure evidence) declare
+//!   it in `.config/evidence-roots.json` — `roots[].prefix` + non-empty
+//!   `reason`, same repo-declared fail-closed contract as
+//!   `.config/media-exceptions.json` (guard#160, aude-skills#322).
 //!   Real source leaks under `src/`, `scripts/`, `server/`, `crates/` and
 //!   friends are NOT exempt; residual fixture strings stay on the
 //!   issue + expiry waiver channel named by the registry.
@@ -52,6 +57,7 @@
 use super::{AgRuleId, AgViolation, read_index_text};
 use crate::index::IndexSnapshot;
 use regex::Regex;
+use serde_json::Value;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -93,6 +99,76 @@ fn is_markdown_doc(path: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
 }
 
+const EVIDENCE_ROOTS_PATH: &str = ".config/evidence-roots.json";
+
+/// One repo-declared evidence/artifact root from
+/// `.config/evidence-roots.json` (guard#160, aude-skills#322). Repos whose
+/// immutable evidence tree is not named `evidence` declare its prefix
+/// here instead of relying on a hardcoded segment name.
+struct EvidenceRoot {
+    prefix: String,
+}
+
+/// Normalize a path the way `media.rs` does: backslashes to `/`, leading
+/// `./` stripped.
+fn normalize_rel_path(p: &str) -> String {
+    p.replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+/// Load and validate `.config/evidence-roots.json` from the index.
+/// `Err(message)` means the file exists but is malformed (fail closed: no
+/// roots apply).
+fn load_evidence_roots(snapshot: &IndexSnapshot, cwd: &Path) -> Result<Vec<EvidenceRoot>, String> {
+    match read_index_text(snapshot, cwd, EVIDENCE_ROOTS_PATH) {
+        // Absent from the index: the default policy (no declared roots).
+        None => Ok(Vec::new()),
+        Some(Err(e)) => Err(e),
+        Some(Ok(text)) => parse_roots_text(&text),
+    }
+}
+
+/// Parse and validate the evidence-roots config text. Schema mirrors
+/// `media-exceptions.json`: a JSON object whose `roots` array entries each
+/// require a non-empty `prefix` and a non-empty `reason`.
+fn parse_roots_text(text: &str) -> Result<Vec<EvidenceRoot>, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| format!("{EVIDENCE_ROOTS_PATH} is not valid JSON: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("{EVIDENCE_ROOTS_PATH} must be a JSON object"))?;
+
+    let mut roots = Vec::new();
+    let Some(list) = obj.get("roots") else {
+        return Ok(roots);
+    };
+    let list = list
+        .as_array()
+        .ok_or_else(|| format!("{EVIDENCE_ROOTS_PATH}: roots must be an array"))?;
+    for item in list {
+        let item = item
+            .as_object()
+            .ok_or_else(|| format!("{EVIDENCE_ROOTS_PATH}: each root must be an object"))?;
+        let prefix = item
+            .get("prefix")
+            .and_then(Value::as_str)
+            .map(|s| normalize_rel_path(s.trim()))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{EVIDENCE_ROOTS_PATH}: root requires non-empty prefix"))?;
+        let reason = item
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if reason.is_empty() {
+            return Err(format!(
+                "{EVIDENCE_ROOTS_PATH}: root requires non-empty reason"
+            ));
+        }
+        roots.push(EvidenceRoot { prefix });
+    }
+    Ok(roots)
+}
+
 /// Committed artifact classes outside the registry's "source, configs,
 /// workflows, tests" target surface (see the module doc): vendored trees,
 /// captured evidence, and Pen design documents.
@@ -114,11 +190,31 @@ fn is_artifact_path(path: &str) -> bool {
 /// AG-PORT-001: machine/user-specific absolute paths in tracked content.
 pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
     let mut violations = Vec::new();
+    let roots = match load_evidence_roots(snapshot, cwd) {
+        Ok(roots) => roots,
+        Err(message) => {
+            // Fail closed: the config exists but is malformed, so no
+            // declared root applies and the defect itself is reported.
+            violations.push(AgViolation::new(
+                AgRuleId::AgPort001,
+                EVIDENCE_ROOTS_PATH,
+                message,
+            ));
+            Vec::new()
+        }
+    };
     for entry in &snapshot.entries {
         if entry.is_symlink()
             || entry.is_gitlink()
             || is_markdown_doc(&entry.path)
             || is_artifact_path(&entry.path)
+        {
+            continue;
+        }
+        let normalized = normalize_rel_path(&entry.path);
+        if roots
+            .iter()
+            .any(|root| normalized.starts_with(&root.prefix))
         {
             continue;
         }
@@ -277,5 +373,51 @@ mod tests {
         ] {
             assert!(!is_artifact_path(p), "{p} should still be scanned");
         }
+    }
+
+    fn roots_from(value: serde_json::Value) -> Result<Vec<EvidenceRoot>, String> {
+        parse_roots_text(&serde_json::to_string(&value).unwrap())
+    }
+
+    #[test]
+    fn valid_roots_config_parses() {
+        let roots = roots_from(serde_json::json!({
+            "roots": [
+                { "prefix": "docs/verification/", "reason": "immutable issue-closure evidence" },
+                { "prefix": "docs/migration/", "reason": "generated migration inventory" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(roots.len(), 2);
+        assert!(roots[0].prefix == "docs/verification/");
+        assert!(roots[1].prefix == "docs/migration/");
+    }
+
+    #[test]
+    fn roots_entries_require_prefix_and_reason() {
+        assert!(roots_from(serde_json::json!({ "roots": [{ "prefix": "a/" }] })).is_err());
+        assert!(roots_from(serde_json::json!({ "roots": [{ "reason": "r" }] })).is_err());
+        assert!(
+            roots_from(serde_json::json!({ "roots": [{ "prefix": "", "reason": "r" }] })).is_err()
+        );
+        assert!(
+            roots_from(serde_json::json!({ "roots": [{ "prefix": "a/", "reason": " " }] }))
+                .is_err()
+        );
+        assert!(roots_from(serde_json::json!({ "roots": ["nope"] })).is_err());
+        assert!(roots_from(serde_json::json!({ "roots": {} })).is_err());
+        assert!(roots_from(serde_json::json!([])).is_err());
+        assert!(roots_from(serde_json::json!({ "roots": [] })).is_ok());
+        // `roots` absent entirely is the default policy (no declared roots).
+        assert!(roots_from(serde_json::json!({})).is_ok());
+    }
+
+    #[test]
+    fn root_prefixes_are_normalized() {
+        let roots = roots_from(
+            serde_json::json!({ "roots": [{ "prefix": ".\\docs\\verification\\", "reason": "r" }] }),
+        )
+        .unwrap();
+        assert_eq!(roots[0].prefix, "docs/verification/");
     }
 }
