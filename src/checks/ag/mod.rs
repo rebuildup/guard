@@ -484,10 +484,14 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
             Vec::new()
         }
     };
-    let waived: std::collections::BTreeSet<AgRuleId> = waivers
+    // `(rule, path scope)`: `None` scope is a rule-wide waiver, `Some(set)`
+    // suppresses only violations whose `file` matches a `paths:` glob
+    // (guard#165). Compiled once here; per-violation matching is a set
+    // lookup.
+    let waived: Vec<(AgRuleId, Option<globset::GlobSet>)> = waivers
         .iter()
-        .filter_map(|w| w.rule_id)
-        .filter(|r| r.waiver_eligible())
+        .filter_map(|w| w.rule_id.map(|r| (r, w.path_matcher())))
+        .filter(|(r, _)| r.waiver_eligible())
         .collect();
 
     // AG-CI-002: repository declaration contract. The rule targets
@@ -645,7 +649,15 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     // Waiver suppression: only waiver-eligible rules with a fully valid
     // waiver are exempt. AG-WAIVER-001 violations are never suppressed, and
     // warning findings (never waiver-eligible) always stay in the report.
-    out.violations.retain(|v| !waived.contains(&v.rule_id));
+    // A `paths:`-scoped waiver exempts only violations under its globs.
+    out.violations.retain(|v| {
+        !waived.iter().any(|(rule, scope)| {
+            *rule == v.rule_id
+                && scope
+                    .as_ref()
+                    .is_none_or(|set| set.is_match(v.file.as_str()))
+        })
+    });
     out
 }
 

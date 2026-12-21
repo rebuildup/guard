@@ -8,6 +8,8 @@
 //! - `reason`: concrete technical justification (non-empty)
 //! - `issue`: tracking GitHub issue reference (`owner/repo#number`)
 //! - `expires`: ISO-8601 date (`YYYY-MM-DD`); expired dates fail closed
+//! - `paths`: optional list of repo-root-relative glob patterns scoping the
+//!   exemption to matching violation files; absent means rule-wide
 //!
 //! An expired waiver is itself a violation, and the exemption it declares
 //! does not apply.
@@ -118,6 +120,38 @@ pub struct Waiver {
     pub reason: String,
     pub issue: String,
     pub expires: IsoDate,
+    /// Optional repo-root-relative glob patterns (guard#165). `None` is a
+    /// rule-wide waiver; `Some` suppresses only violations whose `file`
+    /// matches at least one pattern. Patterns are validated at load, so a
+    /// `Some` value always compiles.
+    pub paths: Option<Vec<String>>,
+}
+
+impl Waiver {
+    /// The `paths:` scope as a compiled matcher set: `None` for rule-wide
+    /// waivers, `Some(set)` for path-scoped ones. Compilation cannot fail
+    /// for validated patterns; a defensive empty set keeps the failure
+    /// direction closed (the waiver suppresses nothing).
+    pub fn path_matcher(&self) -> Option<globset::GlobSet> {
+        let patterns = self.paths.as_ref()?;
+        let mut builder = globset::GlobSetBuilder::new();
+        for pattern in patterns {
+            match globset::GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+            {
+                Ok(glob) => {
+                    builder.add(glob);
+                }
+                Err(_) => return Some(globset::GlobSet::empty()),
+            }
+        }
+        Some(
+            builder
+                .build()
+                .unwrap_or_else(|_| globset::GlobSet::empty()),
+        )
+    }
 }
 
 /// Load and validate every `waivers:` entry from a `quality-profile.yaml`
@@ -236,15 +270,34 @@ pub fn load_waivers(
                 }
             },
         };
+        // `paths:` is optional; a malformed declaration invalidates the
+        // whole waiver (fail closed — it suppresses nothing).
+        let mut paths_valid = true;
+        let paths = match map
+            .iter()
+            .find(|(k, _)| k.as_str() == "paths")
+            .map(|(_, v)| v)
+        {
+            None => None,
+            Some(value) => match parse_waiver_paths(value, line, out) {
+                Some(patterns) => Some(patterns),
+                None => {
+                    paths_valid = false;
+                    None
+                }
+            },
+        };
         if let (Some(rule_id), Some(expires)) = (rule_id, expires)
             && !reason.is_empty()
             && !issue.is_empty()
+            && paths_valid
         {
             valid.push(Waiver {
                 rule_id: Some(rule_id),
                 reason,
                 issue,
                 expires,
+                paths,
             });
         }
     }
@@ -271,6 +324,50 @@ fn waiver_violation(line: Option<u32>, message: impl Into<String>) -> AgViolatio
         v = v.at_line(l);
     }
     v
+}
+
+/// Validate a waiver's optional `paths:` value: a non-empty sequence of
+/// non-empty glob pattern strings, each compilable under the same
+/// `literal_separator` semantics `path_matcher` uses. Returns `None` after
+/// pushing an AG-WAIVER-001 violation when the declaration is malformed.
+fn parse_waiver_paths(
+    value: &Value,
+    line: Option<u32>,
+    out: &mut super::AuditOutcome,
+) -> Option<Vec<String>> {
+    let mut invalid = |message: &str| {
+        out.push_violation(waiver_violation(line, message));
+        None
+    };
+    let Some(seq) = value.as_sequence() else {
+        return invalid("waiver `paths` must be a list of repo-relative glob patterns");
+    };
+    if seq.is_empty() {
+        return invalid(
+            "waiver `paths` must name at least one pattern; omit the field for a rule-wide waiver",
+        );
+    }
+    let mut patterns = Vec::with_capacity(seq.len());
+    for item in seq {
+        let Some(raw) = item.as_str() else {
+            return invalid("waiver `paths` entries must be strings");
+        };
+        let pattern = raw.trim();
+        if pattern.is_empty() {
+            return invalid("waiver `paths` entries must be non-empty patterns");
+        }
+        if globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .is_err()
+        {
+            return invalid(&format!(
+                "waiver `paths` pattern `{pattern}` is not a valid glob"
+            ));
+        }
+        patterns.push(pattern.to_string());
+    }
+    Some(patterns)
 }
 
 /// `owner/repo#number`, with a non-empty owner/repo and a numeric issue.
