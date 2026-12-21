@@ -47,7 +47,7 @@ jobs:
       - name: Check repository against the common rule catalog
         shell: bash
         run: |
-          curl -sSfL "https://github.com/rebuildup/aude-skills/archive/80d7a93f20bf97d66d658c014e076a19c40047c8.tar.gz" | tar -xz
+          curl -sSfL "https://github.com/rebuildup/aude-skills/archive/73b28b946ac59269363df1d1716f982e2b8a8e41.tar.gz" | tar -xz
           # On PRs, pass the base ref explicitly: an explicitly requested
           # base that does not resolve fails closed (required diagnostic),
           # so AG-GATE-001/002 differential audits cannot silently NOT_RUN.
@@ -56,4 +56,4 @@ jobs:
           if [ -n "${GITHUB_BASE_REF:-}" ]; then
             base_args=(--base "origin/${GITHUB_BASE_REF}")
           fi
-          "$(pwd)/target/debug/guard" check "${base_args[@]}" --rules "aude-skills-80d7a93f20bf97d66d658c014e076a19c40047c8/rules"
+          "$(pwd)/target/debug/guard" check "${base_args[@]}" --rules "aude-skills-73b28b946ac59269363df1d1716f982e2b8a8e41/rules"
