@@ -29,6 +29,20 @@
 //!   shape kind only — the matched path text is never echoed into the
 //!   report.
 //! - Binary (non-UTF-8) content and symlinks/gitlinks are not scanned.
+//! - **Committed artifact classes are out of scope**: the registry targets
+//!   "source, configs, workflows, tests". Committed evidence captures,
+//!   vendored upstream trees, and design documents legitimately embed the
+//!   capturing machine's paths, and rewriting them would falsify the
+//!   record or violate the vendoring policy. The following path classes
+//!   are therefore exempt (guard#146): `vendor/**` (vendored upstream
+//!   content, immutable by repository policy); any path with an
+//!   `evidence` directory segment (`docs/design/evidence/**`,
+//!   `harness/story/evidence/**`, ...) — captured review / runner /
+//!   session logs whose fidelity is the point of the file; and `*.pen`
+//!   files (Pen design documents embedding absolute asset paths).
+//!   Real source leaks under `src/`, `scripts/`, `server/`, `crates/` and
+//!   friends are NOT exempt; residual fixture strings stay on the
+//!   issue + expiry waiver channel named by the registry.
 
 use super::{AgRuleId, AgViolation, read_index_text};
 use crate::index::IndexSnapshot;
@@ -74,11 +88,33 @@ fn is_markdown_doc(path: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
 }
 
+/// Committed artifact classes outside the registry's "source, configs,
+/// workflows, tests" target surface (see the module doc): vendored trees,
+/// captured evidence, and Pen design documents.
+fn is_artifact_path(path: &str) -> bool {
+    let mut segments = path.split('/');
+    if segments.next() == Some("vendor") {
+        return true;
+    }
+    if path
+        .split('/')
+        .any(|segment| segment.eq_ignore_ascii_case("evidence"))
+    {
+        return true;
+    }
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pen"))
+}
+
 /// AG-PORT-001: machine/user-specific absolute paths in tracked content.
 pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
     let mut violations = Vec::new();
     for entry in &snapshot.entries {
-        if entry.is_symlink() || entry.is_gitlink() || is_markdown_doc(&entry.path) {
+        if entry.is_symlink()
+            || entry.is_gitlink()
+            || is_markdown_doc(&entry.path)
+            || is_artifact_path(&entry.path)
+        {
             continue;
         }
         let text = match read_index_text(snapshot, cwd, &entry.path) {
@@ -158,5 +194,31 @@ mod tests {
     fn hits_dedupe_per_line_and_kind() {
         let text = format!("{FIX_POSIX_HOME}alice/a {FIX_POSIX_HOME}bob/b\n");
         assert_eq!(path_hits(&text), vec![(1, "POSIX home directory path")]);
+    }
+
+    #[test]
+    fn artifact_classes_are_exempt_but_source_is_not() {
+        for p in [
+            "vendor/cpui/src/lib.rs",
+            "docs/design/evidence/review/run.log",
+            "harness/story/evidence/web/ui/state.json",
+            "docs/design/mockups/hoxay-shell.pen",
+            "evidence/capture.txt",
+            "deep/nested/evidence/out.json",
+        ] {
+            assert!(is_artifact_path(p), "{p} should be exempt");
+        }
+        for p in [
+            "src/main.rs",
+            "scripts/deploy.sh",
+            "server/api.ts",
+            "crates/ui/src/lib.rs",
+            "docs/design/mockups/notes.txt",
+            "docs/design/evidence-notes/run.log",
+            "src/evidence_helper.rs",
+            "perf-reports/frame.json",
+        ] {
+            assert!(!is_artifact_path(p), "{p} should still be scanned");
+        }
     }
 }

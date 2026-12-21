@@ -24,7 +24,8 @@
 //! - A "test file" is a file under a `test` / `tests` / `__tests__` /
 //!   `spec` / `specs` / `e2e` directory, or with a basename shaped like a
 //!   test (`.test.` / `.spec.` infix, `test_` prefix, `_test.` / `_test`
-//!   suffix) or named `*integration*` / `*e2e*` / `*contract*`.
+//!   suffix, camelCase `test<Name>` / bare `test.<ext>` — guard#145) or
+//!   named `*integration*` / `*e2e*` / `*contract*`.
 //! - `.only(` is flagged only in test files (focused-test leftovers); the
 //!   other patterns apply to all four targets.
 //! - Lines that are entirely comments (`#`, `//`) are skipped to avoid
@@ -117,18 +118,26 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
             Some(Ok(t)) => t,
         };
         let mut seen: Vec<(u32, usize)> = Vec::new();
-        for (line_no, line) in logical_lines(&text) {
-            let trimmed = line.trim_start();
+        for logical in logical_lines(&text) {
+            let trimmed = logical.text.trim_start();
             if trimmed.starts_with('#') || trimmed.starts_with("//") {
                 continue;
             }
             for (i, p) in patterns.iter().enumerate() {
-                if p.re.is_match(&line) && !seen.contains(&(line_no, i)) {
-                    seen.push((line_no, i));
-                    violations.push(
-                        AgViolation::new(AgRuleId::AgGate003, &entry.path, p.message)
-                            .at_line(line_no),
-                    );
+                for m in p.re.find_iter(&logical.text) {
+                    // Attribute the violation to the physical line holding
+                    // the end of the match — for a statement split across
+                    // lines that is the continuation line carrying the
+                    // swallowing token (`true`, `:`, `exit 0`), not the
+                    // logical line's first physical line (guard#145).
+                    let line_no = logical.line_of(m.end().saturating_sub(1));
+                    if !seen.contains(&(line_no, i)) {
+                        seen.push((line_no, i));
+                        violations.push(
+                            AgViolation::new(AgRuleId::AgGate003, &entry.path, p.message)
+                                .at_line(line_no),
+                        );
+                    }
                 }
             }
         }
@@ -136,27 +145,61 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
     violations
 }
 
-/// Physical lines joined across shell continuations (trailing `\`, `||`,
-/// `&&`, `|`), paired with the 1-based first physical line of each logical
-/// line. A line-split `cmd ||\n  true` is one statement and must be
-/// matched as one; otherwise the exit-swallow bypasses the scan.
-fn logical_lines(text: &str) -> Vec<(u32, String)> {
-    let mut out: Vec<(u32, String)> = Vec::new();
+/// One logical line: physical lines joined across shell continuations
+/// (trailing `\`, `||`, `&&`, `|`), with the byte span of each contributing
+/// physical line inside `text` so matches can be attributed to the line
+/// that really contains them (guard#145).
+#[derive(Debug)]
+struct LogicalLine {
+    text: String,
+    /// `(1-based physical line, byte start, byte end)` per contributing
+    /// physical line, in document order. End is exclusive and includes the
+    /// single joining space when another segment follows.
+    spans: Vec<(u32, usize, usize)>,
+}
+
+impl LogicalLine {
+    /// The 1-based physical line containing byte offset `offset`.
+    fn line_of(&self, offset: usize) -> u32 {
+        self.spans
+            .iter()
+            .rev()
+            .find(|(_, start, _)| offset >= *start)
+            .map(|(line, _, _)| *line)
+            .unwrap_or(1)
+    }
+}
+
+/// Physical lines joined across shell continuations, paired with the byte
+/// spans of each contributing physical line. A line-split `cmd ||\n  true`
+/// is one statement and must be matched as one; otherwise the exit-swallow
+/// bypasses the scan.
+fn logical_lines(text: &str) -> Vec<LogicalLine> {
+    let mut out: Vec<LogicalLine> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim_end();
         let number = (i + 1) as u32;
+        let continued = out
+            .last()
+            .is_some_and(|current: &LogicalLine| continues_expression(&current.text));
         match out.last_mut() {
-            Some((_, current)) if continues_expression(current) => {
-                if current.ends_with('\\') {
+            Some(current) if continued => {
+                if current.text.ends_with('\\') {
                     // Shell deletes the backslash at a line continuation;
                     // keeping it would leave `|| \ true`, which no longer
                     // matches the `|| true` / `|| :` patterns.
-                    current.pop();
+                    current.text.pop();
                 }
-                current.push(' ');
-                current.push_str(line.trim_start());
+                current.text.push(' ');
+                let start = current.text.len();
+                current.text.push_str(line.trim_start());
+                let end = current.text.len();
+                current.spans.push((number, start, end));
             }
-            _ => out.push((number, line.to_string())),
+            _ => out.push(LogicalLine {
+                text: line.to_string(),
+                spans: vec![(number, 0, line.len())],
+            }),
         }
     }
     out
@@ -203,6 +246,18 @@ fn target_patterns(path: &str) -> Option<&'static Vec<GatePattern>> {
 /// Whether `path` names a test file (AG-GATE-003 target; see the module doc
 /// for the exact shapes).
 pub(super) fn is_test_path(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    // camelCase `test<Name>` and bare `test.<ext>` conventions
+    // (`testIsolatedInstall.sh`, `test.py`); case matters here, so this
+    // runs on the original basename before lowercasing (guard#145).
+    if let Some(rest) = basename.strip_prefix("test")
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase() || c == '.')
+    {
+        return true;
+    }
     let lowered = path.to_ascii_lowercase();
     let mut segments = lowered.split('/');
     let basename = segments.next_back().unwrap_or("");
@@ -237,9 +292,23 @@ mod tests {
             "foo_test.go",
             "src/integration_suite.rs",
             "src/Contract.test.tsx",
+            // guard#145: camelCase `test<Name>` and bare `test.<ext>`.
+            "scripts/testIsolatedInstall.sh",
+            "scripts/testGuardAdopt.sh",
+            "scripts/test.py",
+            "tools/testSyncDotfiles.sh",
         ] {
             assert!(is_test_path(p), "{p} should be a test path");
         }
+    }
+
+    #[test]
+    fn camel_test_prefix_requires_name_boundary() {
+        // `testimony` / `testing` are not the `test<Name>` convention; a
+        // `test/` directory segment still counts via the segment arm.
+        assert!(!is_test_path("scripts/testimony.sh"));
+        assert!(!is_test_path("src/testing_utils.ts"));
+        assert!(is_test_path("test/foo.ts"));
     }
 
     #[test]
@@ -299,29 +368,37 @@ mod tests {
     fn line_split_exit_swallow_is_detected() {
         // A statement split across lines is one logical line: `||` at the
         // end and `true` on the next line must land in the same match
-        // window, reported at the first physical line.
+        // window; the match is attributed to the physical line holding
+        // `true` (guard#145).
         let joined = logical_lines("make check ||\n  true\n");
         assert_eq!(joined.len(), 1);
-        assert_eq!(joined[0].0, 1);
-        assert!(Regex::new(r"\|\|\s*true\b").unwrap().is_match(&joined[0].1));
+        let m = Regex::new(r"\|\|\s*true\b")
+            .unwrap()
+            .find(&joined[0].text)
+            .unwrap();
+        assert_eq!(joined[0].line_of(m.end() - 1), 2);
 
         let joined = logical_lines("make check ||\n  :\n");
         assert_eq!(joined.len(), 1);
-        assert!(
-            Regex::new(r"\|\|\s*:(?:\s|;|$)")
-                .unwrap()
-                .is_match(&joined[0].1)
-        );
+        let m = Regex::new(r"\|\|\s*:(?:\s|;|$)")
+            .unwrap()
+            .find(&joined[0].text)
+            .unwrap();
+        assert_eq!(joined[0].line_of(m.end() - 1), 2);
 
         // Unrelated lines keep their own logical lines and numbers.
         let joined = logical_lines("grep foo |\n  head\ngit commit --no-verify-hint || true\n");
         assert_eq!(joined.len(), 2);
-        assert_eq!(joined[1].0, 3);
+        assert_eq!(joined[1].spans[0].0, 3);
 
         // Trailing backslash continuations join too.
         let joined = logical_lines("make check \\\n  || true\n");
         assert_eq!(joined.len(), 1);
-        assert!(Regex::new(r"\|\|\s*true\b").unwrap().is_match(&joined[0].1));
+        let m = Regex::new(r"\|\|\s*true\b")
+            .unwrap()
+            .find(&joined[0].text)
+            .unwrap();
+        assert_eq!(joined[0].line_of(m.end() - 1), 2);
     }
 
     #[test]
@@ -331,8 +408,12 @@ mod tests {
         // (joining it into the comment silenced AG-GATE-003).
         let joined = logical_lines("# CI note |\ncargo test || true\n");
         assert_eq!(joined.len(), 2);
-        assert_eq!(joined[1].0, 2);
-        assert!(Regex::new(r"\|\|\s*true\b").unwrap().is_match(&joined[1].1));
+        assert_eq!(joined[1].spans[0].0, 2);
+        let m = Regex::new(r"\|\|\s*true\b")
+            .unwrap()
+            .find(&joined[1].text)
+            .unwrap();
+        assert_eq!(joined[1].line_of(m.end() - 1), 2);
 
         // Indented `#` and `//` comment lines behave the same.
         assert_eq!(logical_lines("  # note \\\ncargo test || true\n").len(), 2);
@@ -352,7 +433,10 @@ mod tests {
         ] {
             let joined = logical_lines(text);
             assert_eq!(joined.len(), 1, "{text:?}");
-            assert!(joined_re.is_match(&joined[0].1), "{text:?} -> {joined:?}");
+            assert!(
+                joined_re.is_match(&joined[0].text),
+                "{text:?} -> {joined:?}"
+            );
         }
     }
 }

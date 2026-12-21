@@ -12,11 +12,16 @@
 //! - **ADR naming**: a tracked file under `docs/adr/` whose basename does
 //!   not match `ADR-<number>.md` exactly (case-sensitive, ASCII digits, no
 //!   slug suffix — the aude-skills canonical form, cf. its
-//!   `docs/adr/ADR-0011.md`).
+//!   `docs/adr/ADR-0011.md`). `README.md` index files are exempt: an index
+//!   is not a decision record (guard#146).
 //! - **Duplicated root docs**: a tracked `README.md` or `AGENTS.md` at any
-//!   non-root path. The basename match is the mechanical proxy for "copy";
-//!   per-file content comparison would miss renamed or edited copies, and
-//!   the norm forbids the *placement*, not just byte-identical content.
+//!   non-root path whose normalized content equals the root document of
+//!   the same basename — the registry's "copies". Directory READMEs with
+//!   their own content (`docs/adr/README.md` indexes, per-platform docs)
+//!   are conventional and are not copies; the norm forbids duplicating the
+//!   root entry document, not sharing its conventional basename
+//!   (guard#146). When the root document is absent or unreadable there is
+//!   nothing to duplicate, so the arm cannot fire.
 //! - **Ad-hoc root config files**: a tracked root-level (depth-1) file with
 //!   a configuration file extension that is neither a dotfile nor in the
 //!   well-known native manifest/lock/config allowlist below.
@@ -39,7 +44,9 @@
 //! Waiver: allowed (issue + expiry), e.g. for a repository whose ADR
 //! filenames predate the strict contract.
 
-use super::{AgRuleId, AgViolation};
+use super::{AgRuleId, AgViolation, read_index_text};
+use crate::index::IndexSnapshot;
+use std::path::Path;
 use std::sync::LazyLock;
 
 /// Canonical ADR filename: `ADR-` + ASCII digits + `.md`, nothing else.
@@ -108,9 +115,16 @@ const NATIVE_ROOT_CONFIGS: &[&str] = &[
 /// (`tsconfig.node.json`, `jsconfig.app.json`, ...).
 const NATIVE_ROOT_CONFIG_PREFIXES: &[&str] = &["tsconfig.", "jsconfig."];
 
+/// Basenames that may sit next to `ADR-<number>.md` records inside
+/// `docs/adr/` without being decision records themselves (README indexes).
+const ADR_DIR_EXEMPT_BASENAMES: &[&str] = &["README.md"];
+
 /// AG-DOC-002: canonical placement violations over the tracked index.
-/// Purely name-based, so no repository path is needed.
-pub fn check(snapshot: &crate::index::IndexSnapshot) -> Vec<AgViolation> {
+pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
+    // Lazily-read normalized content of the root entry documents; `None`
+    // means absent or unreadable, in which case nothing can duplicate them.
+    let mut root_docs: std::collections::HashMap<&str, Option<String>> =
+        std::collections::HashMap::new();
     let mut violations = Vec::new();
     for entry in &snapshot.entries {
         if entry.is_symlink() || entry.is_gitlink() {
@@ -125,7 +139,7 @@ pub fn check(snapshot: &crate::index::IndexSnapshot) -> Vec<AgViolation> {
             continue;
         };
         if dir == "docs/adr" || dir.starts_with("docs/adr/") {
-            if !ADR_NAME.is_match(basename) {
+            if !ADR_NAME.is_match(basename) && !ADR_DIR_EXEMPT_BASENAMES.contains(&basename) {
                 violations.push(AgViolation::new(
                     AgRuleId::AgDoc002,
                     path,
@@ -137,16 +151,47 @@ pub fn check(snapshot: &crate::index::IndexSnapshot) -> Vec<AgViolation> {
             continue;
         }
         if ROOT_DOC_BASENAMES.contains(&basename) {
-            violations.push(AgViolation::new(
-                AgRuleId::AgDoc002,
-                path,
-                format!(
-                    "`{basename}` duplicates the root `{basename}`; entry, agent-dispatcher, and equivalent root documents live only at the repository root (onboarding §2: 別位置への複製は禁止)"
-                ),
-            ));
+            let root_norm = root_docs.entry(basename).or_insert_with(|| {
+                read_index_text(snapshot, cwd, basename)
+                    .and_then(|r| r.ok())
+                    .map(|t| normalize_doc_text(&t))
+            });
+            let Some(root_norm) = root_norm.as_ref() else {
+                continue;
+            };
+            let text = match read_index_text(snapshot, cwd, path) {
+                Some(Ok(t)) => t,
+                _ => continue,
+            };
+            if normalize_doc_text(&text) == *root_norm {
+                violations.push(AgViolation::new(
+                    AgRuleId::AgDoc002,
+                    path,
+                    format!(
+                        "`{basename}` duplicates the root `{basename}`; entry, agent-dispatcher, and equivalent root documents live only at the repository root (onboarding §2: 別位置への複製は禁止)"
+                    ),
+                ));
+            }
         }
     }
     violations
+}
+
+/// Content identity for the "duplicated root doc" arm: CRLF normalized,
+/// trailing whitespace stripped per line, leading/trailing blank lines
+/// dropped. Formatting-only drift still counts as the same document.
+fn normalize_doc_text(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().map(str::trim_end).collect();
+    let start = lines
+        .iter()
+        .position(|l| !l.is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(start, |i| i + 1);
+    lines[start..end.max(start)].join("\n")
 }
 
 /// The ad-hoc root config message for a root-level file basename, or `None`
