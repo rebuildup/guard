@@ -1927,6 +1927,21 @@ fn sot001_broken_relative_link_fails() {
 }
 
 #[test]
+fn sot001_vendored_markdown_links_are_out_of_scope() {
+    // guard#146: vendored upstream docs are immutable; their own broken
+    // relative links are upstream's problem, not this repository's.
+    let f = Fixture::new();
+    f.stage(
+        "vendor/cpui/README.md",
+        "See [crates](crates/cpui-icons) and [log](CHANGELOG.md) and [up](../missing.md).\n",
+    );
+    f.stage("docs/guide.md", "See [missing](missing.md).\n");
+    let v = f.violations_of(AgRuleId::AgSot001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, "docs/guide.md");
+}
+
+#[test]
 fn sot001_broken_anchor_in_same_file_fails() {
     let f = Fixture::new();
     f.stage("docs/guide.md", "# Guide\n\nSee [setup](#setup).\n");
@@ -2566,12 +2581,45 @@ fn doc002_duplicated_root_docs_fail() {
     let f = Fixture::new();
     f.stage("README.md", "# Project\n");
     f.stage("docs/README.md", "# Project\n");
+    f.stage("AGENTS.md", "# Agent Contract\n");
     f.stage("packages/app/AGENTS.md", "# Agent Contract\n");
     let v = f.violations_of(AgRuleId::AgDoc002);
     assert_eq!(v.len(), 2, "{v:?}");
     assert!(v.iter().all(|x| x.severity == ag::Severity::Error));
     assert!(v.iter().any(|x| x.file == "docs/README.md"));
     assert!(v.iter().any(|x| x.file == "packages/app/AGENTS.md"));
+}
+
+#[test]
+fn doc002_distinct_directory_readmes_pass() {
+    // guard#146: the registry bans *copies* of the root entry documents;
+    // directory READMEs with their own content are conventional.
+    let f = Fixture::new();
+    f.stage("README.md", "# Project\n\nRoot entry doc.\n");
+    f.stage("AGENTS.md", "# Agent Contract\n");
+    f.stage("docs/adr/README.md", "# ADR index\n\n- ADR-0001: first\n");
+    f.stage(
+        "docs/README.md",
+        "# Docs\n\nDocumentation index, not the root README.\n",
+    );
+    f.stage("packages/app/README.md", "# app package\n");
+    f.stage("packages/app/AGENTS.md", "# package-local agent notes\n");
+    // Formatting-only drift still counts as a duplicate.
+    f.stage(
+        "vendor-copy/README.md",
+        "# Project\r\n\r\nRoot entry doc.  \n",
+    );
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, "vendor-copy/README.md");
+}
+
+#[test]
+fn doc002_missing_root_doc_cannot_be_duplicated() {
+    let f = Fixture::new();
+    f.stage("docs/README.md", "# Docs\n");
+    f.stage("packages/app/AGENTS.md", "# Agent Contract\n");
+    assert!(f.violations_of(AgRuleId::AgDoc002).is_empty());
 }
 
 #[test]
@@ -2868,6 +2916,31 @@ fn port001_markdown_documentation_is_out_of_scope() {
     );
     f.stage("AGENTS.md", &format!("no {FIX_USERS_PATH} here\n"));
     assert!(f.violations_of(AgRuleId::AgPort001).is_empty());
+}
+
+#[test]
+fn port001_committed_artifact_classes_are_out_of_scope() {
+    // guard#146: captured evidence, vendored trees, and Pen design
+    // documents legitimately embed the capturing machine's paths; the
+    // registry targets source / configs / workflows / tests.
+    let f = Fixture::new();
+    for path in [
+        "vendor/cpui/src/lib.rs",
+        "docs/design/evidence/review/run.log",
+        "harness/story/evidence/web/ui/state.json",
+        "docs/design/mockups/hoxay-shell.pen",
+    ] {
+        f.stage(path, &format!("captured = {FIX_HOME_PATH}\n"));
+    }
+    assert!(
+        f.violations_of(AgRuleId::AgPort001).is_empty(),
+        "artifact classes must not flag"
+    );
+    // Real source leaks still flag next to the exempt artifacts.
+    f.stage("src/config.rs", &format!("root = {FIX_HOME_PATH}\n"));
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, "src/config.rs");
 }
 
 #[test]

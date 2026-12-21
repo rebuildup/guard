@@ -72,8 +72,20 @@ fn is_dated_plan_or_sprint_memo(path: &str) -> bool {
 /// re-include `.tmp` itself or a path under it. Git decides by the last
 /// matching pattern, so e.g. `.tmp/**` + `!/.tmp/keep` leaves `.tmp/keep`
 /// stageable without force; such a negation fails the contract closed.
+///
+/// Whether a negation can take effect depends on which positive shape was
+/// accepted last (guard#146, verified against `git check-ignore`):
+///
+/// - `.tmp/` or `.tmp` excludes the `.tmp` *directory itself*, so Git
+///   never descends into it and no negation can re-include anything
+///   beneath — only a negation matching `.tmp` itself (e.g. `!.tmp`,
+///   `!.*`) re-opens the whole subtree.
+/// - `.tmp/**` excludes only the *contents*: the `.tmp` directory stays
+///   traversable, so any negation matching a path beneath it
+///   (`!/.tmp/keep`, `!*.log`, `!.env`) re-includes matching entries.
 fn tmp_ignore_contract(text: &str) -> bool {
-    let mut last_accepted: Option<usize> = None;
+    // (line index, dir_excluded) of the last accepted positive `.tmp` rule.
+    let mut last_accepted: Option<(usize, bool)> = None;
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -81,28 +93,24 @@ fn tmp_ignore_contract(text: &str) -> bool {
         }
         let stripped = line.strip_prefix('/').unwrap_or(line);
         if !line.starts_with('!') && matches!(stripped, ".tmp/" | ".tmp" | ".tmp/**") {
-            last_accepted = Some(i);
+            last_accepted = Some((i, stripped != ".tmp/**"));
         }
     }
-    let Some(last_accepted) = last_accepted else {
+    let Some((last_accepted, dir_excluded)) = last_accepted else {
         return false;
     };
     !text
         .lines()
         .enumerate()
-        .any(|(i, raw)| i > last_accepted && negation_reaches_tmp(raw))
+        .any(|(i, raw)| i > last_accepted && negation_reaches_tmp(raw, dir_excluded))
 }
 
-/// Whether the negation line `raw` could match `.tmp` itself or a path
-/// under it. A pattern is anchored when it contains a slash other than a
-/// trailing one (a leading `/` anchors explicitly); an anchored pattern
-/// reaches `.tmp/...` only via its first segment, so e.g. `/README.md`
-/// matches just the root README and never a basename under `.tmp/`. A
-/// non-anchored pattern matches basenames at any depth, including under
-/// `.tmp/` (except a directory-only one, which cannot re-include files).
-/// Unparsable negations fail closed.
-fn negation_reaches_tmp(raw: &str) -> bool {
-    use globset::Glob;
+/// Whether the negation line `raw` could re-include `.tmp` or a path under
+/// it, given the last accepted positive shape (`dir_excluded` = `.tmp/` or
+/// `.tmp`, which excludes the directory itself). Unparsable negations
+/// fail closed.
+fn negation_reaches_tmp(raw: &str, dir_excluded: bool) -> bool {
+    use globset::GlobBuilder;
     let Some(pattern) = raw.trim().strip_prefix('!') else {
         return false;
     };
@@ -111,18 +119,39 @@ fn negation_reaches_tmp(raw: &str) -> bool {
     // Keep the leading `/`: like any inner slash, it anchors the pattern
     // to this `.gitignore`'s directory.
     let anchored = core.contains('/');
-    let pattern = core.trim_start_matches('/');
-    if pattern.is_empty() {
+    let body = core.trim_start_matches('/');
+    if body.is_empty() {
         return false;
     }
-    let first = pattern.split('/').next().unwrap_or(pattern);
-    if Glob::new(first)
-        .map(|g| g.compile_matcher().is_match(".tmp"))
-        .unwrap_or(true)
-    {
-        return true;
+    let matches_tmp = |candidate: &str| {
+        GlobBuilder::new(candidate)
+            .literal_separator(true)
+            .build()
+            .map(|g| g.compile_matcher().is_match(".tmp"))
+            .unwrap_or(true)
+    };
+    if dir_excluded {
+        // The `.tmp` directory itself is excluded, so Git never descends:
+        // only a negation matching `.tmp` itself can re-include the whole
+        // subtree. Descendant patterns (`!.tmp/keep`, `!*.log`) are
+        // unreachable and harmless.
+        return matches_tmp(body);
     }
-    !dir_only && !anchored
+    // `.tmp/**` leaves the directory traversable; Git applies later
+    // negations to every path beneath it.
+    if anchored {
+        // Repo-relative pattern: it reaches under `.tmp/` only when its
+        // first segment matches `.tmp` and further path follows (a bare
+        // `.tmp` pattern matches the still-unignored directory itself).
+        let mut segments = body.split('/');
+        let first = segments.next().unwrap_or("");
+        return segments.next().is_some() && matches_tmp(first);
+    }
+    // Non-anchored patterns match basenames at any depth, including under
+    // `.tmp/`; a directory-only pattern can only re-include directories,
+    // whose files stay ignored by `.tmp/**`, and a literal `.tmp` matches
+    // only the directory itself.
+    !dir_only && body != ".tmp"
 }
 
 /// AG-TMP-001: flag committed temporary artifacts and `.gitignore`
@@ -253,6 +282,47 @@ mod tests {
             ".tmp/\n!/.github/README.md\n",
         ] {
             assert!(tmp_ignore_contract(ok), "should satisfy: {ok:?}");
+        }
+    }
+
+    #[test]
+    fn tmp_ignore_contract_unreachable_negations_pass() {
+        // guard#146: with `.tmp/` the directory itself is excluded, so Git
+        // never descends and descendant negations cannot re-include
+        // anything — verified against `git check-ignore`.
+        for ok in [
+            ".tmp/\n!*.log\n",
+            ".tmp/\n!.env.example\n",
+            ".tmp/\n!.tmp/keep\n",
+            ".tmp/\n!/.tmp/keep\n",
+            ".tmp\n!*.log\n",
+            // With `.tmp/**` the directory stays traversable, but a
+            // negation matching only `.tmp` itself or directories cannot
+            // re-include files beneath it.
+            ".tmp/**\n!.tmp\n",
+            ".tmp/**\n!.tmp/\n",
+            ".tmp/**\n!keep/\n",
+        ] {
+            assert!(tmp_ignore_contract(ok), "should satisfy: {ok:?}");
+        }
+    }
+
+    #[test]
+    fn tmp_ignore_contract_negations_reopening_tmp_fail() {
+        for bad in [
+            // `.tmp/` excluded dir re-opened by a `.tmp`-matching negation.
+            ".tmp/\n!.tmp\n",
+            ".tmp/\n!/.tmp\n",
+            ".tmp/\n!.tmp/\n",
+            ".tmp/\n!.*\n",
+            ".tmp/\n!.t*\n",
+            // `.tmp/**` contents re-included by descendant negations.
+            ".tmp/**\n!/.tmp/keep\n",
+            ".tmp/**\n!.tmp/**\n",
+            ".tmp/**\n!*.log\n",
+            ".tmp/**\n!.env\n",
+        ] {
+            assert!(!tmp_ignore_contract(bad), "should not satisfy: {bad:?}");
         }
     }
 

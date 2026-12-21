@@ -27,6 +27,10 @@
 //! Links inside fenced code blocks and inline code spans are not
 //! references. No network access is performed; unresolvable content fails
 //! closed with a required diagnostic.
+//!
+//! Vendored upstream trees (`vendor/**`) are out of scope for both arms:
+//! the content is immutable upstream material the repository cannot
+//! repair, so findings there are unactionable (guard#146).
 
 use super::{AgRuleId, AgViolation, read_index_text};
 use crate::index::IndexSnapshot;
@@ -53,6 +57,12 @@ const CONFIG_EXTENSIONS: &[&str] = &[
 /// (github-only SoT spec: "Historical records ... are exempt").
 const HISTORY_PREFIX: &str = "docs/adr/";
 
+/// Vendored upstream trees are immutable; their content is not this
+/// repository's source-of-truth decision (guard#146).
+fn is_vendored_path(path: &str) -> bool {
+    path.split('/').next() == Some("vendor")
+}
+
 pub fn check(
     snapshot: &IndexSnapshot,
     cwd: &Path,
@@ -74,6 +84,9 @@ pub fn check(
     // Part 1: deprecated tracker configuration.
     for entry in &snapshot.entries {
         let path = entry.path.as_str();
+        if is_vendored_path(path) {
+            continue;
+        }
         let file_name = path.rsplit('/').next().unwrap_or(path);
         if matches!(
             file_name.to_ascii_lowercase().as_str(),
@@ -127,7 +140,7 @@ pub fn check(
     let mut anchors: HashMap<String, HashSet<String>> = HashMap::new();
     for entry in &snapshot.entries {
         let path = entry.path.as_str();
-        if !path.to_ascii_lowercase().ends_with(".md") {
+        if !path.to_ascii_lowercase().ends_with(".md") || is_vendored_path(path) {
             continue;
         }
         let text = match read_index_text(snapshot, cwd, path) {

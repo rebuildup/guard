@@ -590,7 +590,7 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
 
     // AG-DOC-002: canonical documentation and configuration placement
     // (ADR naming, duplicated root docs, ad-hoc root config files).
-    for v in doc_placement::check(input.snapshot) {
+    for v in doc_placement::check(input.snapshot, cwd) {
         out.push_violation(v);
     }
 
