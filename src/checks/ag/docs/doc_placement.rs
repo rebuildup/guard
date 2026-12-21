@@ -258,6 +258,20 @@ const NATIVE_ROOT_CONFIG_PREFIXES: &[&str] = &["tsconfig.", "jsconfig."];
 /// `docs/adr/` without being decision records themselves (README indexes).
 const ADR_DIR_EXEMPT_BASENAMES: &[&str] = &["README.md"];
 
+/// Directory prefixes whose `README.md` / `AGENTS.md` files are vendored
+/// skill payloads pinned by `skills-lock.json` (guard#147). Their content
+/// is fixed by the upstream lock and cannot be renamed or edited locally
+/// without breaking `check:skills`, so the duplicated-root-doc arm does
+/// not apply inside them.
+const VENDORED_SKILL_DOC_PREFIXES: &[&str] = &[".agents/skills/"];
+
+/// Whether `path` sits inside a lock-managed vendored skill directory.
+fn is_vendored_skill_doc(path: &str) -> bool {
+    VENDORED_SKILL_DOC_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
 /// AG-DOC-002: canonical placement violations over the tracked index.
 pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
     // Lazily-read normalized content of the root entry documents; `None`
@@ -289,7 +303,7 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
             }
             continue;
         }
-        if ROOT_DOC_BASENAMES.contains(&basename) {
+        if ROOT_DOC_BASENAMES.contains(&basename) && !is_vendored_skill_doc(path) {
             let root_norm = root_docs.entry(basename).or_insert_with(|| {
                 read_index_text(snapshot, cwd, basename)
                     .and_then(|r| r.ok())
@@ -525,5 +539,14 @@ mod tests {
         assert_eq!(ad_hoc_root_config_message("README.md"), None);
         assert_eq!(ad_hoc_root_config_message("LICENSE"), None);
         assert_eq!(ad_hoc_root_config_message("Makefile"), None);
+    }
+
+    #[test]
+    fn vendored_skill_doc_exemption_covers_only_skills_tree() {
+        assert!(is_vendored_skill_doc(".agents/skills/foo/README.md"));
+        assert!(is_vendored_skill_doc(".agents/skills/foo/AGENTS.md"));
+        assert!(!is_vendored_skill_doc(".agents/other/README.md"));
+        assert!(!is_vendored_skill_doc("docs/README.md"));
+        assert!(!is_vendored_skill_doc("README.md"));
     }
 }
