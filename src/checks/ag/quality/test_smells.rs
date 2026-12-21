@@ -105,6 +105,11 @@ const JS_ASSERTIONS: &[&str] = &[
     "t.deepEqual",
 ];
 
+/// Project-local expect helpers (`expectCase(`, `expectRouteOutcome(`)
+/// are assertion evidence just like `expect(` itself (guard#155).
+static JS_EXPECT_HELPER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bexpect(?:[A-Z]\w*)?\s*\(").unwrap());
+
 /// Assertion tokens that satisfy the assertion-less check in Rust test
 /// bodies.
 const RUST_ASSERTIONS: &[&str] = &[
@@ -222,7 +227,9 @@ fn assertionless_blocks(text: &str) -> Vec<u32> {
         } else {
             JS_ASSERTIONS
         };
-        if !tokens.iter().any(|t| window.contains(t)) {
+        let asserted = tokens.iter().any(|t| window.contains(t))
+            || (!*is_rust && JS_EXPECT_HELPER.is_match(&window));
+        if !asserted {
             hits.push(*i as u32 + 1);
         }
     }
@@ -294,6 +301,12 @@ mod tests {
         // A genuinely assertion-less block is still flagged.
         let empty = "test('does nothing', () => {\n  const x = 1;\n});\n";
         assert_eq!(assertionless_blocks(empty), vec![1]);
+        // Project-local expect helpers count as assertion evidence.
+        let helper = "it('public-home', async () => expectCase('public-home', '/'));\nfor (const r of routes) {\n  it(`anon ${r}`, async () => {\n    expectRouteOutcome(res, r);\n  });\n}\n";
+        assert!(assertionless_blocks(helper).is_empty());
+        // `expectation(`-style non-assertion names do not count.
+        let nonassert = "it('computes', () => {\n  const expectation(x);\n});\n";
+        assert_eq!(assertionless_blocks(nonassert), vec![1]);
     }
 
     #[test]
