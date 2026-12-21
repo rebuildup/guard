@@ -19,7 +19,8 @@
 //!   non-`tools` sections are not targeted.
 //! - Missing lockfile: only **root-level** manifests are paired, and only
 //!   the pairs the norm names: `package.json` → `bun.lock` /
-//!   `bun.lockb` / `package-lock.json`, `Cargo.toml` → `Cargo.lock`.
+//!   `bun.lockb` / `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock`,
+//!   `Cargo.toml` → `Cargo.lock`.
 //!   Nested manifests (workspace members, sub-packages) share the root
 //!   lockfile in both ecosystems and are not targeted.
 //! - Mutable Action refs: raw-line scan of `.github/workflows/*.yml` for
@@ -41,7 +42,13 @@ use std::path::Path;
 const MANIFEST_LOCKFILES: &[(&str, &[&str])] = &[
     (
         "package.json",
-        &["bun.lock", "bun.lockb", "package-lock.json"],
+        &[
+            "bun.lock",
+            "bun.lockb",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+        ],
     ),
     ("Cargo.toml", &["Cargo.lock"]),
 ];

@@ -68,8 +68,11 @@ const BOUNDARY_EVIDENCE: &[&str] = &[
     "connect(",
 ];
 
+/// JS test declarations start the (trimmed) line: `it(`/`test(` mid-line
+/// is a method call (`expect(re).test('...')`) or fixture text, not a
+/// declaration (guard#155).
 static JS_TEST_DECLARATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\b(?:it|test)\s*\(\s*["'`]"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"^(?:it|test)\s*\(\s*["'`]"#).unwrap());
 
 static RUST_TEST_DECLARATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"#\[\s*test\s*\]").unwrap());
@@ -191,7 +194,7 @@ fn assertionless_blocks(text: &str) -> Vec<u32> {
         }
         if RUST_TEST_DECLARATION.is_match(line) {
             declarations.push((i, true));
-        } else if !trimmed.starts_with('#') && JS_TEST_DECLARATION.is_match(line) {
+        } else if !trimmed.starts_with('#') && JS_TEST_DECLARATION.is_match(trimmed) {
             declarations.push((i, false));
         }
     }
@@ -276,6 +279,21 @@ mod tests {
     fn assertionless_js_block_is_flagged() {
         let text = "it('loads the page', async () => {\n  const r = await load();\n  log(r);\n});\n\nit('asserts', () => {\n  expect(1).toBe(1);\n});\n";
         assert_eq!(assertionless_blocks(text), vec![1]);
+    }
+
+    #[test]
+    fn midline_calls_and_fixture_strings_are_not_declarations() {
+        // `.test('...')` method calls inside an assertion must not split
+        // the enclosing test's assertion window (guard#155).
+        let js = "it('matches icons', () => {\n  expect(re.test('public/icons/one.png')).toBe(true);\n  expect(re.test('public/icons/two.png')).toBe(false);\n});\n";
+        assert!(assertionless_blocks(js).is_empty());
+        // Fixture strings containing test-shaped text are data, not
+        // declarations.
+        let fixture = "test('rejects comment-only case', () => {\n  const files = { 'x.test.ts': \"it('case-b', …)\" };\n  assert.deepEqual(check(files), []);\n});\n";
+        assert!(assertionless_blocks(fixture).is_empty());
+        // A genuinely assertion-less block is still flagged.
+        let empty = "test('does nothing', () => {\n  const x = 1;\n});\n";
+        assert_eq!(assertionless_blocks(empty), vec![1]);
     }
 
     #[test]
