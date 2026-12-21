@@ -26,7 +26,8 @@
 //!   not external; XML/schema namespace identifiers (`w3.org`,
 //!   `json-schema.org`) are not endpoints and stay quiet.
 //! - *`--no-verify`* is a hook-bypass flag: it is only reported on
-//!   non-comment lines. Test-infrastructure files (`tests/**`) and Rust
+//!   non-comment lines. Test-infrastructure paths (`test/`, `tests/`,
+//!   `__tests__/`, colocated `*.test.*` / `*.spec.*`) and Rust
 //!   `#[cfg(test)]` test-module bodies are scoped out for the whole rule:
 //!   test suites deliberately embed the risky patterns (hook-bypass fixture
 //!   commits, workflow YAML fixtures with `${{ github.event … }}`) and are
@@ -305,6 +306,24 @@ fn rust_cfg_test_module_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Test-infrastructure paths scoped out of every pattern (guard#158):
+/// `test/`, `tests/`, `__tests__/` directories and colocated
+/// `*.test.*` / `*.spec.*` files. Security fixtures legitimately need the
+/// flagged shapes (e.g. `http://` downgrade-rejection cases).
+fn is_test_infrastructure(path: &str) -> bool {
+    if path == "test"
+        || path.starts_with("test/")
+        || path == "tests"
+        || path.starts_with("tests/")
+        || path == "__tests__"
+        || path.starts_with("__tests__/")
+    {
+        return true;
+    }
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base.contains(".test.") || base.contains(".spec.")
+}
+
 /// Pattern engine over one file's text. `scan_test_infrastructure` keeps
 /// the test-infrastructure scoping (`tests/**`, Rust `#[cfg(test)]` module
 /// bodies) active; the unit tests pass `false` where they exercise the raw
@@ -316,8 +335,7 @@ fn hints_in(path: &str, text: &str, scan_test_infrastructure: bool) -> Vec<AgVio
     } else {
         Vec::new()
     };
-    let test_infrastructure =
-        scan_test_infrastructure && (path == "tests" || path.starts_with("tests/"));
+    let test_infrastructure = scan_test_infrastructure && is_test_infrastructure(path);
     if test_infrastructure {
         return Vec::new();
     }
@@ -349,7 +367,12 @@ fn hints_in(path: &str, text: &str, scan_test_infrastructure: bool) -> Vec<AgVio
                     !non_endpoint_host(host)
                 })
             } else {
-                pattern.re.is_match(line)
+                pattern.re.find_iter(line).any(|hit| {
+                    // A `$` sigil directly before the match makes it a
+                    // member/helper call (`$$eval(`), not the bare
+                    // pattern the rule targets (guard#158).
+                    !line[..hit.start()].ends_with('$')
+                })
             };
             if !flagged {
                 continue;
@@ -474,6 +497,27 @@ mod tests {
         let eval_src = format!("let r = {FIX_EVAL}x);\n");
         assert!(hints_in("tests/helpers.ts", &eval_src, true).is_empty());
         assert_eq!(hints_in("src/helpers.ts", &eval_src, true).len(), 1);
+        // Colocated and singular-directory test conventions scope out too
+        // (guard#158): `test/`, `__tests__/`, `*.test.*`, `*.spec.*`.
+        let http_src = format!("const u = \"{FIX_HTTP}\";\n");
+        for p in [
+            "test/contract/edge/x.test.ts",
+            "test/helpers.ts",
+            "__tests__/unit/a.spec.ts",
+            "src/legal/contract.test.ts",
+            "scripts/check/foo.test.mjs",
+            "e2e/login.spec.ts",
+        ] {
+            assert!(hints_in(p, &http_src, true).is_empty(), "{p}");
+        }
+        // Non-test files with similar names stay scanned.
+        assert_eq!(hints_in("src/latest.ts", &http_src, true).len(), 1);
+        assert_eq!(hints_in("src/testing/utils.ts", &http_src, true).len(), 1);
+        // `$$eval(`-style helper calls are not bare `eval(` (guard#158).
+        const FIX_DOLLAR_EVAL: &str = concat!("$$ev", "al(");
+        let dollar_eval = format!("const v = await page.{FIX_DOLLAR_EVAL}'x');\n");
+        assert!(hints_in("scripts/cap.mjs", &dollar_eval, true).is_empty());
+        assert_eq!(hints_in("scripts/cap.mjs", &eval_src, true).len(), 1);
     }
 
     #[test]
