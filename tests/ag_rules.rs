@@ -1893,6 +1893,43 @@ fn sot001_retired_linear_token_in_config_fails() {
 }
 
 #[test]
+fn sot001_brew_cask_namespace_is_not_a_retired_token() {
+    // guard#162: `brew-cask:stablyai/orca/orca` is a Homebrew cask id — a
+    // different identifier that contains the retired slug as a prefix,
+    // not a reintroduction of the Orca integration.
+    let f = Fixture::new();
+    f.stage(
+        "mise.global.toml",
+        "[tools]\n\"brew-cask:stablyai/orca/orca\" = \"latest\"\n",
+    );
+    assert!(f.violations_for(None, AgRuleId::AgSot001).is_empty());
+}
+
+#[test]
+fn sot001_retired_ident_as_repo_slug_fails() {
+    // `github.com/stablyai/orca` is the retired repo slug standing alone:
+    // preceded by `/` (a path separator is not an identifier character)
+    // and followed by a quote — a boundary match that must still flag.
+    let f = Fixture::new();
+    f.stage(
+        "config/tools.json",
+        "{\"repo\": \"github.com/stablyai/orca\"}\n",
+    );
+    let v = f.violations_of(AgRuleId::AgSot001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("stablyai/orca"), "{v:?}");
+}
+
+#[test]
+fn sot001_retired_ident_embedded_in_word_passes() {
+    // `my-orca-cli-fork` is a different identifier; boundary matching must
+    // not flag it.
+    let f = Fixture::new();
+    f.stage("config/tools.json", "{\"tool\": \"my-orca-cli-fork\"}\n");
+    assert!(f.violations_for(None, AgRuleId::AgSot001).is_empty());
+}
+
+#[test]
 fn sot001_adr_history_is_exempt() {
     let f = Fixture::new();
     f.stage(
