@@ -3141,37 +3141,52 @@ fn port001_binary_reports_structured_violation_and_nonzero_exit() {
     );
 }
 
-// ---- AG-PORT-001 evidence roots (guard#160, aude-skills#322) ----
+// ---- AG-PORT-001 evidence roots (guard#160/#169, aude-skills#322) ----
 //
-// A declared root is not a bare prefix: `prefix` must be a directory
-// boundary outside the execution surface, and a `.config/` manifest must
-// register every artifact path with its staged blob id. Unregistered,
-// modified, or self-made files under the prefix stay scanned.
+// A declared root is not a bare prefix and not a self-declared hash
+// list: `prefix` must be a directory boundary outside the execution
+// surface, and the `.config/` manifest must prove provenance — `as_of`
+// names the capture commit, `files` must equal that commit's tree under
+// the prefix, and `generator` pins a tracked producer contract. Only
+// captured-output-class files whose index oid matches are exempt;
+// source/config/workflow/test material stays scanned, and content that
+// was never committed cannot be registered at all.
 
 const EVIDENCE_PREFIX: &str = "docs/verification/";
 const EVIDENCE_MANIFEST: &str = ".config/evidence-manifests/verification.json";
+const EVIDENCE_GENERATOR: &str = "scripts/check/repo/evidence-manifest.mjs";
 
-/// Stage an evidence-roots config + manifest registering `files`
-/// (path → blob id). Returns nothing; violations are asserted by callers.
-fn stage_evidence_root(f: &Fixture, files: &[(&str, &str)]) {
-    let entries: serde_json::Map<String, serde_json::Value> = files
-        .iter()
-        .map(|(p, oid)| ((*p).to_string(), serde_json::json!(oid)))
-        .collect();
-    f.stage(
-        EVIDENCE_MANIFEST,
-        &serde_json::json!({
-            "root": EVIDENCE_PREFIX,
-            "generator": "scripts/reports/data/verification-report.mjs",
-            "files": entries,
-        })
-        .to_string(),
-    );
+/// `git ls-tree -r <sha> -- <prefix>` as a path → blob oid map (the same
+/// shape the guard-side provenance check verifies).
+fn tree_files(f: &Fixture, sha: &str, prefix: &str) -> serde_json::Map<String, serde_json::Value> {
+    let out = Command::new("git")
+        .args(["ls-tree", "-r", sha, "--", prefix])
+        .current_dir(&f.root)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let mut map = serde_json::Map::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let (meta, path) = line.split_once('\t').unwrap();
+        let oid = meta.split_whitespace().nth(2).unwrap();
+        map.insert(path.to_string(), serde_json::json!(oid));
+    }
+    map
+}
+
+/// Stage the producer contract file and return its index blob id.
+fn stage_generator(f: &Fixture) -> String {
+    f.stage(EVIDENCE_GENERATOR, "// evidence manifest generator\n");
+    f.staged_oid(EVIDENCE_GENERATOR)
+}
+
+/// Stage `.config/evidence-roots.json` declaring `prefix`.
+fn stage_evidence_config(f: &Fixture, prefix: &str) {
     f.stage(
         ".config/evidence-roots.json",
         &serde_json::json!({
             "roots": [{
-                "prefix": EVIDENCE_PREFIX,
+                "prefix": prefix,
                 "reason": "immutable issue-closure evidence",
                 "manifest": EVIDENCE_MANIFEST,
             }]
@@ -3180,13 +3195,36 @@ fn stage_evidence_root(f: &Fixture, files: &[(&str, &str)]) {
     );
 }
 
+/// Stage a schema-v2 manifest whose `files` equal the `as_of` tree under
+/// the prefix and whose `generator` pins `generator_oid`.
+fn stage_evidence_root(f: &Fixture, as_of: &str, generator_oid: &str) {
+    stage_evidence_manifest(
+        f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": generator_oid},
+            "as_of": as_of,
+            "files": tree_files(f, as_of, EVIDENCE_PREFIX),
+        }),
+    );
+    stage_evidence_config(f, EVIDENCE_PREFIX);
+}
+
+/// Stage a caller-supplied manifest JSON verbatim.
+fn stage_evidence_manifest(f: &Fixture, manifest: &serde_json::Value) {
+    f.stage(EVIDENCE_MANIFEST, &manifest.to_string());
+}
+
 #[test]
 fn port001_registered_evidence_artifacts_are_exempt() {
     let f = Fixture::new();
     let artifact = "docs/verification/issue-1/evidence.json";
     f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
-    let oid = f.staged_oid(artifact);
-    stage_evidence_root(&f, &[(artifact, &oid)]);
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    let goid = stage_generator(&f);
+    stage_evidence_root(&f, &as_of, &goid);
     assert!(
         f.violations_of(AgRuleId::AgPort001).is_empty(),
         "registered artifacts must not flag"
@@ -3197,38 +3235,159 @@ fn port001_registered_evidence_artifacts_are_exempt() {
 fn port001_unregistered_or_mismatched_artifacts_stay_scanned() {
     let f = Fixture::new();
     let registered = "docs/verification/issue-1/evidence.json";
+    let mutated = "docs/verification/issue-3/mutated.json";
     f.stage(registered, &format!("captured = {FIX_HOME_PATH}\n"));
-    let oid = f.staged_oid(registered);
-    // A self-made file under the prefix that the manifest never registered.
+    f.stage(mutated, "v1 = clean\n");
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    // A self-made file under the prefix committed after the capture
+    // point: it is in no `as_of` tree, so it cannot be registered.
     f.stage(
         "docs/verification/issue-2/self-made.json",
         &format!("leak = {FIX_USERS_PATH}\n"),
     );
-    // A registered path whose staged content changed after registration:
-    // the manifest oid no longer matches the index oid.
-    f.stage(
-        "docs/verification/issue-3/mutated.json",
-        &format!("v1 = {FIX_HOME_PATH}\n"),
-    );
-    let bogus_oid = "0".repeat(40);
-    stage_evidence_root(
-        &f,
-        &[
-            (registered, oid.as_str()),
-            ("docs/verification/issue-3/mutated.json", bogus_oid.as_str()),
-        ],
-    );
+    // A registered path whose staged content changed after the capture:
+    // the index oid no longer matches the manifest oid.
+    f.stage(mutated, &format!("v2 = {FIX_HOME_PATH}\n"));
+    let goid = stage_generator(&f);
+    stage_evidence_root(&f, &as_of, &goid);
     let v = f.violations_of(AgRuleId::AgPort001);
     let files: Vec<&str> = v.iter().map(|x| x.file.as_str()).collect();
     assert!(
         files.contains(&"docs/verification/issue-2/self-made.json"),
         "{v:?}"
     );
-    assert!(
-        files.contains(&"docs/verification/issue-3/mutated.json"),
-        "{v:?}"
-    );
+    assert!(files.contains(&mutated), "{v:?}");
     assert!(!files.contains(&registered), "{v:?}");
+}
+
+#[test]
+fn port001_source_file_under_root_stays_scanned() {
+    // guard#169: a provenance-verified registration never exempts
+    // producer material. A committed generator script under the prefix
+    // is registered (its bytes match `as_of`) yet still scanned.
+    let f = Fixture::new();
+    let script = "docs/verification/gen.py";
+    f.stage(script, &format!("path = {FIX_HOME_PATH}\n"));
+    f.commit_all("add generator capture");
+    let as_of = f.head_sha();
+    let goid = stage_generator(&f);
+    stage_evidence_root(&f, &as_of, &goid);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == script), "{v:?}");
+}
+
+#[test]
+fn port001_unrelated_new_registration_is_rejected() {
+    // guard#169: registering content that exists in no `as_of` tree —
+    // even with a correct-looking self-computed oid — fails the
+    // manifest and the file stays scanned.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    let fresh = "docs/verification/issue-9/new-capture.json";
+    f.stage(fresh, &format!("leak = {FIX_USERS_PATH}\n"));
+    let goid = stage_generator(&f);
+    let mut files = tree_files(&f, &as_of, EVIDENCE_PREFIX);
+    files.insert(fresh.to_string(), serde_json::json!(f.staged_oid(fresh)));
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": goid},
+            "as_of": as_of,
+            "files": files,
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == fresh), "{v:?}");
+}
+
+#[test]
+fn port001_fake_or_unpinned_generator_fails_closed() {
+    // guard#169: the producer must be a tracked file whose index oid
+    // matches the pin — a name string or a fabricated path is not
+    // provenance.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    let goid = stage_generator(&f);
+    // Wrong oid: the pinned contract is not the committed producer.
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": "0".repeat(40)},
+            "as_of": as_of,
+            "files": tree_files(&f, &as_of, EVIDENCE_PREFIX),
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
+    let _ = goid;
+
+    // Untracked generator path.
+    let f = Fixture::new();
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": "scripts/does-not-exist.mjs", "oid": "0".repeat(40)},
+            "as_of": as_of,
+            "files": tree_files(&f, &as_of, EVIDENCE_PREFIX),
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
+}
+
+#[test]
+fn port001_as_of_outside_history_fails_closed() {
+    // guard#169: `as_of` must be an ancestor of HEAD. A fabricated
+    // parentless commit resolves but is not part of this history.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.commit_all("capture evidence");
+    let head = f.head_sha();
+    let side = Command::new("git")
+        .args(["commit-tree", &format!("{head}^{{tree}}"), "-m", "side"])
+        .current_dir(&f.root)
+        .output()
+        .unwrap();
+    assert!(side.status.success());
+    let side_sha = String::from_utf8_lossy(&side.stdout).trim().to_string();
+    let goid = stage_generator(&f);
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": goid},
+            "as_of": side_sha,
+            "files": tree_files(&f, &head, EVIDENCE_PREFIX),
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
 }
 
 #[test]
@@ -3309,6 +3468,24 @@ fn port001_missing_or_malformed_manifest_fails_closed() {
     let f = Fixture::new();
     let artifact = "docs/verification/issue-1/evidence.json";
     f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": "docs/migration/",
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": "0".repeat(40)},
+            "as_of": "HEAD",
+            "files": {},
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
+
+    // Schema v1 manifest (pre-guard#169 shape) is malformed: fail closed.
+    let f = Fixture::new();
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
     let oid = f.staged_oid(artifact);
     let entries: serde_json::Map<String, serde_json::Value> =
         [(artifact.to_string(), serde_json::json!(oid))]
@@ -3317,23 +3494,13 @@ fn port001_missing_or_malformed_manifest_fails_closed() {
     f.stage(
         EVIDENCE_MANIFEST,
         &serde_json::json!({
-            "root": "docs/migration/",
+            "root": EVIDENCE_PREFIX,
             "generator": "g",
             "files": entries,
         })
         .to_string(),
     );
-    f.stage(
-        ".config/evidence-roots.json",
-        &serde_json::json!({
-            "roots": [{
-                "prefix": EVIDENCE_PREFIX,
-                "reason": "immutable issue-closure evidence",
-                "manifest": EVIDENCE_MANIFEST,
-            }]
-        })
-        .to_string(),
-    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
     let v = f.violations_of(AgRuleId::AgPort001);
     assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
     assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
