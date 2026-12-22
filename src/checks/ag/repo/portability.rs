@@ -47,17 +47,23 @@
 //!   files (Pen design documents embedding absolute asset paths).
 //!   Repos whose committed artifact tree lives under a different root
 //!   name (e.g. `docs/verification/**` issue-closure evidence) declare
-//!   it in `.config/evidence-roots.json` — `roots[].prefix` + non-empty
-//!   `reason`, same repo-declared fail-closed contract as
-//!   `.config/media-exceptions.json` (guard#160, aude-skills#322).
-//!   Real source leaks under `src/`, `scripts/`, `server/`, `crates/` and
-//!   friends are NOT exempt; residual fixture strings stay on the
+//!   it in `.config/evidence-roots.json` — but a root is not a bare
+//!   prefix: each entry names a directory boundary (`prefix` ending in
+//!   `/`, never overlapping the execution surface) plus a `manifest`
+//!   under `.config/` that registers every artifact path with its
+//!   staged blob id and a non-empty `generator` provenance. Only
+//!   registered files whose index oid matches the manifest are exempt;
+//!   unregistered, modified, or self-made files under the prefix stay
+//!   scanned (guard#160, aude-skills#322 T02/T03). Real source leaks
+//!   under `src/`, `scripts/`, `server/`, `crates/` and friends are NOT
+//!   exempt even when registered; residual fixture strings stay on the
 //!   issue + expiry waiver channel named by the registry.
 
 use super::{AgRuleId, AgViolation, read_index_text};
 use crate::index::IndexSnapshot;
 use regex::Regex;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -101,18 +107,55 @@ fn is_markdown_doc(path: &str) -> bool {
 
 const EVIDENCE_ROOTS_PATH: &str = ".config/evidence-roots.json";
 
+/// Top-level directory prefixes that are never exemptable evidence
+/// roots: the execution surface the registry targets ("source, configs,
+/// workflows, tests") stays scanned even when a manifest registers files
+/// under it (guard#160, aude-skills#322 T02 — same-tree real source is
+/// rejected).
+const EXECUTION_SURFACE_PREFIXES: &[&str] = &[
+    "src/",
+    "scripts/",
+    "server/",
+    "crates/",
+    "migrations/",
+    "test/",
+    "tests/",
+    "e2e/",
+    ".github/",
+    ".config/",
+    "tools/",
+];
+
 /// One repo-declared evidence/artifact root from
-/// `.config/evidence-roots.json` (guard#160, aude-skills#322). Repos whose
-/// immutable evidence tree is not named `evidence` declare its prefix
-/// here instead of relying on a hardcoded segment name.
+/// `.config/evidence-roots.json` (guard#160, aude-skills#322). A root is
+/// not a bare prefix: it names a normalized directory boundary plus the
+/// manifest that registers each committed artifact's blob identity.
 struct EvidenceRoot {
     prefix: String,
+    manifest: String,
+}
+
+/// A parsed evidence manifest: registered artifact path → staged blob id.
+struct EvidenceManifest {
+    files: HashMap<String, String>,
 }
 
 /// Normalize a path the way `media.rs` does: backslashes to `/`, leading
 /// `./` stripped.
 fn normalize_rel_path(p: &str) -> String {
     p.replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+/// Whether `prefix` is a usable evidence-root boundary: a normalized
+/// directory path ending in `/` that does not escape the repository or
+/// overlap the execution surface.
+fn valid_root_prefix(prefix: &str) -> bool {
+    prefix.ends_with('/')
+        && !prefix.starts_with('/')
+        && !prefix.contains("..")
+        && EXECUTION_SURFACE_PREFIXES
+            .iter()
+            .all(|surface| !prefix.starts_with(surface))
 }
 
 /// Load and validate `.config/evidence-roots.json` from the index.
@@ -127,9 +170,9 @@ fn load_evidence_roots(snapshot: &IndexSnapshot, cwd: &Path) -> Result<Vec<Evide
     }
 }
 
-/// Parse and validate the evidence-roots config text. Schema mirrors
-/// `media-exceptions.json`: a JSON object whose `roots` array entries each
-/// require a non-empty `prefix` and a non-empty `reason`.
+/// Parse and validate the evidence-roots config text. Each `roots[]`
+/// entry requires a directory-boundary `prefix`, a non-empty `reason`,
+/// and a `manifest` path under `.config/`.
 fn parse_roots_text(text: &str) -> Result<Vec<EvidenceRoot>, String> {
     let value: Value = serde_json::from_str(text)
         .map_err(|e| format!("{EVIDENCE_ROOTS_PATH} is not valid JSON: {e}"))?;
@@ -154,6 +197,11 @@ fn parse_roots_text(text: &str) -> Result<Vec<EvidenceRoot>, String> {
             .map(|s| normalize_rel_path(s.trim()))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("{EVIDENCE_ROOTS_PATH}: root requires non-empty prefix"))?;
+        if !valid_root_prefix(&prefix) {
+            return Err(format!(
+                "{EVIDENCE_ROOTS_PATH}: root prefix `{prefix}` must be a normalized directory path ending in `/` outside the execution surface"
+            ));
+        }
         let reason = item
             .get("reason")
             .and_then(Value::as_str)
@@ -164,9 +212,101 @@ fn parse_roots_text(text: &str) -> Result<Vec<EvidenceRoot>, String> {
                 "{EVIDENCE_ROOTS_PATH}: root requires non-empty reason"
             ));
         }
-        roots.push(EvidenceRoot { prefix });
+        let manifest = item
+            .get("manifest")
+            .and_then(Value::as_str)
+            .map(|s| normalize_rel_path(s.trim()))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{EVIDENCE_ROOTS_PATH}: root requires non-empty manifest"))?;
+        if !manifest.starts_with(".config/") {
+            return Err(format!(
+                "{EVIDENCE_ROOTS_PATH}: root manifest `{manifest}` must live under `.config/`"
+            ));
+        }
+        if roots
+            .iter()
+            .any(|r: &EvidenceRoot| r.prefix.starts_with(&prefix) || prefix.starts_with(&r.prefix))
+        {
+            return Err(format!(
+                "{EVIDENCE_ROOTS_PATH}: root prefixes must not overlap"
+            ));
+        }
+        roots.push(EvidenceRoot { prefix, manifest });
     }
     Ok(roots)
+}
+
+/// Load and validate one root's manifest from the index. `Err` means the
+/// manifest is absent or malformed (fail closed: the root exempts
+/// nothing).
+fn load_evidence_manifest(
+    snapshot: &IndexSnapshot,
+    cwd: &Path,
+    root: &EvidenceRoot,
+) -> Result<EvidenceManifest, String> {
+    let manifest_path = root.manifest.as_str();
+    let text = read_index_text(snapshot, cwd, manifest_path)
+        .ok_or_else(|| format!("{manifest_path} is not in the index"))?
+        .map_err(|e| format!("{manifest_path}: {e}"))?;
+    parse_manifest_text(&text, &root.prefix, manifest_path)
+}
+
+/// Parse and validate a manifest: `root` must equal the declared prefix,
+/// `generator` must name the producing contract (non-empty provenance),
+/// and every `files` key must be a path inside the prefix mapped to a
+/// non-empty blob id.
+fn parse_manifest_text(
+    text: &str,
+    expected_root: &str,
+    manifest_path: &str,
+) -> Result<EvidenceManifest, String> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| format!("{manifest_path} is not valid JSON: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("{manifest_path} must be a JSON object"))?;
+    let root = obj
+        .get("root")
+        .and_then(Value::as_str)
+        .map(normalize_rel_path)
+        .unwrap_or_default();
+    if root != expected_root {
+        return Err(format!(
+            "{manifest_path}: root `{root}` does not match declared prefix `{expected_root}`"
+        ));
+    }
+    let generator = obj
+        .get("generator")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if generator.is_empty() {
+        return Err(format!(
+            "{manifest_path}: manifest requires non-empty generator provenance"
+        ));
+    }
+    let files = obj
+        .get("files")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{manifest_path}: files must be an object"))?;
+    let mut map = HashMap::new();
+    for (path, oid) in files {
+        let normalized = normalize_rel_path(path);
+        if !normalized.starts_with(expected_root) {
+            return Err(format!(
+                "{manifest_path}: registered path `{normalized}` is outside root `{expected_root}`"
+            ));
+        }
+        let oid = oid
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("{manifest_path}: `{normalized}` requires a non-empty blob id")
+            })?;
+        map.insert(normalized, oid.to_string());
+    }
+    Ok(EvidenceManifest { files: map })
 }
 
 /// Committed artifact classes outside the registry's "source, configs,
@@ -203,6 +343,36 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
             Vec::new()
         }
     };
+    // Load each root's artifact manifest. A malformed or missing manifest
+    // fails closed: the root exempts nothing and the defect is reported
+    // against the manifest path.
+    let mut manifests: Vec<(&EvidenceRoot, EvidenceManifest)> = Vec::new();
+    for root in &roots {
+        match load_evidence_manifest(snapshot, cwd, root) {
+            Ok(manifest) => manifests.push((root, manifest)),
+            Err(message) => violations.push(AgViolation::new(
+                AgRuleId::AgPort001,
+                root.manifest.clone(),
+                message,
+            )),
+        }
+    }
+    // Manifest registrations must name artifacts that exist in the index;
+    // a stale entry means the manifest no longer describes the tree.
+    let index_paths: HashSet<&str> = snapshot.entries.iter().map(|e| e.path.as_str()).collect();
+    for (root, manifest) in &manifests {
+        for path in manifest.files.keys() {
+            if !index_paths.contains(path.as_str()) {
+                violations.push(AgViolation::new(
+                    AgRuleId::AgPort001,
+                    root.manifest.clone(),
+                    format!(
+                        "registers `{path}` which is not present in the index; regenerate the manifest"
+                    ),
+                ));
+            }
+        }
+    }
     for entry in &snapshot.entries {
         if entry.is_symlink()
             || entry.is_gitlink()
@@ -212,10 +382,14 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
             continue;
         }
         let normalized = normalize_rel_path(&entry.path);
-        if roots
-            .iter()
-            .any(|root| normalized.starts_with(&root.prefix))
-        {
+        let registered = manifests.iter().any(|(root, manifest)| {
+            normalized.starts_with(&root.prefix)
+                && manifest
+                    .files
+                    .get(&normalized)
+                    .is_some_and(|oid| oid == &entry.oid)
+        });
+        if registered {
             continue;
         }
         let text = match read_index_text(snapshot, cwd, &entry.path) {
@@ -383,25 +557,48 @@ mod tests {
     fn valid_roots_config_parses() {
         let roots = roots_from(serde_json::json!({
             "roots": [
-                { "prefix": "docs/verification/", "reason": "immutable issue-closure evidence" },
-                { "prefix": "docs/migration/", "reason": "generated migration inventory" }
+                { "prefix": "docs/verification/", "reason": "immutable issue-closure evidence", "manifest": ".config/evidence-manifests/verification.json" },
+                { "prefix": "docs/migration/", "reason": "generated migration inventory", "manifest": ".config/evidence-manifests/migration.json" }
             ]
         }))
         .unwrap();
         assert_eq!(roots.len(), 2);
-        assert!(roots[0].prefix == "docs/verification/");
-        assert!(roots[1].prefix == "docs/migration/");
+        assert_eq!(roots[0].prefix, "docs/verification/");
+        assert_eq!(
+            roots[0].manifest,
+            ".config/evidence-manifests/verification.json"
+        );
+        assert_eq!(roots[1].prefix, "docs/migration/");
     }
 
     #[test]
-    fn roots_entries_require_prefix_and_reason() {
-        assert!(roots_from(serde_json::json!({ "roots": [{ "prefix": "a/" }] })).is_err());
-        assert!(roots_from(serde_json::json!({ "roots": [{ "reason": "r" }] })).is_err());
+    fn roots_entries_require_prefix_reason_and_manifest() {
         assert!(
-            roots_from(serde_json::json!({ "roots": [{ "prefix": "", "reason": "r" }] })).is_err()
+            roots_from(
+                serde_json::json!({ "roots": [{ "prefix": "a/", "reason": "r", "manifest": ".config/m.json" }] })
+            )
+            .is_ok()
         );
         assert!(
-            roots_from(serde_json::json!({ "roots": [{ "prefix": "a/", "reason": " " }] }))
+            roots_from(
+                serde_json::json!({ "roots": [{ "prefix": "a/", "manifest": ".config/m.json" }] })
+            )
+            .is_err()
+        );
+        assert!(
+            roots_from(serde_json::json!({ "roots": [{ "prefix": "a/", "reason": "r" }] }))
+                .is_err()
+        );
+        assert!(
+            roots_from(serde_json::json!({ "roots": [{ "prefix": "", "reason": "r", "manifest": ".config/m.json" }] }))
+                .is_err()
+        );
+        assert!(
+            roots_from(serde_json::json!({ "roots": [{ "prefix": "a/", "reason": " ", "manifest": ".config/m.json" }] }))
+                .is_err()
+        );
+        assert!(
+            roots_from(serde_json::json!({ "roots": [{ "prefix": "a/", "reason": "r", "manifest": "docs/m.json" }] }))
                 .is_err()
         );
         assert!(roots_from(serde_json::json!({ "roots": ["nope"] })).is_err());
@@ -413,11 +610,117 @@ mod tests {
     }
 
     #[test]
+    fn root_prefixes_must_be_directory_boundaries_outside_execution_surface() {
+        // Bare names without a trailing slash are not directory boundaries.
+        for bad in [
+            "docs/ver",
+            "docs",
+            "src/",
+            "scripts/x/",
+            ".github/",
+            "a/../b/",
+        ] {
+            assert!(
+                roots_from(serde_json::json!({
+                    "roots": [{ "prefix": bad, "reason": "r", "manifest": ".config/m.json" }]
+                }))
+                .is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(
+            roots_from(serde_json::json!({
+                "roots": [{ "prefix": "docs/verification/", "reason": "r", "manifest": ".config/m.json" }]
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn root_prefixes_are_normalized() {
         let roots = roots_from(
-            serde_json::json!({ "roots": [{ "prefix": ".\\docs\\verification\\", "reason": "r" }] }),
+            serde_json::json!({ "roots": [{ "prefix": ".\\docs\\verification\\", "reason": "r", "manifest": ".config\\m.json" }] }),
         )
         .unwrap();
         assert_eq!(roots[0].prefix, "docs/verification/");
+        assert_eq!(roots[0].manifest, ".config/m.json");
+    }
+
+    #[test]
+    fn root_prefixes_must_not_overlap() {
+        assert!(
+            roots_from(serde_json::json!({
+                "roots": [
+                    { "prefix": "docs/", "reason": "r", "manifest": ".config/a.json" },
+                    { "prefix": "docs/verification/", "reason": "r", "manifest": ".config/b.json" }
+                ]
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn manifest_requires_matching_root_generator_and_registered_files() {
+        let manifest = serde_json::json!({
+            "root": "docs/verification/",
+            "generator": "scripts/reports/data/verification-report.mjs",
+            "files": { "docs/verification/a.json": "abc123" }
+        });
+        let parsed = parse_manifest_text(
+            &manifest.to_string(),
+            "docs/verification/",
+            ".config/m.json",
+        )
+        .unwrap();
+        assert_eq!(parsed.files["docs/verification/a.json"], "abc123");
+
+        // Wrong root, missing generator, non-object files all fail closed.
+        let wrong_root = serde_json::json!({
+            "root": "docs/migration/",
+            "generator": "g",
+            "files": {}
+        });
+        assert!(
+            parse_manifest_text(
+                &wrong_root.to_string(),
+                "docs/verification/",
+                ".config/m.json"
+            )
+            .is_err()
+        );
+        let no_generator = serde_json::json!({
+            "root": "docs/verification/",
+            "files": {}
+        });
+        assert!(
+            parse_manifest_text(
+                &no_generator.to_string(),
+                "docs/verification/",
+                ".config/m.json"
+            )
+            .is_err()
+        );
+        let outside = serde_json::json!({
+            "root": "docs/verification/",
+            "generator": "g",
+            "files": { "src/secret.ts": "abc" }
+        });
+        assert!(
+            parse_manifest_text(&outside.to_string(), "docs/verification/", ".config/m.json")
+                .is_err()
+        );
+        let empty_oid = serde_json::json!({
+            "root": "docs/verification/",
+            "generator": "g",
+            "files": { "docs/verification/a.json": "" }
+        });
+        assert!(
+            parse_manifest_text(
+                &empty_oid.to_string(),
+                "docs/verification/",
+                ".config/m.json"
+            )
+            .is_err()
+        );
     }
 }
