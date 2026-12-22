@@ -62,42 +62,52 @@ struct RiskPattern {
     /// The match carries an `http://` host that must pass the
     /// external-endpoint filter ([`non_endpoint_host`]).
     host_endpoint: bool,
+    /// A `$` sigil directly before the match makes it a member/helper
+    /// call (`$$eval(` → `page.$$eval`), not the bare pattern — the
+    /// exemption applies to this arm only (guard#158).
+    dollar_member_exempt: bool,
 }
 
 static RISK_PATTERNS: LazyLock<Vec<RiskPattern>> = LazyLock::new(|| {
     [
-        ("dynamic code evaluation via `eval(`", r"\beval\(", false),
+        ("dynamic code evaluation via `eval(`", r"\beval\(", false, true),
         (
             "unsanitized shell interpolation of `github.event` context (workflow script injection); pass it through an `env:` variable instead",
             r#"\"\$\{\{[^}]*github\.event"#,
+            false,
             false,
         ),
         (
             "raw HTML injection sink `dangerouslySetInnerHTML`",
             r"dangerouslySetInnerHTML",
             false,
+            false,
         ),
         (
             "world-writable file mode (`chmod 777`)",
             r"chmod(?:\s+-R)?\s+0?777\b",
+            false,
             false,
         ),
         (
             "git hook bypass (`commit --no-verify`)",
             r"--no-verify",
             false,
+            false,
         ),
         (
             "plaintext `http://` external endpoint; use HTTPS",
             r"http://[A-Za-z0-9._-]+",
             true,
+            false,
         ),
     ]
     .into_iter()
-    .map(|(kind, re, host_endpoint)| RiskPattern {
+    .map(|(kind, re, host_endpoint, dollar_member_exempt)| RiskPattern {
         kind,
         re: Regex::new(re).expect("risk pattern compiles"),
         host_endpoint,
+        dollar_member_exempt,
     })
     .collect()
 });
@@ -366,13 +376,17 @@ fn hints_in(path: &str, text: &str, scan_test_infrastructure: bool) -> Vec<AgVio
                     let host = hit.as_str().trim_start_matches("http://");
                     !non_endpoint_host(host)
                 })
-            } else {
+            } else if pattern.dollar_member_exempt {
                 pattern.re.find_iter(line).any(|hit| {
                     // A `$` sigil directly before the match makes it a
                     // member/helper call (`$$eval(`), not the bare
-                    // pattern the rule targets (guard#158).
+                    // pattern the rule targets (guard#158). This
+                    // exemption is scoped to the eval arm; every other
+                    // pattern keeps its previous semantics.
                     !line[..hit.start()].ends_with('$')
                 })
+            } else {
+                pattern.re.is_match(line)
             };
             if !flagged {
                 continue;
@@ -518,6 +532,12 @@ mod tests {
         let dollar_eval = format!("const v = await page.{FIX_DOLLAR_EVAL}'x');\n");
         assert!(hints_in("scripts/cap.mjs", &dollar_eval, true).is_empty());
         assert_eq!(hints_in("scripts/cap.mjs", &eval_src, true).len(), 1);
+        // The `$` exemption is eval-only: other patterns still flag even
+        // when a `$` sigil sits directly before the match (guard#158).
+        let dollar_inner = format!("const el = ${FIX_INNER_HTML};\n");
+        assert_eq!(hints_in("scripts/cap.mjs", &dollar_inner, true).len(), 1);
+        let dollar_chmod = format!("run(${FIX_CHMOD} x);\n");
+        assert_eq!(hints_in("scripts/cap.sh", &dollar_chmod, true).len(), 1);
     }
 
     #[test]
