@@ -68,11 +68,14 @@ const BOUNDARY_EVIDENCE: &[&str] = &[
     "connect(",
 ];
 
-/// JS test declarations start the (trimmed) line: `it(`/`test(` mid-line
-/// is a method call (`expect(re).test('...')`) or fixture text, not a
-/// declaration (guard#155).
+/// JS test declarations are `it(`/`test(` calls whose first argument is a
+/// string literal. The match may sit mid-line (`describe("...", () => {
+/// it("missing", () => {}); })` is a real declaration, guard#155), so the
+/// candidate is filtered by [`is_js_test_declaration`]: a `.` before the
+/// callee makes it a method call (`expect(re).test('...')`), and a quote
+/// before it means the shape lives inside a fixture string.
 static JS_TEST_DECLARATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^(?:it|test)\s*\(\s*["'`]"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"\b(?:it|test)\s*\(\s*["'`]"#).unwrap());
 
 static RUST_TEST_DECLARATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"#\[\s*test\s*\]").unwrap());
@@ -105,10 +108,17 @@ const JS_ASSERTIONS: &[&str] = &[
     "t.deepEqual",
 ];
 
-/// Project-local expect helpers (`expectCase(`, `expectRouteOutcome(`)
-/// are assertion evidence just like `expect(` itself (guard#155).
-static JS_EXPECT_HELPER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bexpect(?:[A-Z]\w*)?\s*\(").unwrap());
+/// Project-local `expectXxx(` helpers count as assertion evidence only
+/// when the same file defines them: the name alone does not prove the
+/// call asserts anything (guard#155). Definitions are collected once per
+/// file by [`JS_EXPECT_HELPER_DEF`]; calls are matched by
+/// [`JS_EXPECT_HELPER_CALL`].
+static JS_EXPECT_HELPER_DEF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bfunction\s+(expect[A-Z]\w*)\s*\(|\b(?:const|let|var)\s+(expect[A-Z]\w*)\s*="#)
+        .unwrap()
+});
+static JS_EXPECT_HELPER_CALL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\b(expect[A-Z]\w*)\s*\("#).unwrap());
 
 /// Assertion tokens that satisfy the assertion-less check in Rust test
 /// bodies.
@@ -187,22 +197,58 @@ pub(super) fn in_scope(path: &str) -> bool {
         .any(|seg| seg.contains("integration") || seg.contains("e2e") || seg.contains("contract"))
 }
 
+/// Whether the `it(`/`test(` candidate at byte `start` is a real
+/// declaration rather than a method call or fixture-string content. The
+/// nearest non-whitespace character before the callee decides: `.` marks
+/// a method call (`re.test(`), a quote marks string content, and `/`, `*`,
+/// `$` mark comment/operator shapes that cannot start a declaration.
+fn is_js_test_declaration(text: &str, start: usize) -> bool {
+    let prev = text[..start].chars().rev().find(|c| !c.is_whitespace());
+    !matches!(
+        prev,
+        Some('.') | Some('"') | Some('\'') | Some('`') | Some('/') | Some('*') | Some('$')
+    )
+}
+
+/// Names of `expectXxx` helpers defined in `text` (function declarations
+/// and const/let/var bindings). Only these may satisfy the assertion-less
+/// check as project-local assertion helpers.
+fn defined_expect_helpers(text: &str) -> Vec<String> {
+    JS_EXPECT_HELPER_DEF
+        .captures_iter(text)
+        .filter_map(|caps| {
+            caps.get(1)
+                .or_else(|| caps.get(2))
+                .map(|m| m.as_str().to_string())
+        })
+        .collect()
+}
+
 /// 1-based declaration lines of test blocks with no assertion token in
 /// their window (declaration to the next declaration, or EOF).
 fn assertionless_blocks(text: &str) -> Vec<u32> {
     let lines: Vec<&str> = text.lines().collect();
     let mut declarations: Vec<(usize, bool)> = Vec::new(); // (line index, is_rust)
     for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//") {
+        if line.trim_start().starts_with("//") {
             continue;
         }
         if RUST_TEST_DECLARATION.is_match(line) {
             declarations.push((i, true));
-        } else if !trimmed.starts_with('#') && JS_TEST_DECLARATION.is_match(trimmed) {
-            declarations.push((i, false));
         }
     }
+    for m in JS_TEST_DECLARATION.find_iter(text) {
+        if !is_js_test_declaration(text, m.start()) {
+            continue;
+        }
+        let line_idx = text[..m.start()].bytes().filter(|b| *b == b'\n').count();
+        if lines[line_idx].trim_start().starts_with("//") {
+            continue;
+        }
+        declarations.push((line_idx, false));
+    }
+    declarations.sort_by_key(|(i, _)| *i);
+    let expect_helpers = defined_expect_helpers(text);
     let mut hits: Vec<u32> = Vec::new();
     for (n, (i, is_rust)) in declarations.iter().enumerate() {
         let end = declarations
@@ -227,8 +273,12 @@ fn assertionless_blocks(text: &str) -> Vec<u32> {
         } else {
             JS_ASSERTIONS
         };
-        let asserted = tokens.iter().any(|t| window.contains(t))
-            || (!*is_rust && JS_EXPECT_HELPER.is_match(&window));
+        let helper_asserted = !*is_rust
+            && JS_EXPECT_HELPER_CALL.captures_iter(&window).any(|caps| {
+                caps.get(1)
+                    .is_some_and(|call| expect_helpers.iter().any(|n| n.as_str() == call.as_str()))
+            });
+        let asserted = tokens.iter().any(|t| window.contains(t)) || helper_asserted;
         if !asserted {
             hits.push(*i as u32 + 1);
         }
@@ -301,12 +351,29 @@ mod tests {
         // A genuinely assertion-less block is still flagged.
         let empty = "test('does nothing', () => {\n  const x = 1;\n});\n";
         assert_eq!(assertionless_blocks(empty), vec![1]);
-        // Project-local expect helpers count as assertion evidence.
-        let helper = "it('public-home', async () => expectCase('public-home', '/'));\nfor (const r of routes) {\n  it(`anon ${r}`, async () => {\n    expectRouteOutcome(res, r);\n  });\n}\n";
+        // An inline `it(` inside a `describe(` callback on one line is a
+        // real declaration and stays checked (guard#155).
+        let inline = "describe('routes', () => { it(\"missing\", () => {}); });\n";
+        assert_eq!(assertionless_blocks(inline), vec![1]);
+        let inline_asserted =
+            "describe('routes', () => { it(\"ok\", () => { expect(1).toBe(1); }); });\n";
+        assert!(assertionless_blocks(inline_asserted).is_empty());
+    }
+
+    #[test]
+    fn locally_defined_expect_helpers_count_as_assertions() {
+        // Project-local `expectXxx` helpers defined in the same file are
+        // assertion evidence (guard#155).
+        let helper = "async function expectCase(id: string, path: string) {\n  expect(id).toBe(path);\n}\nit('public-home', async () => expectCase('public-home', '/'));\nfor (const r of routes) {\n  it(`anon ${r}`, async () => {\n    expectRouteOutcome(res, r);\n  });\n}\nfunction expectRouteOutcome(res: Response, outcome: string) {\n  expect(res.status).toBe(outcome);\n}\n";
         assert!(assertionless_blocks(helper).is_empty());
-        // `expectation(`-style non-assertion names do not count.
-        let nonassert = "it('computes', () => {\n  const expectation(x);\n});\n";
-        assert_eq!(assertionless_blocks(nonassert), vec![1]);
+        // The same call shape without a local definition is not proof of
+        // an assertion: the name alone must not pass the check.
+        let undefined_helper = "it('public-home', async () => expectCase('public-home', '/'));\n";
+        assert_eq!(assertionless_blocks(undefined_helper), vec![1]);
+        // `expectation(`-style non-assertion names do not count even when
+        // a same-named binding exists.
+        let nonassert = "function expectation(x: number) { return x; }\nit('computes', () => {\n  const y = expectation(1);\n});\n";
+        assert_eq!(assertionless_blocks(nonassert), vec![2]);
     }
 
     #[test]
