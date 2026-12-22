@@ -3716,6 +3716,125 @@ fn gate003_valid_waiver_suppresses_and_expired_does_not() {
     );
 }
 
+// ---- AG-WAIVER-001 `paths:` scoping (issue #165) ----
+
+const WAIVER_GATE003_PATHS: &str = "  - rule_id: \"AG-GATE-003\"\n    reason: probe scripts swallow expected failures\n    issue: \"rebuildup/guard#165\"\n    expires: \"2027-03-31\"\n    paths:\n      - \"scripts/**\"\n";
+
+#[test]
+fn gate003_paths_scoped_waiver_suppresses_only_matching_files() {
+    let f = Fixture::new();
+    f.stage("scripts/ci.sh", &format!("upload {PAT_OR_TRUE}\n"));
+    f.stage(
+        ".github/workflows/ci.yml",
+        &gate003_workflow(&format!(" {PAT_OR_TRUE}")),
+    );
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, WAIVER_GATE003_PATHS),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    let v: Vec<_> = out
+        .violations
+        .iter()
+        .filter(|v| v.rule_id == AgRuleId::AgGate003)
+        .collect();
+    assert_eq!(v.len(), 1, "{:?}", out.violations);
+    assert_eq!(v[0].file, ".github/workflows/ci.yml");
+}
+
+#[test]
+fn gate003_paths_glob_star_does_not_cross_separator() {
+    // `*` stays inside one path segment; `**` crosses directories.
+    let f = Fixture::new();
+    f.stage("scripts/ci.sh", &format!("upload {PAT_OR_TRUE}\n"));
+    f.stage("scripts/sub/deep.sh", &format!("upload {PAT_OR_TRUE}\n"));
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-GATE-003\"\n    reason: top-level probe scripts only\n    issue: \"rebuildup/guard#165\"\n    expires: \"2027-03-31\"\n    paths:\n      - \"scripts/*\"\n",
+        ),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    let v: Vec<_> = out
+        .violations
+        .iter()
+        .filter(|v| v.rule_id == AgRuleId::AgGate003)
+        .collect();
+    assert_eq!(v.len(), 1, "{:?}", out.violations);
+    assert_eq!(v[0].file, "scripts/sub/deep.sh");
+}
+
+#[test]
+fn gate003_paths_non_matching_suppresses_nothing_without_violation() {
+    let f = Fixture::new();
+    f.stage("scripts/ci.sh", &format!("upload {PAT_OR_TRUE}\n"));
+    f.stage(
+        "quality-profile.yaml",
+        &profile(
+            LANES_OK,
+            "  - rule_id: \"AG-GATE-003\"\n    reason: scoped elsewhere\n    issue: \"rebuildup/guard#165\"\n    expires: \"2027-03-31\"\n    paths:\n      - \"other/**\"\n",
+        ),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    let out = f.audit(None);
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgGate003 && v.file == "scripts/ci.sh"),
+        "{:?}",
+        out.violations
+    );
+    assert!(
+        !out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001),
+        "{:?}",
+        out.violations
+    );
+}
+
+#[test]
+fn waiver001_malformed_paths_fail_closed() {
+    for (label, paths_yaml) in [
+        ("non-sequence", "    paths: \"scripts/**\"\n"),
+        ("empty list", "    paths: []\n"),
+        ("non-string entry", "    paths:\n      - 42\n"),
+        ("empty pattern", "    paths:\n      - \"  \"\n"),
+        ("invalid glob", "    paths:\n      - \"[unclosed\"\n"),
+    ] {
+        let f = Fixture::new();
+        f.stage("scripts/ci.sh", &format!("upload {PAT_OR_TRUE}\n"));
+        f.stage(
+            "quality-profile.yaml",
+            &profile(
+                LANES_OK,
+                &format!(
+                    "  - rule_id: \"AG-GATE-003\"\n    reason: scoped\n    issue: \"rebuildup/guard#165\"\n    expires: \"2027-03-31\"\n{paths_yaml}"
+                ),
+            ),
+        );
+        f.stage("mise.toml", MISE_TOML);
+        let out = f.audit(None);
+        assert!(
+            out.violations
+                .iter()
+                .any(|v| v.rule_id == AgRuleId::AgGate003 && v.file == "scripts/ci.sh"),
+            "{label}: violation must remain, {:?}",
+            out.violations
+        );
+        assert!(
+            out.violations
+                .iter()
+                .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("paths")),
+            "{label}: expected AG-WAIVER-001 paths diagnostic, {:?}",
+            out.violations
+        );
+    }
+}
+
 // ---- AG-TEST-001 (advisory warnings, issue #123) ----
 
 #[test]
