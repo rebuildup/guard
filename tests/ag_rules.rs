@@ -153,6 +153,21 @@ impl Fixture {
             .collect()
     }
 
+    /// Staged blob id for `path` in the index (`git ls-files --stage`).
+    fn staged_oid(&self, path: &str) -> String {
+        let out = Command::new("git")
+            .args(["ls-files", "--stage", "--", path])
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let line = String::from_utf8_lossy(&out.stdout);
+        line.split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("no staged oid for {path}: {line}"))
+            .to_string()
+    }
+
     /// Commit everything staged so far (for `base..HEAD` diff fixtures).
     /// `--allow-empty` so a bare "base" commit works in fixtures that only
     /// stage files later.
@@ -3012,6 +3027,204 @@ fn port001_binary_reports_structured_violation_and_nonzero_exit() {
                 .contains("onboarding")),
         "{parsed}"
     );
+}
+
+// ---- AG-PORT-001 evidence roots (guard#160, aude-skills#322) ----
+//
+// A declared root is not a bare prefix: `prefix` must be a directory
+// boundary outside the execution surface, and a `.config/` manifest must
+// register every artifact path with its staged blob id. Unregistered,
+// modified, or self-made files under the prefix stay scanned.
+
+const EVIDENCE_PREFIX: &str = "docs/verification/";
+const EVIDENCE_MANIFEST: &str = ".config/evidence-manifests/verification.json";
+
+/// Stage an evidence-roots config + manifest registering `files`
+/// (path → blob id). Returns nothing; violations are asserted by callers.
+fn stage_evidence_root(f: &Fixture, files: &[(&str, &str)]) {
+    let entries: serde_json::Map<String, serde_json::Value> = files
+        .iter()
+        .map(|(p, oid)| ((*p).to_string(), serde_json::json!(oid)))
+        .collect();
+    f.stage(
+        EVIDENCE_MANIFEST,
+        &serde_json::json!({
+            "root": EVIDENCE_PREFIX,
+            "generator": "scripts/reports/data/verification-report.mjs",
+            "files": entries,
+        })
+        .to_string(),
+    );
+    f.stage(
+        ".config/evidence-roots.json",
+        &serde_json::json!({
+            "roots": [{
+                "prefix": EVIDENCE_PREFIX,
+                "reason": "immutable issue-closure evidence",
+                "manifest": EVIDENCE_MANIFEST,
+            }]
+        })
+        .to_string(),
+    );
+}
+
+#[test]
+fn port001_registered_evidence_artifacts_are_exempt() {
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    let oid = f.staged_oid(artifact);
+    stage_evidence_root(&f, &[(artifact, &oid)]);
+    assert!(
+        f.violations_of(AgRuleId::AgPort001).is_empty(),
+        "registered artifacts must not flag"
+    );
+}
+
+#[test]
+fn port001_unregistered_or_mismatched_artifacts_stay_scanned() {
+    let f = Fixture::new();
+    let registered = "docs/verification/issue-1/evidence.json";
+    f.stage(registered, &format!("captured = {FIX_HOME_PATH}\n"));
+    let oid = f.staged_oid(registered);
+    // A self-made file under the prefix that the manifest never registered.
+    f.stage(
+        "docs/verification/issue-2/self-made.json",
+        &format!("leak = {FIX_USERS_PATH}\n"),
+    );
+    // A registered path whose staged content changed after registration:
+    // the manifest oid no longer matches the index oid.
+    f.stage(
+        "docs/verification/issue-3/mutated.json",
+        &format!("v1 = {FIX_HOME_PATH}\n"),
+    );
+    let bogus_oid = "0".repeat(40);
+    stage_evidence_root(
+        &f,
+        &[
+            (registered, oid.as_str()),
+            ("docs/verification/issue-3/mutated.json", bogus_oid.as_str()),
+        ],
+    );
+    let v = f.violations_of(AgRuleId::AgPort001);
+    let files: Vec<&str> = v.iter().map(|x| x.file.as_str()).collect();
+    assert!(
+        files.contains(&"docs/verification/issue-2/self-made.json"),
+        "{v:?}"
+    );
+    assert!(
+        files.contains(&"docs/verification/issue-3/mutated.json"),
+        "{v:?}"
+    );
+    assert!(!files.contains(&registered), "{v:?}");
+}
+
+#[test]
+fn port001_execution_surface_and_boundary_prefixes_are_rejected() {
+    // `src/` overlaps the execution surface: the config itself is a
+    // violation and the source file stays scanned.
+    let f = Fixture::new();
+    f.stage("src/config.rs", &format!("root = {FIX_HOME_PATH}\n"));
+    f.stage(
+        ".config/evidence-roots.json",
+        &serde_json::json!({
+            "roots": [{
+                "prefix": "src/",
+                "reason": "sneaky",
+                "manifest": EVIDENCE_MANIFEST,
+            }]
+        })
+        .to_string(),
+    );
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == "src/config.rs"), "{v:?}");
+    assert!(
+        v.iter().any(|x| x.file == ".config/evidence-roots.json"),
+        "{v:?}"
+    );
+
+    // `docs/ver` is not a directory boundary and must fail closed.
+    let f = Fixture::new();
+    f.stage(
+        "docs/verification/evidence.json",
+        &format!("captured = {FIX_HOME_PATH}\n"),
+    );
+    f.stage(
+        ".config/evidence-roots.json",
+        &serde_json::json!({
+            "roots": [{
+                "prefix": "docs/ver",
+                "reason": "boundary escape",
+                "manifest": EVIDENCE_MANIFEST,
+            }]
+        })
+        .to_string(),
+    );
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(
+        v.iter().any(|x| x.file == ".config/evidence-roots.json"),
+        "{v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|x| x.file == "docs/verification/evidence.json"),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn port001_missing_or_malformed_manifest_fails_closed() {
+    // Manifest absent from the index: the root exempts nothing.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.stage(
+        ".config/evidence-roots.json",
+        &serde_json::json!({
+            "roots": [{
+                "prefix": EVIDENCE_PREFIX,
+                "reason": "immutable issue-closure evidence",
+                "manifest": EVIDENCE_MANIFEST,
+            }]
+        })
+        .to_string(),
+    );
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
+
+    // Manifest whose root disagrees with the declared prefix.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    let oid = f.staged_oid(artifact);
+    let entries: serde_json::Map<String, serde_json::Value> =
+        [(artifact.to_string(), serde_json::json!(oid))]
+            .into_iter()
+            .collect();
+    f.stage(
+        EVIDENCE_MANIFEST,
+        &serde_json::json!({
+            "root": "docs/migration/",
+            "generator": "g",
+            "files": entries,
+        })
+        .to_string(),
+    );
+    f.stage(
+        ".config/evidence-roots.json",
+        &serde_json::json!({
+            "roots": [{
+                "prefix": EVIDENCE_PREFIX,
+                "reason": "immutable issue-closure evidence",
+                "manifest": EVIDENCE_MANIFEST,
+            }]
+        })
+        .to_string(),
+    );
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
 }
 
 // ---- AG-GATE-003 / AG-TEST-001 (issue #123) ----
