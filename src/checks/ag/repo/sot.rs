@@ -39,14 +39,21 @@ use std::path::Path;
 
 /// Retired Orca / Linear integration identifiers
 /// (`docs/specs/github-only-source-of-truth.md`, migration section).
-const RETIRED_TOKENS: &[&str] = &[
+///
+/// Identifier tokens name an integration artifact and are matched only at
+/// identifier boundaries: a longer path or namespace that merely contains
+/// the token — e.g. the Homebrew cask id `brew-cask:stablyai/orca/orca` —
+/// is a different identifier, not a reintroduction of the retired
+/// integration (guard#162). `linear.app` is a locator, not an identifier:
+/// its URLs always carry path suffixes, so it keeps substring matching.
+const RETIRED_IDENTS: &[&str] = &[
     "stablyai/orca",
     "orca-frontend",
     "orca-cli",
     "orca-per-workspace-env",
     "linear-release-control",
-    "linear.app",
 ];
+const RETIRED_LOCATORS: &[&str] = &["linear.app"];
 
 /// Configuration file extensions scanned for retired tracker identifiers.
 const CONFIG_EXTENSIONS: &[&str] = &[
@@ -120,7 +127,21 @@ pub fn check(
             Some(Ok(text)) => text,
         };
         let lower = text.to_lowercase();
-        for token in RETIRED_TOKENS {
+        for token in RETIRED_IDENTS {
+            if let Some(offset) = ident_match(&lower, token) {
+                violations.push(
+                    AgViolation::new(
+                        AgRuleId::AgSot001,
+                        path,
+                        format!(
+                            "retired tracker integration `{token}` reappears in {path}; GitHub is the only supported tracker/integration"
+                        ),
+                    )
+                    .at_line(line_at_byte(&lower, offset)),
+                );
+            }
+        }
+        for token in RETIRED_LOCATORS {
             if lower.contains(token) {
                 violations.push(
                     AgViolation::new(
@@ -210,6 +231,34 @@ pub fn check(
     }
 
     violations
+}
+
+/// Byte offset of the first boundary-respecting occurrence of `token` in
+/// `lower`, or `None`. A match is an identifier boundary when the
+/// preceding character is not an identifier character (`[A-Za-z0-9_-]`)
+/// and the following character is not an identifier character or path
+/// separator (`[A-Za-z0-9/_-]`). The asymmetric sets let
+/// `github.com/stablyai/orca` match (preceded by `/`) while rejecting
+/// `brew-cask:stablyai/orca/orca` (followed by `/orca`).
+fn ident_match(lower: &str, token: &str) -> Option<usize> {
+    lower.match_indices(token).find_map(|(i, _)| {
+        let before = lower[..i].chars().next_back();
+        let after = lower[i + token.len()..].chars().next();
+        let before_ok =
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        let after_ok =
+            !after.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/'));
+        (before_ok && after_ok).then_some(i)
+    })
+}
+
+/// 1-based line number containing byte `offset` of `text`.
+fn line_at_byte(text: &str, offset: usize) -> u32 {
+    (text[..offset.min(text.len())]
+        .bytes()
+        .filter(|b| *b == b'\n')
+        .count()
+        + 1) as u32
 }
 
 /// First 1-based line containing `needle` (case-insensitive).
