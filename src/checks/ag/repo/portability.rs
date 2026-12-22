@@ -48,15 +48,22 @@
 //!   Repos whose committed artifact tree lives under a different root
 //!   name (e.g. `docs/verification/**` issue-closure evidence) declare
 //!   it in `.config/evidence-roots.json` — but a root is not a bare
-//!   prefix: each entry names a directory boundary (`prefix` ending in
-//!   `/`, never overlapping the execution surface) plus a `manifest`
-//!   under `.config/` that registers every artifact path with its
-//!   staged blob id and a non-empty `generator` provenance. Only
-//!   registered files whose index oid matches the manifest are exempt;
-//!   unregistered, modified, or self-made files under the prefix stay
-//!   scanned (guard#160, aude-skills#322 T02/T03). Real source leaks
-//!   under `src/`, `scripts/`, `server/`, `crates/` and friends are NOT
-//!   exempt even when registered; residual fixture strings stay on the
+//!   prefix and not a self-declared hash list either (guard#160,
+//!   guard#169, aude-skills#322). Each entry names a directory boundary
+//!   (`prefix` ending in `/`, never overlapping the execution surface)
+//!   plus a `manifest` under `.config/` that must prove provenance:
+//!   `as_of` names the commit whose tree is the capture point, `files`
+//!   must equal `git ls-tree -r <as_of> -- <prefix>` exactly, and
+//!   `generator` pins the producing contract to a tracked file and its
+//!   index blob id. Only registered files whose index oid matches are
+//!   exempt, and only when the path is captured-output class — source,
+//!   config, workflow, and test material under the prefix stays scanned
+//!   even when registered. Uncommitted content cannot appear in any
+//!   `as_of` tree, so arbitrary self-registration, hash updates,
+//!   unrelated new registrations, and modified blobs are all rejected;
+//!   malformed config or manifest fails closed. Real source leaks under
+//!   `src/`, `scripts/`, `server/`, `crates/` and friends are NOT exempt
+//!   even when registered; residual fixture strings stay on the
 //!   issue + expiry waiver channel named by the registry.
 
 use super::{AgRuleId, AgViolation, read_index_text};
@@ -135,9 +142,14 @@ struct EvidenceRoot {
     manifest: String,
 }
 
-/// A parsed evidence manifest: registered artifact path → staged blob id.
+/// A parsed evidence manifest (schema v2, guard#169): the artifact tree
+/// snapshot at `as_of` (`files`: path → blob id), the capture point, and
+/// the pinned producer contract (`generator.path` + `generator.oid`).
 struct EvidenceManifest {
     files: HashMap<String, String>,
+    as_of: String,
+    generator_path: String,
+    generator_oid: String,
 }
 
 /// Normalize a path the way `media.rs` does: backslashes to `/`, leading
@@ -236,25 +248,30 @@ fn parse_roots_text(text: &str) -> Result<Vec<EvidenceRoot>, String> {
     Ok(roots)
 }
 
-/// Load and validate one root's manifest from the index. `Err` means the
-/// manifest is absent or malformed (fail closed: the root exempts
-/// nothing).
+/// Load and validate one root's manifest from the index, including the
+/// provenance checks against Git history. `Err` means the manifest is
+/// absent, malformed, or fails provenance (fail closed: the root exempts
+/// nothing and the defect is reported against the manifest path).
 fn load_evidence_manifest(
     snapshot: &IndexSnapshot,
     cwd: &Path,
     root: &EvidenceRoot,
+    roots: &[EvidenceRoot],
 ) -> Result<EvidenceManifest, String> {
     let manifest_path = root.manifest.as_str();
     let text = read_index_text(snapshot, cwd, manifest_path)
         .ok_or_else(|| format!("{manifest_path} is not in the index"))?
         .map_err(|e| format!("{manifest_path}: {e}"))?;
-    parse_manifest_text(&text, &root.prefix, manifest_path)
+    let manifest = parse_manifest_text(&text, &root.prefix, manifest_path)?;
+    verify_manifest_provenance(snapshot, cwd, root, roots, &manifest, manifest_path)?;
+    Ok(manifest)
 }
 
-/// Parse and validate a manifest: `root` must equal the declared prefix,
-/// `generator` must name the producing contract (non-empty provenance),
-/// and every `files` key must be a path inside the prefix mapped to a
-/// non-empty blob id.
+/// Parse and validate a schema-v2 manifest: `schema_version` must be 2,
+/// `root` must equal the declared prefix, `generator` must pin a tracked
+/// producer contract (`path` + `oid`), `as_of` must name the capture
+/// commit, and every `files` key must be a path inside the prefix mapped
+/// to a non-empty blob id.
 fn parse_manifest_text(
     text: &str,
     expected_root: &str,
@@ -265,6 +282,12 @@ fn parse_manifest_text(
     let obj = value
         .as_object()
         .ok_or_else(|| format!("{manifest_path} must be a JSON object"))?;
+    let schema_version = obj.get("schema_version").and_then(Value::as_u64);
+    if schema_version != Some(2) {
+        return Err(format!(
+            "{manifest_path}: unsupported schema_version (expected 2)"
+        ));
+    }
     let root = obj
         .get("root")
         .and_then(Value::as_str)
@@ -277,14 +300,28 @@ fn parse_manifest_text(
     }
     let generator = obj
         .get("generator")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{manifest_path}: generator must be an object"))?;
+    let generator_path = generator
+        .get("path")
+        .and_then(Value::as_str)
+        .map(|s| normalize_rel_path(s.trim()))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{manifest_path}: generator requires non-empty path"))?;
+    let generator_oid = generator
+        .get("oid")
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or("");
-    if generator.is_empty() {
-        return Err(format!(
-            "{manifest_path}: manifest requires non-empty generator provenance"
-        ));
-    }
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{manifest_path}: generator requires non-empty oid"))?
+        .to_string();
+    let as_of = obj
+        .get("as_of")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{manifest_path}: manifest requires non-empty as_of"))?
+        .to_string();
     let files = obj
         .get("files")
         .and_then(Value::as_object)
@@ -306,7 +343,164 @@ fn parse_manifest_text(
             })?;
         map.insert(normalized, oid.to_string());
     }
-    Ok(EvidenceManifest { files: map })
+    Ok(EvidenceManifest {
+        files: map,
+        as_of,
+        generator_path,
+        generator_oid,
+    })
+}
+
+/// Provenance verification for a parsed manifest (guard#169). The
+/// exemption is only as strong as the evidence that the registered bytes
+/// are a genuine committed capture:
+///
+/// - `generator.path` must be a tracked file outside every declared
+///   evidence root whose index blob id equals `generator.oid` — the
+///   producing contract is pinned, not merely named.
+/// - `as_of` must resolve to a commit that is an ancestor of HEAD.
+/// - `files` must equal `git ls-tree -r <as_of> -- <prefix>` exactly, so
+///   every registration names bytes that were committed at the declared
+///   capture point. Uncommitted content cannot appear in that tree, so
+///   self-registration of new files, unrelated additions, and hash
+///   updates are rejected by construction.
+fn verify_manifest_provenance(
+    snapshot: &IndexSnapshot,
+    cwd: &Path,
+    root: &EvidenceRoot,
+    roots: &[EvidenceRoot],
+    manifest: &EvidenceManifest,
+    manifest_path: &str,
+) -> Result<(), String> {
+    let gpath = manifest.generator_path.as_str();
+    if gpath.starts_with(&root.prefix)
+        || roots.iter().any(|r| gpath.starts_with(&r.prefix))
+        || is_artifact_path(gpath)
+        || is_markdown_doc(gpath)
+    {
+        return Err(format!(
+            "{manifest_path}: generator `{gpath}` must be a tracked producer outside every declared evidence root"
+        ));
+    }
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|e| e.path == gpath)
+        .ok_or_else(|| {
+            format!("{manifest_path}: generator `{gpath}` is not tracked in the index")
+        })?;
+    if entry.oid != manifest.generator_oid {
+        return Err(format!(
+            "{manifest_path}: generator `{gpath}` oid does not match the index blob; regenerate the manifest"
+        ));
+    }
+    let sha = git_text(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^{{commit}}", manifest.as_of),
+        ],
+    )
+    .map_err(|e| {
+        format!(
+            "{manifest_path}: as_of `{}` does not resolve to a commit: {e}",
+            manifest.as_of
+        )
+    })?;
+    let sha = sha.trim();
+    git_text(cwd, &["merge-base", "--is-ancestor", sha, "HEAD"])
+        .map_err(|_| format!("{manifest_path}: as_of `{sha}` is not an ancestor of HEAD"))?;
+    let raw = git_bytes(
+        cwd,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            sha,
+            "--",
+            &root.prefix,
+        ],
+    )
+    .map_err(|e| format!("{manifest_path}: cannot list artifact tree at as_of: {e}"))?;
+    let tree = parse_ls_tree(&raw)
+        .map_err(|e| format!("{manifest_path}: cannot parse artifact tree at as_of: {e}"))?;
+    if tree != manifest.files {
+        return Err(format!(
+            "{manifest_path}: files do not match the committed artifact tree at as_of `{sha}`; regenerate the manifest"
+        ));
+    }
+    Ok(())
+}
+
+/// Parse `git ls-tree -r -z` output into a path → blob oid map. Any
+/// non-blob entry (tree, gitlink) under the prefix fails closed: the
+/// manifest contract only covers regular file blobs.
+fn parse_ls_tree(raw: &[u8]) -> Result<HashMap<String, String>, String> {
+    let mut map = HashMap::new();
+    for record in raw.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let tab = record
+            .iter()
+            .position(|b| *b == b'\t')
+            .ok_or_else(|| "malformed ls-tree record".to_string())?;
+        let meta = std::str::from_utf8(&record[..tab])
+            .map_err(|_| "non-UTF-8 ls-tree metadata".to_string())?;
+        let mut parts = meta.split(' ');
+        let (_mode, kind, oid) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
+        if kind != "blob" || oid.is_empty() {
+            return Err(format!("non-blob entry `{meta}` under evidence root"));
+        }
+        let path = std::str::from_utf8(&record[tab + 1..])
+            .map_err(|_| "non-UTF-8 path in artifact tree".to_string())?
+            .to_string();
+        map.insert(path, oid.to_string());
+    }
+    Ok(map)
+}
+
+/// Run `git` in `cwd` and return stdout as text.
+fn git_text(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    String::from_utf8(out.stdout).map_err(|_| "git output is not UTF-8".to_string())
+}
+
+/// Run `git` in `cwd` and return raw stdout bytes (for `-z` output).
+fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
 }
 
 /// Committed artifact classes outside the registry's "source, configs,
@@ -325,6 +519,156 @@ fn is_artifact_path(path: &str) -> bool {
     }
     path.rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pen"))
+}
+
+/// Extensions that mark producer / config / workflow / test material
+/// rather than captured output (guard#169). A provenance-verified
+/// registration never exempts these: they stay scanned like any other
+/// tracked file, so a source file cannot hide a path leak inside an
+/// evidence root.
+const NON_ARTIFACT_EXTENSIONS: &[&str] = &[
+    // source and script languages
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "cxx",
+    "hh",
+    "hpp",
+    "cs",
+    "java",
+    "kt",
+    "kts",
+    "scala",
+    "sc",
+    "go",
+    "rs",
+    "rb",
+    "php",
+    "pl",
+    "pm",
+    "py",
+    "pyi",
+    "js",
+    "jsx",
+    "ts",
+    "tsx",
+    "mts",
+    "cts",
+    "mjs",
+    "cjs",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ps1",
+    "bat",
+    "cmd",
+    "lua",
+    "r",
+    "sql",
+    "tsql",
+    "plsql",
+    "swift",
+    "m",
+    "mm",
+    "dart",
+    "groovy",
+    "gradle",
+    "hs",
+    "lhs",
+    "ml",
+    "mli",
+    "fs",
+    "fsx",
+    "vb",
+    "vbs",
+    "asm",
+    "s",
+    "sol",
+    "move",
+    "vyper",
+    "proto",
+    "graphql",
+    "gql",
+    "prisma",
+    "vue",
+    "svelte",
+    "astro",
+    "ipynb",
+    "snap",
+    // config / workflow / serialization formats
+    "yml",
+    "yaml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "env",
+    "json5",
+    "jsonc",
+    "hcl",
+    "tf",
+    "tfvars",
+    "lock",
+    "properties",
+    "mk",
+    "cmake",
+    "xml",
+    "xsl",
+    "xslt",
+];
+
+/// Basenames that name configuration or build contracts wherever they
+/// appear under an evidence root.
+const NON_ARTIFACT_BASENAMES: &[&str] = &[
+    "dockerfile",
+    "makefile",
+    "gnumakefile",
+    "justfile",
+    "rakefile",
+    "gemfile",
+    "brewfile",
+    "vagrantfile",
+    "procfile",
+    "cmakelists.txt",
+    "package.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "biome.json",
+    "deno.json",
+    "deno.jsonc",
+    "go.mod",
+    "go.sum",
+    "pipfile",
+    "requirements.txt",
+    "constraints.txt",
+    "codeowners",
+];
+
+/// Whether `path` is captured-output class and therefore eligible for
+/// the evidence-root exemption. Producer material — source, script,
+/// config, workflow, and test files — is never exempt, even when a
+/// provenance-verified manifest registers it (guard#169).
+fn is_exemptable_artifact(path: &str) -> bool {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    let lower = basename.to_ascii_lowercase();
+    // Dot-files are configuration by convention (.gitignore, .env, ...).
+    if lower.starts_with('.') {
+        return false;
+    }
+    if NON_ARTIFACT_BASENAMES.contains(&lower.as_str()) {
+        return false;
+    }
+    if lower.contains(".test.") || lower.contains(".spec.") {
+        return false;
+    }
+    match lower.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() => !NON_ARTIFACT_EXTENSIONS.contains(&ext),
+        // No extension: captured payloads (logs, notes) stay eligible;
+        // extension-less build contracts are covered by the basename list.
+        _ => true,
+    }
 }
 
 /// AG-PORT-001: machine/user-specific absolute paths in tracked content.
@@ -348,7 +692,7 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
     // against the manifest path.
     let mut manifests: Vec<(&EvidenceRoot, EvidenceManifest)> = Vec::new();
     for root in &roots {
-        match load_evidence_manifest(snapshot, cwd, root) {
+        match load_evidence_manifest(snapshot, cwd, root, &roots) {
             Ok(manifest) => manifests.push((root, manifest)),
             Err(message) => violations.push(AgViolation::new(
                 AgRuleId::AgPort001,
@@ -384,6 +728,7 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
         let normalized = normalize_rel_path(&entry.path);
         let registered = manifests.iter().any(|(root, manifest)| {
             normalized.starts_with(&root.prefix)
+                && is_exemptable_artifact(&normalized)
                 && manifest
                     .files
                     .get(&normalized)
@@ -662,8 +1007,10 @@ mod tests {
     #[test]
     fn manifest_requires_matching_root_generator_and_registered_files() {
         let manifest = serde_json::json!({
+            "schema_version": 2,
             "root": "docs/verification/",
-            "generator": "scripts/reports/data/verification-report.mjs",
+            "generator": { "path": "scripts/reports/data/verification-report.mjs", "oid": "def456" },
+            "as_of": "HEAD",
             "files": { "docs/verification/a.json": "abc123" }
         });
         let parsed = parse_manifest_text(
@@ -673,11 +1020,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.files["docs/verification/a.json"], "abc123");
+        assert_eq!(
+            parsed.generator_path,
+            "scripts/reports/data/verification-report.mjs"
+        );
+        assert_eq!(parsed.generator_oid, "def456");
 
         // Wrong root, missing generator, non-object files all fail closed.
         let wrong_root = serde_json::json!({
+            "schema_version": 2,
             "root": "docs/migration/",
-            "generator": "g",
+            "generator": { "path": "g", "oid": "o" },
+            "as_of": "HEAD",
             "files": {}
         });
         assert!(
@@ -689,7 +1043,9 @@ mod tests {
             .is_err()
         );
         let no_generator = serde_json::json!({
+            "schema_version": 2,
             "root": "docs/verification/",
+            "as_of": "HEAD",
             "files": {}
         });
         assert!(
@@ -701,8 +1057,10 @@ mod tests {
             .is_err()
         );
         let outside = serde_json::json!({
+            "schema_version": 2,
             "root": "docs/verification/",
-            "generator": "g",
+            "generator": { "path": "g", "oid": "o" },
+            "as_of": "HEAD",
             "files": { "src/secret.ts": "abc" }
         });
         assert!(
@@ -710,8 +1068,10 @@ mod tests {
                 .is_err()
         );
         let empty_oid = serde_json::json!({
+            "schema_version": 2,
             "root": "docs/verification/",
-            "generator": "g",
+            "generator": { "path": "g", "oid": "o" },
+            "as_of": "HEAD",
             "files": { "docs/verification/a.json": "" }
         });
         assert!(
