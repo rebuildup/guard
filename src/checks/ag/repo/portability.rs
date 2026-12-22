@@ -20,11 +20,16 @@
 //!   example), and prose is not executable environment state.
 //! - **Path shapes**: the three registry shapes with a non-empty user
 //!   segment and the registry's trailing separator. Bare home roots,
-//!   `Users` prose, system directories, or tilde paths do not match. URL
-//!   path segments after `scheme://host` can still false-positive (a web
-//!   route under a home-like segment); that is the accepted residual
-//!   noise, covered by the fixture-string waiver channel rather than by
-//!   heuristic URL parsing.
+//!   `Users` prose, system directories, or tilde paths do not match. A
+//!   match must also start at an absolute-path boundary: a shape embedded
+//!   in a longer repo-relative or nested path (a source tree whose
+//!   directory happens to be named `home`, a home directory nested under
+//!   another root, or a `./`-prefixed relative path) is not an absolute
+//!   path and does not match (guard#150). URL path segments after
+//!   `scheme://host` can still false-positive (a web route under a
+//!   home-like segment); that is the accepted residual noise, covered by
+//!   the fixture-string waiver channel rather than by heuristic URL
+//!   parsing.
 //! - **Masking**: like AG-SEC-002, violations report the path, line, and
 //!   shape kind only — the matched path text is never echoed into the
 //!   report.
@@ -145,6 +150,9 @@ fn path_hits(text: &str) -> Vec<(u32, &'static str)> {
     let mut hits: Vec<(u32, &'static str)> = Vec::new();
     for pattern in PATH_PATTERNS.iter() {
         for m in pattern.re.find_iter(text) {
+            if has_path_prefix(text, m.start()) {
+                continue;
+            }
             let line = text[..m.start()].bytes().filter(|b| *b == b'\n').count() as u32 + 1;
             let key = (line, pattern.kind);
             if !hits.contains(&key) {
@@ -154,6 +162,20 @@ fn path_hits(text: &str) -> Vec<(u32, &'static str)> {
     }
     hits.sort_unstable();
     hits
+}
+
+/// A shape match only counts at an absolute-path boundary: the character
+/// before the match must not continue a repo-relative or nested path.
+/// Without this, a source tree whose directory happens to be named `home`
+/// (or a home directory nested under another root) false-positives even
+/// though the registry targets absolute paths only (guard#150). Unicode
+/// alphanumerics count as path characters so non-ASCII directory names
+/// cannot smuggle a mid-path hit.
+fn has_path_prefix(text: &str, start: usize) -> bool {
+    text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | '-' | '~'))
 }
 
 #[cfg(test)]
@@ -194,6 +216,41 @@ mod tests {
     fn hits_dedupe_per_line_and_kind() {
         let text = format!("{FIX_POSIX_HOME}alice/a {FIX_POSIX_HOME}bob/b\n");
         assert_eq!(path_hits(&text), vec![(1, "POSIX home directory path")]);
+    }
+
+    #[test]
+    fn mid_path_shapes_do_not_match() {
+        // guard#150: a shape embedded in a repo-relative or nested path is
+        // not an absolute path. Fixture literals stay fragmented so this
+        // source contains no contiguous shape (AG-PORT-001 scans guard).
+        let text = format!(
+            concat!(
+                "src{}feed/contract.ts\n",
+                "quoted = \"src{}status/x.ts\"\n",
+                "nested = /usr{}alice/x\n",
+                "relative = .{}bob/y\n",
+                "users_tree = src{}carol/z.rs\n",
+            ),
+            FIX_POSIX_HOME, FIX_POSIX_HOME, FIX_POSIX_HOME, FIX_POSIX_HOME, FIX_MACOS_USERS
+        );
+        assert!(path_hits(&text).is_empty(), "{:?}", path_hits(&text));
+    }
+
+    #[test]
+    fn absolute_paths_after_delimiters_still_match() {
+        let text = format!(
+            "eq={FIX_POSIX_HOME}alice/x\nparen=({FIX_MACOS_USERS}bob/y)\nstart={}alice/z\nwin = {FIX_WINDOWS_PROFILE}carol\\\\docs\n",
+            FIX_POSIX_HOME
+        );
+        assert_eq!(
+            path_hits(&text),
+            vec![
+                (1, "POSIX home directory path"),
+                (2, "macOS Users directory path"),
+                (3, "POSIX home directory path"),
+                (4, "Windows user profile path"),
+            ]
+        );
     }
 
     #[test]
