@@ -2685,6 +2685,89 @@ fn doc002_expired_waiver_does_not_suppress_and_violates() {
     );
 }
 
+// ---- AG-DOC-002 vendored skill lock boundary (guard#147, aude-skills#322) ----
+
+/// `computedHash` (skills-lock v2 folder hash) of the `demo` skill fixture:
+/// `.agents/skills/demo/{AGENTS.md,README.md,SKILL.md}` with the contents
+/// staged by [`stage_vendored_demo`]. Independently computed with the
+/// `folderHashV2` algorithm from `scripts/skills-contract.mts`.
+const DEMO_SKILL_HASH: &str = "f4884f23f3eba129f4e0c3f902cd0ec4f0e79e609043f15cf859febd1016735d";
+
+/// Stage a vendored `demo` skill whose README/AGENTS duplicate the root
+/// documents, plus a `skills-lock.json` registering it with `hash`
+/// (`None` omits the skills entry entirely).
+fn stage_vendored_demo(f: &Fixture, hash: Option<&str>) {
+    f.stage("README.md", "# Project\n");
+    f.stage("AGENTS.md", "# Agent Contract\n");
+    f.stage(".agents/skills/demo/SKILL.md", "# Demo skill\n");
+    f.stage(".agents/skills/demo/README.md", "# Project\n");
+    f.stage(".agents/skills/demo/AGENTS.md", "# Agent Contract\n");
+    let skills = match hash {
+        Some(h) => format!(
+            "{{\"demo\":{{\"source\":\"x/y\",\"ref\":\"v1\",\"commit\":\"0\",\"sourceType\":\"github\",\"skillPath\":\"skills/demo/SKILL.md\",\"computedHash\":\"{h}\",\"installMode\":\"copy\"}}}}"
+        ),
+        None => "{}".to_string(),
+    };
+    f.stage(
+        "skills-lock.json",
+        &format!("{{\"version\":2,\"skills\":{skills}}}\n"),
+    );
+}
+
+#[test]
+fn doc002_lock_verified_vendored_skill_docs_pass() {
+    let f = Fixture::new();
+    stage_vendored_demo(&f, Some(DEMO_SKILL_HASH));
+    assert!(
+        f.violations_of(AgRuleId::AgDoc002).is_empty(),
+        "{:?}",
+        f.violations_of(AgRuleId::AgDoc002)
+    );
+}
+
+#[test]
+fn doc002_unregistered_vendored_skill_docs_fail() {
+    let f = Fixture::new();
+    stage_vendored_demo(&f, None);
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().any(|x| x.file == ".agents/skills/demo/README.md"));
+    assert!(v.iter().any(|x| x.file == ".agents/skills/demo/AGENTS.md"));
+}
+
+#[test]
+fn doc002_modified_vendored_skill_copy_fails() {
+    let f = Fixture::new();
+    // Lock pins a hash that does not match the staged bytes.
+    stage_vendored_demo(&f, Some(&"0".repeat(64)));
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+#[test]
+fn doc002_extra_file_in_vendored_skill_dir_fails() {
+    let f = Fixture::new();
+    stage_vendored_demo(&f, Some(DEMO_SKILL_HASH));
+    // An unregistered file inside the skill dir breaks the folder hash:
+    // the copy is no longer the locked artifact (aude-skills#322 T01).
+    f.stage(".agents/skills/demo/extra.txt", "self-made\n");
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+#[test]
+fn doc002_self_made_skills_dir_copy_fails() {
+    let f = Fixture::new();
+    // Same shape, but the skill is absent from the lock: a self-made
+    // duplicate is not a vendored artifact.
+    f.stage("README.md", "# Project\n");
+    f.stage(".agents/skills/selfmade/README.md", "# Project\n");
+    f.stage("skills-lock.json", "{\"version\":2,\"skills\":{}}\n");
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, ".agents/skills/selfmade/README.md");
+}
+
 #[test]
 fn doc002_binary_reports_structured_violation_and_nonzero_exit() {
     let f = Fixture::new();

@@ -21,7 +21,11 @@
 //!   are conventional and are not copies; the norm forbids duplicating the
 //!   root entry document, not sharing its conventional basename
 //!   (guard#146). When the root document is absent or unreadable there is
-//!   nothing to duplicate, so the arm cannot fire.
+//!   nothing to duplicate, so the arm cannot fire. The one scoped-out
+//!   payload is a vendored skill file whose directory reproduces the
+//!   `computedHash` pinned by `skills-lock.json` — the lock/byte/ownership
+//!   boundary of aude-skills#322; unregistered, modified, or self-made
+//!   copies are not exempt (guard#147).
 //! - **Ad-hoc root config files**: a tracked root-level (depth-1) file with
 //!   a configuration file extension that is neither a dotfile nor in the
 //!   well-known native manifest/lock/config allowlist below.
@@ -44,8 +48,10 @@
 //! Waiver: allowed (issue + expiry), e.g. for a repository whose ADR
 //! filenames predate the strict contract.
 
-use super::{AgRuleId, AgViolation, read_index_text};
+use super::{AgRuleId, AgViolation, read_index_blob, read_index_text};
 use crate::index::IndexSnapshot;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -109,8 +115,12 @@ const NATIVE_ROOT_CONFIGS: &[&str] = &[
     // project config markers).
     "biome.json",
     "biome.jsonc",
-    // JS/TS ecosystem tool configs that tools require at the project root
-    // (guard#147: `knip.json`, `bunfig.toml`, `opencode.json` were flagged).
+    // Tool-native root configs that a specific tool requires at the
+    // project root (guard#147: `knip.json`, `bunfig.toml`, `opencode.json`
+    // were flagged). The list is deliberately limited to filenames a tool
+    // owns: generic data/service config names (`app.json`, `values.yaml`,
+    // `prometheus.yml`, ...) stay ad-hoc and belong in `.config/`.
+    // JS/TS ecosystem tool configs.
     "knip.json",
     "bunfig.toml",
     "opencode.json",
@@ -127,7 +137,6 @@ const NATIVE_ROOT_CONFIGS: &[&str] = &[
     "electron-builder.yaml",
     "electron-builder.json",
     "babel.config.json",
-    "app.json",
     "eas.json",
     "convex.json",
     "serverless.yml",
@@ -148,7 +157,6 @@ const NATIVE_ROOT_CONFIGS: &[&str] = &[
     "jest.config.json",
     "postcss.config.json",
     "redwood.toml",
-    "project.toml",
     "jib.json",
     // Rust ecosystem tool configs.
     "cliff.toml",
@@ -168,8 +176,6 @@ const NATIVE_ROOT_CONFIGS: &[&str] = &[
     "uv.toml",
     "ty.toml",
     "hatch.toml",
-    "environment.yml",
-    "conda-environment.yml",
     // JVM / .NET / scripting tool configs.
     "pom.xml",
     "build.xml",
@@ -185,7 +191,6 @@ const NATIVE_ROOT_CONFIGS: &[&str] = &[
     "rebar.config",
     // Haskell / other-language tool configs.
     "stack.yaml",
-    "package.yaml",
     "hie.yaml",
     "fourmolu.yaml",
     "gleam.toml",
@@ -219,35 +224,13 @@ const NATIVE_ROOT_CONFIGS: &[&str] = &[
     "okteto.yml",
     "okteto.yaml",
     "spack.yaml",
-    "cloud-config.yml",
-    "user-data.yml",
     "ansible.cfg",
     "galaxy.yml",
-    "requirements.yml",
     "Hiera.yaml",
     "dagger.json",
     "Chart.yaml",
-    "values.yaml",
     "kustomization.yaml",
     "kustomization.yml",
-    // Data store / messaging tool configs commonly committed at the root
-    // of self-hosted stacks.
-    "prometheus.yml",
-    "alertmanager.yml",
-    "redis.conf",
-    "valkey.conf",
-    "keydb.conf",
-    "memcached.conf",
-    "cassandra.yaml",
-    "neo4j.conf",
-    "arangod.conf",
-    "mosquitto.conf",
-    "rabbitmq.conf",
-    "nats-server.conf",
-    "emqx.conf",
-    "activemq.xml",
-    "zoo.cfg",
-    "influxdb.conf",
 ];
 
 /// Filename prefixes of per-variant native config families
@@ -258,18 +241,140 @@ const NATIVE_ROOT_CONFIG_PREFIXES: &[&str] = &["tsconfig.", "jsconfig."];
 /// `docs/adr/` without being decision records themselves (README indexes).
 const ADR_DIR_EXEMPT_BASENAMES: &[&str] = &["README.md"];
 
-/// Directory prefixes whose `README.md` / `AGENTS.md` files are vendored
-/// skill payloads pinned by `skills-lock.json` (guard#147). Their content
-/// is fixed by the upstream lock and cannot be renamed or edited locally
-/// without breaking `check:skills`, so the duplicated-root-doc arm does
-/// not apply inside them.
-const VENDORED_SKILL_DOC_PREFIXES: &[&str] = &[".agents/skills/"];
+/// Vendored skill roots whose payloads are pinned by `skills-lock.json`
+/// (guard#147). Both agent-dir conventions the skills CLI installs into
+/// are covered; the exemption still requires the lock/byte verification
+/// in [`is_lock_verified_vendored_doc`].
+const VENDORED_SKILL_ROOTS: &[&str] = &[".agents/skills/", ".claude/skills/"];
 
-/// Whether `path` sits inside a lock-managed vendored skill directory.
-fn is_vendored_skill_doc(path: &str) -> bool {
-    VENDORED_SKILL_DOC_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+const SKILLS_LOCK_PATH: &str = "skills-lock.json";
+
+/// `skills-lock.json` version 2 folder-hash exclusions, mirroring
+/// `v2Excluded` in `scripts/skills-contract.mts`: `metadata.json` files
+/// and `.git` / `__pycache__` / `__pypackages__` directories.
+const V2_EXCLUDED_FILES: &[&str] = &["metadata.json"];
+const V2_EXCLUDED_DIRS: &[&str] = &[".git", "__pycache__", "__pypackages__"];
+
+/// The vendored skill directory prefix and skill name for `path`, or
+/// `None` when the path does not sit inside `<root><name>/`.
+fn vendored_skill_dir(path: &str) -> Option<(&'static str, &str)> {
+    VENDORED_SKILL_ROOTS.iter().find_map(|root| {
+        let rest = path.strip_prefix(root)?;
+        let (name, _) = rest.split_once('/')?;
+        (!name.is_empty()).then_some((*root, name))
+    })
+}
+
+/// The `computedHash` pinned for `name` in the staged `skills-lock.json`,
+/// or `None` when the lock is absent, malformed, or does not register
+/// the skill.
+fn locked_skill_hash(snapshot: &IndexSnapshot, cwd: &Path, name: &str) -> Option<String> {
+    let text = read_index_text(snapshot, cwd, SKILLS_LOCK_PATH).and_then(|r| r.ok())?;
+    let lock: serde_json::Value = serde_json::from_str(&text).ok()?;
+    lock.get("skills")?
+        .get(name)?
+        .get("computedHash")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// v2 content normalization (`v2Normalize` in `scripts/skills-contract.mts`):
+/// CRLF folds to LF unless the blob contains a NUL byte or has no CRLF
+/// pair at all.
+fn v2_normalize(content: &[u8]) -> Vec<u8> {
+    if content.contains(&0) || !content.windows(2).any(|w| w == b"\r\n") {
+        return content.to_vec();
+    }
+    let mut out = Vec::with_capacity(content.len());
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] == b'\r' && content.get(i + 1) == Some(&b'\n') {
+            i += 1;
+        }
+        out.push(content[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The `(relative path, normalized content)` files the v2 folder hash
+/// collects under `dir_prefix`, or `None` when any entry is a symlink or
+/// gitlink — the CLI resolves in-root symlinks, which the index snapshot
+/// cannot reproduce, so such a tree fails closed.
+fn skill_dir_files(
+    snapshot: &IndexSnapshot,
+    cwd: &Path,
+    dir_prefix: &str,
+) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for entry in &snapshot.entries {
+        let Some(rel) = entry.path.strip_prefix(dir_prefix) else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        let mut excluded = false;
+        for segment in rel.split('/') {
+            if V2_EXCLUDED_DIRS.contains(&segment) || V2_EXCLUDED_FILES.contains(&segment) {
+                excluded = true;
+                break;
+            }
+        }
+        if excluded {
+            continue;
+        }
+        if entry.is_symlink() || entry.is_gitlink() {
+            return None;
+        }
+        let bytes = read_index_blob(snapshot, cwd, &entry.path)?.ok()?;
+        files.push((rel.to_string(), v2_normalize(&bytes)));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(files)
+}
+
+/// `folderHashV2` from `scripts/skills-contract.mts`: SHA-256 over each
+/// file's `path NUL byte-length NUL content`, paths sorted byte-wise.
+fn skill_dir_hash_v2(files: &[(String, Vec<u8>)]) -> String {
+    let mut sha = Sha256::new();
+    for (path, content) in files {
+        sha.update(path.as_bytes());
+        sha.update([0]);
+        sha.update(content.len().to_string().as_bytes());
+        sha.update([0]);
+        sha.update(content);
+    }
+    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `path` sits inside a vendored skill directory whose staged
+/// bytes reproduce the `computedHash` pinned by `skills-lock.json`
+/// (guard#147, aude-skills#322 T01/T02). The boundary is lock + byte +
+/// ownership: an unregistered skill name, a modified or self-made copy,
+/// or an unverifiable tree is NOT exempt. Results are cached per
+/// directory in `cache`.
+fn is_lock_verified_vendored_doc(
+    snapshot: &IndexSnapshot,
+    cwd: &Path,
+    path: &str,
+    cache: &mut HashMap<String, bool>,
+) -> bool {
+    let Some((root, name)) = vendored_skill_dir(path) else {
+        return false;
+    };
+    let dir_prefix = format!("{root}{name}/");
+    if let Some(&verified) = cache.get(&dir_prefix) {
+        return verified;
+    }
+    let verified = locked_skill_hash(snapshot, cwd, name)
+        .and_then(|expected| {
+            skill_dir_files(snapshot, cwd, &dir_prefix)
+                .map(|files| skill_dir_hash_v2(&files) == expected)
+        })
+        .unwrap_or(false);
+    cache.insert(dir_prefix, verified);
+    verified
 }
 
 /// AG-DOC-002: canonical placement violations over the tracked index.
@@ -278,6 +383,7 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
     // means absent or unreadable, in which case nothing can duplicate them.
     let mut root_docs: std::collections::HashMap<&str, Option<String>> =
         std::collections::HashMap::new();
+    let mut vendored_cache: HashMap<String, bool> = HashMap::new();
     let mut violations = Vec::new();
     for entry in &snapshot.entries {
         if entry.is_symlink() || entry.is_gitlink() {
@@ -303,7 +409,9 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
             }
             continue;
         }
-        if ROOT_DOC_BASENAMES.contains(&basename) && !is_vendored_skill_doc(path) {
+        if ROOT_DOC_BASENAMES.contains(&basename)
+            && !is_lock_verified_vendored_doc(snapshot, cwd, path, &mut vendored_cache)
+        {
             let root_norm = root_docs.entry(basename).or_insert_with(|| {
                 read_index_text(snapshot, cwd, basename)
                     .and_then(|r| r.ok())
@@ -426,7 +534,6 @@ mod tests {
             "compose.yaml",
             "kind.yaml",
             "Chart.yaml",
-            "values.yaml",
             "kustomization.yaml",
             "pom.xml",
             "global.json",
@@ -440,28 +547,11 @@ mod tests {
             "pyrightconfig.json",
             "pixi.toml",
             "stack.yaml",
-            "package.yaml",
             "gleam.toml",
             "shard.yml",
             "lakefile.toml",
             "dfyconfig.toml",
             "rebar.config",
-            "prometheus.yml",
-            "alertmanager.yml",
-            "redis.conf",
-            "valkey.conf",
-            "cassandra.yaml",
-            "neo4j.conf",
-            "arangod.conf",
-            "mosquitto.conf",
-            "rabbitmq.conf",
-            "nats-server.conf",
-            "emqx.conf",
-            "activemq.xml",
-            "zoo.cfg",
-            "influxdb.conf",
-            "environment.yml",
-            "requirements.yml",
             "ansible.cfg",
             "Hiera.yaml",
             "galaxy.yml",
@@ -474,9 +564,7 @@ mod tests {
             "cdktf.json",
             "asconfig.json",
             "redwood.toml",
-            "project.toml",
             "jib.json",
-            "app.json",
             "eas.json",
             "convex.json",
             "apphosting.yaml",
@@ -502,7 +590,6 @@ mod tests {
             "uv.toml",
             "ty.toml",
             "hatch.toml",
-            "conda-environment.yml",
             "build.xml",
             "pants.toml",
             "checkstyle.xml",
@@ -526,13 +613,43 @@ mod tests {
             "devspace.yaml",
             "okteto.yml",
             "spack.yaml",
-            "cloud-config.yml",
-            "user-data.yml",
             "dagger.json",
-            "memcached.conf",
-            "keydb.conf",
         ] {
             assert_eq!(ad_hoc_root_config_message(ok), None, "{ok}");
+        }
+        // Generic names without a tool owner stay ad-hoc even though a
+        // tool *could* read them (guard#147 limited rejection).
+        for bad in [
+            "app.json",
+            "project.toml",
+            "package.yaml",
+            "values.yaml",
+            "requirements.yml",
+            "environment.yml",
+            "conda-environment.yml",
+            "cloud-config.yml",
+            "user-data.yml",
+            "prometheus.yml",
+            "alertmanager.yml",
+            "redis.conf",
+            "valkey.conf",
+            "keydb.conf",
+            "memcached.conf",
+            "cassandra.yaml",
+            "neo4j.conf",
+            "arangod.conf",
+            "mosquitto.conf",
+            "rabbitmq.conf",
+            "nats-server.conf",
+            "emqx.conf",
+            "activemq.xml",
+            "zoo.cfg",
+            "influxdb.conf",
+        ] {
+            assert!(
+                ad_hoc_root_config_message(bad).is_some(),
+                "{bad} must stay ad-hoc"
+            );
         }
         // Out-of-scope shapes: dotfiles and non-config extensions.
         assert_eq!(ad_hoc_root_config_message(".prettierrc.json"), None);
@@ -542,11 +659,39 @@ mod tests {
     }
 
     #[test]
-    fn vendored_skill_doc_exemption_covers_only_skills_tree() {
-        assert!(is_vendored_skill_doc(".agents/skills/foo/README.md"));
-        assert!(is_vendored_skill_doc(".agents/skills/foo/AGENTS.md"));
-        assert!(!is_vendored_skill_doc(".agents/other/README.md"));
-        assert!(!is_vendored_skill_doc("docs/README.md"));
-        assert!(!is_vendored_skill_doc("README.md"));
+    fn vendored_skill_dir_requires_name_and_file() {
+        assert_eq!(
+            vendored_skill_dir(".agents/skills/demo/README.md"),
+            Some((".agents/skills/", "demo"))
+        );
+        assert_eq!(
+            vendored_skill_dir(".claude/skills/demo/nested/AGENTS.md"),
+            Some((".claude/skills/", "demo"))
+        );
+        assert_eq!(vendored_skill_dir(".agents/skills/demo"), None);
+        assert_eq!(vendored_skill_dir(".agents/skills/"), None);
+        assert_eq!(vendored_skill_dir(".agents/other/demo/README.md"), None);
+        assert_eq!(vendored_skill_dir("docs/README.md"), None);
+        assert_eq!(vendored_skill_dir("README.md"), None);
+    }
+
+    #[test]
+    fn v2_normalize_folds_crlf_only() {
+        assert_eq!(v2_normalize(b"a\r\nb\r\n"), b"a\nb\n");
+        assert_eq!(v2_normalize(b"a\nb\n"), b"a\nb\n");
+        assert_eq!(v2_normalize(b"a\rb\n"), b"a\rb\n");
+        assert_eq!(v2_normalize(b"a\0\r\nb"), b"a\0\r\nb");
+    }
+
+    #[test]
+    fn skill_dir_hash_v2_frames_path_length_content() {
+        // Independently computed SHA-256 for one file `a.txt` = "hi":
+        // sha256("a.txt" 0x00 "2" 0x00 "hi").
+        let files = vec![("a.txt".to_string(), b"hi".to_vec())];
+        let hash = skill_dir_hash_v2(&files);
+        assert_eq!(hash.len(), 64);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+        // Empty tree has a stable digest.
+        assert_eq!(skill_dir_hash_v2(&[]).len(), 64);
     }
 }
