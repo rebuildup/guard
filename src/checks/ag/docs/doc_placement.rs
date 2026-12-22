@@ -4,15 +4,16 @@
 //! Norm: "必要性が成立したものだけを正規位置へ置く。…別位置への複製は禁止。"
 //! Artifacts go only to their canonical position; duplication at another
 //! position is forbidden. Long-term design decisions are canonically
-//! `docs/adr/ADR-<number>.md`, the entry / contribution / license / agent
-//! dispatcher documents live only at the repository root, and operational
-//! config without a native owner belongs in `.config/<capability>.json`.
+//! `docs/adr/ADR-<number>[-<slug>].md`, the entry / contribution /
+//! license / agent dispatcher documents live only at the repository
+//! root, and operational config without a native owner belongs in
+//! `.config/<capability>.json`.
 //! `guard-rules.md` registry §8 narrows this to three fail conditions:
 //!
 //! - **ADR naming**: a tracked file under `docs/adr/` whose basename does
-//!   not match `ADR-<number>.md` exactly (case-sensitive, ASCII digits, no
-//!   slug suffix — the aude-skills canonical form, cf. its
-//!   `docs/adr/ADR-0011.md`). `README.md` index files are exempt: an index
+//!   not match `ADR-<number>[-<slug>].md` exactly (case-sensitive, ASCII
+//!   digits; the optional slug is lowercase ASCII kebab-case per
+//!   aude-skills#358). `README.md` index files are exempt: an index
 //!   is not a decision record (guard#146).
 //! - **Duplicated root docs**: a tracked `README.md` or `AGENTS.md` at any
 //!   non-root path whose normalized content equals the root document of
@@ -49,9 +50,14 @@ use crate::index::IndexSnapshot;
 use std::path::Path;
 use std::sync::LazyLock;
 
-/// Canonical ADR filename: `ADR-` + ASCII digits + `.md`, nothing else.
-static ADR_NAME: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"^ADR-[0-9]+\.md$").expect("ADR name pattern compiles"));
+/// Canonical ADR filename: `ADR-` + ASCII digits + optional kebab-case
+/// slug + `.md` (aude-skills#358). The slug is one or more
+/// `[a-z0-9]+` segments joined by single hyphens: no empty segments, no
+/// repeated hyphens, no uppercase, no underscores, no extra extensions.
+static ADR_NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^ADR-[0-9]+(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.md$")
+        .expect("ADR name pattern compiles")
+});
 
 /// Root docs whose duplication at another tracked location is forbidden.
 const ROOT_DOC_BASENAMES: &[&str] = &["README.md", "AGENTS.md"];
@@ -115,7 +121,7 @@ const NATIVE_ROOT_CONFIGS: &[&str] = &[
 /// (`tsconfig.node.json`, `jsconfig.app.json`, ...).
 const NATIVE_ROOT_CONFIG_PREFIXES: &[&str] = &["tsconfig.", "jsconfig."];
 
-/// Basenames that may sit next to `ADR-<number>.md` records inside
+/// Basenames that may sit next to `ADR-<number>[-<slug>].md` records inside
 /// `docs/adr/` without being decision records themselves (README indexes).
 const ADR_DIR_EXEMPT_BASENAMES: &[&str] = &["README.md"];
 
@@ -144,7 +150,7 @@ pub fn check(snapshot: &IndexSnapshot, cwd: &Path) -> Vec<AgViolation> {
                     AgRuleId::AgDoc002,
                     path,
                     format!(
-                        "long-term design decision records are canonically `docs/adr/ADR-<number>.md`; `{basename}` does not follow the ADR filename contract"
+                        "long-term design decision records are canonically `docs/adr/ADR-<number>[-<slug>].md`; `{basename}` does not follow the ADR filename contract"
                     ),
                 ));
             }
@@ -226,11 +232,18 @@ mod tests {
     fn adr_name_requires_exact_shape() {
         assert!(ADR_NAME.is_match("ADR-0001.md"));
         assert!(ADR_NAME.is_match("ADR-11.md"));
-        assert!(!ADR_NAME.is_match("ADR-0001-slug.md"));
+        // Optional kebab-case slug (aude-skills#358).
+        assert!(ADR_NAME.is_match("ADR-0001-slug.md"));
+        assert!(ADR_NAME.is_match("ADR-0001-enforcement-scope.md"));
+        assert!(ADR_NAME.is_match("ADR-12-v2.md"));
+        assert!(!ADR_NAME.is_match("ADR-0001-.md"));
+        assert!(!ADR_NAME.is_match("ADR-0001--slug.md"));
+        assert!(!ADR_NAME.is_match("ADR-0001-Slug.md"));
+        assert!(!ADR_NAME.is_match("ADR-0001-slug_.md"));
+        assert!(!ADR_NAME.is_match("ADR-0001-slug.md.bak"));
         assert!(!ADR_NAME.is_match("adr-0001.md"));
         assert!(!ADR_NAME.is_match("ADR-.md"));
         assert!(!ADR_NAME.is_match("ADR-12a.md"));
-        assert!(!ADR_NAME.is_match("ADR-0001.md.bak"));
         assert!(!ADR_NAME.is_match("notes.md"));
     }
 

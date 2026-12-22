@@ -276,7 +276,8 @@ impl AgRuleId {
                  asking the user"
             }
             Self::AgDoc002 => {
-                "rename the ADR into `docs/adr/` with the `ADR-<number>.md` filename shape, or \
+                "rename the ADR into `docs/adr/` with the `ADR-<number>[-<slug>].md` filename \
+                 shape, or \
                  move the duplicated root doc / ad-hoc root config into its canonical \
                  location, then re-run `guard check`"
             }

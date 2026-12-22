@@ -2569,7 +2569,7 @@ const EXPIRED_WAIVER_DOC002: &str = "  - rule_id: \"AG-DOC-002\"\n    reason: AD
 fn doc002_malformed_adr_filename_fails() {
     let f = Fixture::new();
     f.stage("docs/adr/notes.md", "# notes\n");
-    f.stage("docs/adr/ADR-0009-design.md", "# ADR-0009\n");
+    f.stage("docs/adr/ADR-0009--design.md", "# ADR-0009\n");
     f.stage("docs/adr/adr-0010.md", "# ADR-0010\n");
     let v = f.violations_of(AgRuleId::AgDoc002);
     assert_eq!(v.len(), 3, "{v:?}");
@@ -2578,7 +2578,7 @@ fn doc002_malformed_adr_filename_fails() {
         assert!(violation.required());
     }
     assert!(v.iter().any(|x| x.file == "docs/adr/notes.md"));
-    assert!(v.iter().any(|x| x.file == "docs/adr/ADR-0009-design.md"));
+    assert!(v.iter().any(|x| x.file == "docs/adr/ADR-0009--design.md"));
     assert!(v.iter().any(|x| x.file == "docs/adr/adr-0010.md"));
 }
 
@@ -2587,8 +2587,37 @@ fn doc002_canonical_adr_filename_and_shape_passes() {
     let f = Fixture::new();
     f.stage("docs/adr/ADR-0009.md", "# ADR-0009\n");
     f.stage("docs/adr/ADR-0010.md", "# ADR-0010\n");
+    // Optional kebab-case slug (guard#167, aude-skills#358).
+    f.stage("docs/adr/ADR-0011-enforcement-scope.md", "# ADR-0011\n");
+    f.stage("docs/adr/ADR-0012-v2.md", "# ADR-0012\n");
     f.stage("docs/architecture.md", "# Architecture\n");
     assert!(f.violations_of(AgRuleId::AgDoc002).is_empty());
+}
+
+#[test]
+fn doc002_invalid_slug_shapes_fail() {
+    let f = Fixture::new();
+    for name in [
+        "ADR-0009-.md",
+        "ADR-0009--design.md",
+        "ADR-0009-Design.md",
+        "ADR-0009-design_.md",
+        "ADR-0009-design.md.bak",
+    ] {
+        f.stage(&format!("docs/adr/{name}"), "# ADR\n");
+    }
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 5, "{v:?}");
+    for name in [
+        "ADR-0009-.md",
+        "ADR-0009--design.md",
+        "ADR-0009-Design.md",
+        "ADR-0009-design_.md",
+        "ADR-0009-design.md.bak",
+    ] {
+        let path = format!("docs/adr/{name}");
+        assert!(v.iter().any(|x| x.file == path), "{path} in {v:?}");
+    }
 }
 
 #[test]
