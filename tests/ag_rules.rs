@@ -153,6 +153,21 @@ impl Fixture {
             .collect()
     }
 
+    /// Staged blob id for `path` in the index (`git ls-files --stage`).
+    fn staged_oid(&self, path: &str) -> String {
+        let out = Command::new("git")
+            .args(["ls-files", "--stage", "--", path])
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let line = String::from_utf8_lossy(&out.stdout);
+        line.split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("no staged oid for {path}: {line}"))
+            .to_string()
+    }
+
     /// Commit everything staged so far (for `base..HEAD` diff fixtures).
     /// `--allow-empty` so a bare "base" commit works in fixtures that only
     /// stage files later.
@@ -1927,6 +1942,21 @@ fn sot001_broken_relative_link_fails() {
 }
 
 #[test]
+fn sot001_vendored_markdown_links_are_out_of_scope() {
+    // guard#146: vendored upstream docs are immutable; their own broken
+    // relative links are upstream's problem, not this repository's.
+    let f = Fixture::new();
+    f.stage(
+        "vendor/cpui/README.md",
+        "See [crates](crates/cpui-icons) and [log](CHANGELOG.md) and [up](../missing.md).\n",
+    );
+    f.stage("docs/guide.md", "See [missing](missing.md).\n");
+    let v = f.violations_of(AgRuleId::AgSot001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, "docs/guide.md");
+}
+
+#[test]
 fn sot001_broken_anchor_in_same_file_fails() {
     let f = Fixture::new();
     f.stage("docs/guide.md", "# Guide\n\nSee [setup](#setup).\n");
@@ -2539,7 +2569,7 @@ const EXPIRED_WAIVER_DOC002: &str = "  - rule_id: \"AG-DOC-002\"\n    reason: AD
 fn doc002_malformed_adr_filename_fails() {
     let f = Fixture::new();
     f.stage("docs/adr/notes.md", "# notes\n");
-    f.stage("docs/adr/ADR-0009-design.md", "# ADR-0009\n");
+    f.stage("docs/adr/ADR-0009--design.md", "# ADR-0009\n");
     f.stage("docs/adr/adr-0010.md", "# ADR-0010\n");
     let v = f.violations_of(AgRuleId::AgDoc002);
     assert_eq!(v.len(), 3, "{v:?}");
@@ -2548,7 +2578,7 @@ fn doc002_malformed_adr_filename_fails() {
         assert!(violation.required());
     }
     assert!(v.iter().any(|x| x.file == "docs/adr/notes.md"));
-    assert!(v.iter().any(|x| x.file == "docs/adr/ADR-0009-design.md"));
+    assert!(v.iter().any(|x| x.file == "docs/adr/ADR-0009--design.md"));
     assert!(v.iter().any(|x| x.file == "docs/adr/adr-0010.md"));
 }
 
@@ -2557,8 +2587,37 @@ fn doc002_canonical_adr_filename_and_shape_passes() {
     let f = Fixture::new();
     f.stage("docs/adr/ADR-0009.md", "# ADR-0009\n");
     f.stage("docs/adr/ADR-0010.md", "# ADR-0010\n");
+    // Optional kebab-case slug (guard#167, aude-skills#358).
+    f.stage("docs/adr/ADR-0011-enforcement-scope.md", "# ADR-0011\n");
+    f.stage("docs/adr/ADR-0012-v2.md", "# ADR-0012\n");
     f.stage("docs/architecture.md", "# Architecture\n");
     assert!(f.violations_of(AgRuleId::AgDoc002).is_empty());
+}
+
+#[test]
+fn doc002_invalid_slug_shapes_fail() {
+    let f = Fixture::new();
+    for name in [
+        "ADR-0009-.md",
+        "ADR-0009--design.md",
+        "ADR-0009-Design.md",
+        "ADR-0009-design_.md",
+        "ADR-0009-design.md.bak",
+    ] {
+        f.stage(&format!("docs/adr/{name}"), "# ADR\n");
+    }
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 5, "{v:?}");
+    for name in [
+        "ADR-0009-.md",
+        "ADR-0009--design.md",
+        "ADR-0009-Design.md",
+        "ADR-0009-design_.md",
+        "ADR-0009-design.md.bak",
+    ] {
+        let path = format!("docs/adr/{name}");
+        assert!(v.iter().any(|x| x.file == path), "{path} in {v:?}");
+    }
 }
 
 #[test]
@@ -2566,12 +2625,45 @@ fn doc002_duplicated_root_docs_fail() {
     let f = Fixture::new();
     f.stage("README.md", "# Project\n");
     f.stage("docs/README.md", "# Project\n");
+    f.stage("AGENTS.md", "# Agent Contract\n");
     f.stage("packages/app/AGENTS.md", "# Agent Contract\n");
     let v = f.violations_of(AgRuleId::AgDoc002);
     assert_eq!(v.len(), 2, "{v:?}");
     assert!(v.iter().all(|x| x.severity == ag::Severity::Error));
     assert!(v.iter().any(|x| x.file == "docs/README.md"));
     assert!(v.iter().any(|x| x.file == "packages/app/AGENTS.md"));
+}
+
+#[test]
+fn doc002_distinct_directory_readmes_pass() {
+    // guard#146: the registry bans *copies* of the root entry documents;
+    // directory READMEs with their own content are conventional.
+    let f = Fixture::new();
+    f.stage("README.md", "# Project\n\nRoot entry doc.\n");
+    f.stage("AGENTS.md", "# Agent Contract\n");
+    f.stage("docs/adr/README.md", "# ADR index\n\n- ADR-0001: first\n");
+    f.stage(
+        "docs/README.md",
+        "# Docs\n\nDocumentation index, not the root README.\n",
+    );
+    f.stage("packages/app/README.md", "# app package\n");
+    f.stage("packages/app/AGENTS.md", "# package-local agent notes\n");
+    // Formatting-only drift still counts as a duplicate.
+    f.stage(
+        "vendor-copy/README.md",
+        "# Project\r\n\r\nRoot entry doc.  \n",
+    );
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, "vendor-copy/README.md");
+}
+
+#[test]
+fn doc002_missing_root_doc_cannot_be_duplicated() {
+    let f = Fixture::new();
+    f.stage("docs/README.md", "# Docs\n");
+    f.stage("packages/app/AGENTS.md", "# Agent Contract\n");
+    assert!(f.violations_of(AgRuleId::AgDoc002).is_empty());
 }
 
 #[test]
@@ -2635,6 +2727,89 @@ fn doc002_expired_waiver_does_not_suppress_and_violates() {
             .iter()
             .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
     );
+}
+
+// ---- AG-DOC-002 vendored skill lock boundary (guard#147, aude-skills#322) ----
+
+/// `computedHash` (skills-lock v2 folder hash) of the `demo` skill fixture:
+/// `.agents/skills/demo/{AGENTS.md,README.md,SKILL.md}` with the contents
+/// staged by [`stage_vendored_demo`]. Independently computed with the
+/// `folderHashV2` algorithm from `scripts/skills-contract.mts`.
+const DEMO_SKILL_HASH: &str = "f4884f23f3eba129f4e0c3f902cd0ec4f0e79e609043f15cf859febd1016735d";
+
+/// Stage a vendored `demo` skill whose README/AGENTS duplicate the root
+/// documents, plus a `skills-lock.json` registering it with `hash`
+/// (`None` omits the skills entry entirely).
+fn stage_vendored_demo(f: &Fixture, hash: Option<&str>) {
+    f.stage("README.md", "# Project\n");
+    f.stage("AGENTS.md", "# Agent Contract\n");
+    f.stage(".agents/skills/demo/SKILL.md", "# Demo skill\n");
+    f.stage(".agents/skills/demo/README.md", "# Project\n");
+    f.stage(".agents/skills/demo/AGENTS.md", "# Agent Contract\n");
+    let skills = match hash {
+        Some(h) => format!(
+            "{{\"demo\":{{\"source\":\"x/y\",\"ref\":\"v1\",\"commit\":\"0\",\"sourceType\":\"github\",\"skillPath\":\"skills/demo/SKILL.md\",\"computedHash\":\"{h}\",\"installMode\":\"copy\"}}}}"
+        ),
+        None => "{}".to_string(),
+    };
+    f.stage(
+        "skills-lock.json",
+        &format!("{{\"version\":2,\"skills\":{skills}}}\n"),
+    );
+}
+
+#[test]
+fn doc002_lock_verified_vendored_skill_docs_pass() {
+    let f = Fixture::new();
+    stage_vendored_demo(&f, Some(DEMO_SKILL_HASH));
+    assert!(
+        f.violations_of(AgRuleId::AgDoc002).is_empty(),
+        "{:?}",
+        f.violations_of(AgRuleId::AgDoc002)
+    );
+}
+
+#[test]
+fn doc002_unregistered_vendored_skill_docs_fail() {
+    let f = Fixture::new();
+    stage_vendored_demo(&f, None);
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().any(|x| x.file == ".agents/skills/demo/README.md"));
+    assert!(v.iter().any(|x| x.file == ".agents/skills/demo/AGENTS.md"));
+}
+
+#[test]
+fn doc002_modified_vendored_skill_copy_fails() {
+    let f = Fixture::new();
+    // Lock pins a hash that does not match the staged bytes.
+    stage_vendored_demo(&f, Some(&"0".repeat(64)));
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+#[test]
+fn doc002_extra_file_in_vendored_skill_dir_fails() {
+    let f = Fixture::new();
+    stage_vendored_demo(&f, Some(DEMO_SKILL_HASH));
+    // An unregistered file inside the skill dir breaks the folder hash:
+    // the copy is no longer the locked artifact (aude-skills#322 T01).
+    f.stage(".agents/skills/demo/extra.txt", "self-made\n");
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 2, "{v:?}");
+}
+
+#[test]
+fn doc002_self_made_skills_dir_copy_fails() {
+    let f = Fixture::new();
+    // Same shape, but the skill is absent from the lock: a self-made
+    // duplicate is not a vendored artifact.
+    f.stage("README.md", "# Project\n");
+    f.stage(".agents/skills/selfmade/README.md", "# Project\n");
+    f.stage("skills-lock.json", "{\"version\":2,\"skills\":{}}\n");
+    let v = f.violations_of(AgRuleId::AgDoc002);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, ".agents/skills/selfmade/README.md");
 }
 
 #[test]
@@ -2871,6 +3046,31 @@ fn port001_markdown_documentation_is_out_of_scope() {
 }
 
 #[test]
+fn port001_committed_artifact_classes_are_out_of_scope() {
+    // guard#146: captured evidence, vendored trees, and Pen design
+    // documents legitimately embed the capturing machine's paths; the
+    // registry targets source / configs / workflows / tests.
+    let f = Fixture::new();
+    for path in [
+        "vendor/cpui/src/lib.rs",
+        "docs/design/evidence/review/run.log",
+        "harness/story/evidence/web/ui/state.json",
+        "docs/design/mockups/hoxay-shell.pen",
+    ] {
+        f.stage(path, &format!("captured = {FIX_HOME_PATH}\n"));
+    }
+    assert!(
+        f.violations_of(AgRuleId::AgPort001).is_empty(),
+        "artifact classes must not flag"
+    );
+    // Real source leaks still flag next to the exempt artifacts.
+    f.stage("src/config.rs", &format!("root = {FIX_HOME_PATH}\n"));
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0].file, "src/config.rs");
+}
+
+#[test]
 fn port001_valid_waiver_suppresses() {
     let f = Fixture::new();
     f.stage("src/config.rs", &format!("root = {FIX_HOME_PATH}\n"));
@@ -2939,6 +3139,371 @@ fn port001_binary_reports_structured_violation_and_nonzero_exit() {
                 .contains("onboarding")),
         "{parsed}"
     );
+}
+
+// ---- AG-PORT-001 evidence roots (guard#160/#169, aude-skills#322) ----
+//
+// A declared root is not a bare prefix and not a self-declared hash
+// list: `prefix` must be a directory boundary outside the execution
+// surface, and the `.config/` manifest must prove provenance — `as_of`
+// names the capture commit, `files` must equal that commit's tree under
+// the prefix, and `generator` pins a tracked producer contract. Only
+// captured-output-class files whose index oid matches are exempt;
+// source/config/workflow/test material stays scanned, and content that
+// was never committed cannot be registered at all.
+
+const EVIDENCE_PREFIX: &str = "docs/verification/";
+const EVIDENCE_MANIFEST: &str = ".config/evidence-manifests/verification.json";
+const EVIDENCE_GENERATOR: &str = "scripts/check/repo/evidence-manifest.mjs";
+
+/// `git ls-tree -r <sha> -- <prefix>` as a path → blob oid map (the same
+/// shape the guard-side provenance check verifies).
+fn tree_files(f: &Fixture, sha: &str, prefix: &str) -> serde_json::Map<String, serde_json::Value> {
+    let out = Command::new("git")
+        .args(["ls-tree", "-r", sha, "--", prefix])
+        .current_dir(&f.root)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let mut map = serde_json::Map::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let (meta, path) = line.split_once('\t').unwrap();
+        let oid = meta.split_whitespace().nth(2).unwrap();
+        map.insert(path.to_string(), serde_json::json!(oid));
+    }
+    map
+}
+
+/// Stage the producer contract file and return its index blob id.
+fn stage_generator(f: &Fixture) -> String {
+    f.stage(EVIDENCE_GENERATOR, "// evidence manifest generator\n");
+    f.staged_oid(EVIDENCE_GENERATOR)
+}
+
+/// Stage `.config/evidence-roots.json` declaring `prefix`.
+fn stage_evidence_config(f: &Fixture, prefix: &str) {
+    f.stage(
+        ".config/evidence-roots.json",
+        &serde_json::json!({
+            "roots": [{
+                "prefix": prefix,
+                "reason": "immutable issue-closure evidence",
+                "manifest": EVIDENCE_MANIFEST,
+            }]
+        })
+        .to_string(),
+    );
+}
+
+/// Stage a schema-v2 manifest whose `files` equal the `as_of` tree under
+/// the prefix and whose `generator` pins `generator_oid`.
+fn stage_evidence_root(f: &Fixture, as_of: &str, generator_oid: &str) {
+    stage_evidence_manifest(
+        f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": generator_oid},
+            "as_of": as_of,
+            "files": tree_files(f, as_of, EVIDENCE_PREFIX),
+        }),
+    );
+    stage_evidence_config(f, EVIDENCE_PREFIX);
+}
+
+/// Stage a caller-supplied manifest JSON verbatim.
+fn stage_evidence_manifest(f: &Fixture, manifest: &serde_json::Value) {
+    f.stage(EVIDENCE_MANIFEST, &manifest.to_string());
+}
+
+#[test]
+fn port001_registered_evidence_artifacts_are_exempt() {
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    let goid = stage_generator(&f);
+    stage_evidence_root(&f, &as_of, &goid);
+    assert!(
+        f.violations_of(AgRuleId::AgPort001).is_empty(),
+        "registered artifacts must not flag"
+    );
+}
+
+#[test]
+fn port001_unregistered_or_mismatched_artifacts_stay_scanned() {
+    let f = Fixture::new();
+    let registered = "docs/verification/issue-1/evidence.json";
+    let mutated = "docs/verification/issue-3/mutated.json";
+    f.stage(registered, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.stage(mutated, "v1 = clean\n");
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    // A self-made file under the prefix committed after the capture
+    // point: it is in no `as_of` tree, so it cannot be registered.
+    f.stage(
+        "docs/verification/issue-2/self-made.json",
+        &format!("leak = {FIX_USERS_PATH}\n"),
+    );
+    // A registered path whose staged content changed after the capture:
+    // the index oid no longer matches the manifest oid.
+    f.stage(mutated, &format!("v2 = {FIX_HOME_PATH}\n"));
+    let goid = stage_generator(&f);
+    stage_evidence_root(&f, &as_of, &goid);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    let files: Vec<&str> = v.iter().map(|x| x.file.as_str()).collect();
+    assert!(
+        files.contains(&"docs/verification/issue-2/self-made.json"),
+        "{v:?}"
+    );
+    assert!(files.contains(&mutated), "{v:?}");
+    assert!(!files.contains(&registered), "{v:?}");
+}
+
+#[test]
+fn port001_source_file_under_root_stays_scanned() {
+    // guard#169: a provenance-verified registration never exempts
+    // producer material. A committed generator script under the prefix
+    // is registered (its bytes match `as_of`) yet still scanned.
+    let f = Fixture::new();
+    let script = "docs/verification/gen.py";
+    f.stage(script, &format!("path = {FIX_HOME_PATH}\n"));
+    f.commit_all("add generator capture");
+    let as_of = f.head_sha();
+    let goid = stage_generator(&f);
+    stage_evidence_root(&f, &as_of, &goid);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == script), "{v:?}");
+}
+
+#[test]
+fn port001_unrelated_new_registration_is_rejected() {
+    // guard#169: registering content that exists in no `as_of` tree —
+    // even with a correct-looking self-computed oid — fails the
+    // manifest and the file stays scanned.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    let fresh = "docs/verification/issue-9/new-capture.json";
+    f.stage(fresh, &format!("leak = {FIX_USERS_PATH}\n"));
+    let goid = stage_generator(&f);
+    let mut files = tree_files(&f, &as_of, EVIDENCE_PREFIX);
+    files.insert(fresh.to_string(), serde_json::json!(f.staged_oid(fresh)));
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": goid},
+            "as_of": as_of,
+            "files": files,
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == fresh), "{v:?}");
+}
+
+#[test]
+fn port001_fake_or_unpinned_generator_fails_closed() {
+    // guard#169: the producer must be a tracked file whose index oid
+    // matches the pin — a name string or a fabricated path is not
+    // provenance.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    let goid = stage_generator(&f);
+    // Wrong oid: the pinned contract is not the committed producer.
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": "0".repeat(40)},
+            "as_of": as_of,
+            "files": tree_files(&f, &as_of, EVIDENCE_PREFIX),
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
+    let _ = goid;
+
+    // Untracked generator path.
+    let f = Fixture::new();
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.commit_all("capture evidence");
+    let as_of = f.head_sha();
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": "scripts/does-not-exist.mjs", "oid": "0".repeat(40)},
+            "as_of": as_of,
+            "files": tree_files(&f, &as_of, EVIDENCE_PREFIX),
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
+}
+
+#[test]
+fn port001_as_of_outside_history_fails_closed() {
+    // guard#169: `as_of` must be an ancestor of HEAD. A fabricated
+    // parentless commit resolves but is not part of this history.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.commit_all("capture evidence");
+    let head = f.head_sha();
+    let side = Command::new("git")
+        .args(["commit-tree", &format!("{head}^{{tree}}"), "-m", "side"])
+        .current_dir(&f.root)
+        .output()
+        .unwrap();
+    assert!(side.status.success());
+    let side_sha = String::from_utf8_lossy(&side.stdout).trim().to_string();
+    let goid = stage_generator(&f);
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": EVIDENCE_PREFIX,
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": goid},
+            "as_of": side_sha,
+            "files": tree_files(&f, &head, EVIDENCE_PREFIX),
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
+}
+
+#[test]
+fn port001_execution_surface_and_boundary_prefixes_are_rejected() {
+    // `src/` overlaps the execution surface: the config itself is a
+    // violation and the source file stays scanned.
+    let f = Fixture::new();
+    f.stage("src/config.rs", &format!("root = {FIX_HOME_PATH}\n"));
+    f.stage(
+        ".config/evidence-roots.json",
+        &serde_json::json!({
+            "roots": [{
+                "prefix": "src/",
+                "reason": "sneaky",
+                "manifest": EVIDENCE_MANIFEST,
+            }]
+        })
+        .to_string(),
+    );
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == "src/config.rs"), "{v:?}");
+    assert!(
+        v.iter().any(|x| x.file == ".config/evidence-roots.json"),
+        "{v:?}"
+    );
+
+    // `docs/ver` is not a directory boundary and must fail closed.
+    let f = Fixture::new();
+    f.stage(
+        "docs/verification/evidence.json",
+        &format!("captured = {FIX_HOME_PATH}\n"),
+    );
+    f.stage(
+        ".config/evidence-roots.json",
+        &serde_json::json!({
+            "roots": [{
+                "prefix": "docs/ver",
+                "reason": "boundary escape",
+                "manifest": EVIDENCE_MANIFEST,
+            }]
+        })
+        .to_string(),
+    );
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(
+        v.iter().any(|x| x.file == ".config/evidence-roots.json"),
+        "{v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|x| x.file == "docs/verification/evidence.json"),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn port001_missing_or_malformed_manifest_fails_closed() {
+    // Manifest absent from the index: the root exempts nothing.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    f.stage(
+        ".config/evidence-roots.json",
+        &serde_json::json!({
+            "roots": [{
+                "prefix": EVIDENCE_PREFIX,
+                "reason": "immutable issue-closure evidence",
+                "manifest": EVIDENCE_MANIFEST,
+            }]
+        })
+        .to_string(),
+    );
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
+
+    // Manifest whose root disagrees with the declared prefix.
+    let f = Fixture::new();
+    let artifact = "docs/verification/issue-1/evidence.json";
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    stage_evidence_manifest(
+        &f,
+        &serde_json::json!({
+            "schema_version": 2,
+            "root": "docs/migration/",
+            "generator": {"path": EVIDENCE_GENERATOR, "oid": "0".repeat(40)},
+            "as_of": "HEAD",
+            "files": {},
+        }),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
+
+    // Schema v1 manifest (pre-guard#169 shape) is malformed: fail closed.
+    let f = Fixture::new();
+    f.stage(artifact, &format!("captured = {FIX_HOME_PATH}\n"));
+    let oid = f.staged_oid(artifact);
+    let entries: serde_json::Map<String, serde_json::Value> =
+        [(artifact.to_string(), serde_json::json!(oid))]
+            .into_iter()
+            .collect();
+    f.stage(
+        EVIDENCE_MANIFEST,
+        &serde_json::json!({
+            "root": EVIDENCE_PREFIX,
+            "generator": "g",
+            "files": entries,
+        })
+        .to_string(),
+    );
+    stage_evidence_config(&f, EVIDENCE_PREFIX);
+    let v = f.violations_of(AgRuleId::AgPort001);
+    assert!(v.iter().any(|x| x.file == EVIDENCE_MANIFEST), "{v:?}");
+    assert!(v.iter().any(|x| x.file == artifact), "{v:?}");
 }
 
 // ---- AG-GATE-003 / AG-TEST-001 (issue #123) ----

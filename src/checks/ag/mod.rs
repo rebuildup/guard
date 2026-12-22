@@ -276,7 +276,8 @@ impl AgRuleId {
                  asking the user"
             }
             Self::AgDoc002 => {
-                "rename the ADR into `docs/adr/` with the `ADR-<number>.md` filename shape, or \
+                "rename the ADR into `docs/adr/` with the `ADR-<number>[-<slug>].md` filename \
+                 shape, or \
                  move the duplicated root doc / ad-hoc root config into its canonical \
                  location, then re-run `guard check`"
             }
@@ -590,7 +591,7 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
 
     // AG-DOC-002: canonical documentation and configuration placement
     // (ADR naming, duplicated root docs, ad-hoc root config files).
-    for v in doc_placement::check(input.snapshot) {
+    for v in doc_placement::check(input.snapshot, cwd) {
         out.push_violation(v);
     }
 

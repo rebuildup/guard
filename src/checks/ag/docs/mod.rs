@@ -11,4 +11,4 @@
 pub mod doc_budget;
 pub mod doc_placement;
 
-pub(crate) use super::{AgRuleId, AgViolation};
+pub(crate) use super::{AgRuleId, AgViolation, read_index_blob, read_index_text};
