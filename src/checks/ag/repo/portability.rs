@@ -223,35 +223,23 @@ mod tests {
         // guard#150: a shape embedded in a repo-relative or nested path is
         // not an absolute path. Fixture literals stay fragmented so this
         // source contains no contiguous shape (AG-PORT-001 scans guard).
-        let text = concat!(
-            "src/",
-            "/ho",
-            "me/",
-            "feed/contract.ts\n",
-            "quoted = \"src/",
-            "/ho",
-            "me/",
-            "status/x.ts\"\n",
-            "nested = /usr/",
-            "/ho",
-            "me/",
-            "alice/x\n",
-            "relative = ./",
-            "/ho",
-            "me/",
-            "bob/y\n",
-            "users_tree = src/",
-            "/Us",
-            "ers/",
-            "carol/z.rs\n",
+        let text = format!(
+            concat!(
+                "src{}feed/contract.ts\n",
+                "quoted = \"src{}status/x.ts\"\n",
+                "nested = /usr{}alice/x\n",
+                "relative = .{}bob/y\n",
+                "users_tree = src{}carol/z.rs\n",
+            ),
+            FIX_POSIX_HOME, FIX_POSIX_HOME, FIX_POSIX_HOME, FIX_POSIX_HOME, FIX_MACOS_USERS
         );
-        assert!(path_hits(text).is_empty(), "{:?}", path_hits(text));
+        assert!(path_hits(&text).is_empty(), "{:?}", path_hits(&text));
     }
 
     #[test]
     fn absolute_paths_after_delimiters_still_match() {
         let text = format!(
-            "eq={FIX_POSIX_HOME}alice/x\nparen=({FIX_MACOS_USERS}bob/y)\nstart={}alice/z\n",
+            "eq={FIX_POSIX_HOME}alice/x\nparen=({FIX_MACOS_USERS}bob/y)\nstart={}alice/z\nwin = {FIX_WINDOWS_PROFILE}carol\\\\docs\n",
             FIX_POSIX_HOME
         );
         assert_eq!(
@@ -260,6 +248,7 @@ mod tests {
                 (1, "POSIX home directory path"),
                 (2, "macOS Users directory path"),
                 (3, "POSIX home directory path"),
+                (4, "Windows user profile path"),
             ]
         );
     }
