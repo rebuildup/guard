@@ -40,12 +40,11 @@ use std::path::Path;
 /// Retired Orca / Linear integration identifiers
 /// (`docs/specs/github-only-source-of-truth.md`, migration section).
 ///
-/// Identifier tokens name an integration artifact and are matched only at
-/// identifier boundaries: a longer path or namespace that merely contains
-/// the token — e.g. the Homebrew cask id `brew-cask:stablyai/orca/orca` —
-/// is a different identifier, not a reintroduction of the retired
-/// integration (guard#162). `linear.app` is a locator, not an identifier:
-/// its URLs always carry path suffixes, so it keeps substring matching.
+/// Identifier tokens name an integration artifact and are matched at
+/// identifier boundaries, including path separators so references to
+/// descendants of retired artifacts still match. The explicit Homebrew
+/// cask namespace is a separate package identifier (guard#162).
+/// `linear.app` is a locator, not an identifier, and keeps substring matching.
 const RETIRED_IDENTS: &[&str] = &[
     "stablyai/orca",
     "orca-frontend",
@@ -233,23 +232,47 @@ pub fn check(
     violations
 }
 
-/// Byte offset of the first boundary-respecting occurrence of `token` in
-/// `lower`, or `None`. A match is an identifier boundary when the
-/// preceding character is not an identifier character (`[A-Za-z0-9_-]`)
-/// and the following character is not an identifier character or path
-/// separator (`[A-Za-z0-9/_-]`). The asymmetric sets let
-/// `github.com/stablyai/orca` match (preceded by `/`) while rejecting
-/// `brew-cask:stablyai/orca/orca` (followed by `/orca`).
+/// Byte offset of the first boundary-respecting occurrence of `token`.
+/// Path separators are boundaries: a reference to a subpath of a retired
+/// artifact is still a reference to that artifact. Only the explicit
+/// Homebrew cask namespace is a distinct package identifier.
 fn ident_match(lower: &str, token: &str) -> Option<usize> {
     lower.match_indices(token).find_map(|(i, _)| {
-        let before = lower[..i].chars().next_back();
-        let after = lower[i + token.len()..].chars().next();
-        let before_ok =
-            !before.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-        let after_ok =
-            !after.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/'));
-        (before_ok && after_ok).then_some(i)
+        let prefix = &lower[..i];
+        let suffix = &lower[i + token.len()..];
+        let before_ok = !prefix.chars().next_back().is_some_and(is_ident_char);
+        let after_ok = !suffix.chars().next().is_some_and(is_ident_char);
+        (before_ok && after_ok && !is_brew_cask_namespace(prefix, token, suffix)).then_some(i)
     })
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Exclude only `brew-cask:stablyai/orca/<cask>` package identifiers.
+/// Require the explicit backend prefix and a single nonempty cask segment.
+fn is_brew_cask_namespace(prefix: &str, token: &str, suffix: &str) -> bool {
+    if token != "stablyai/orca" {
+        return false;
+    }
+    let Some(before_backend) = prefix.strip_suffix("brew-cask:") else {
+        return false;
+    };
+    if before_backend
+        .chars()
+        .next_back()
+        .is_some_and(is_ident_char)
+    {
+        return false;
+    }
+    let Some(cask) = suffix.strip_prefix('/') else {
+        return false;
+    };
+    let end = cask
+        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | '+' | '@'))
+        .unwrap_or(cask.len());
+    end > 0 && !cask[end..].starts_with('/')
 }
 
 /// 1-based line number containing byte `offset` of `text`.
