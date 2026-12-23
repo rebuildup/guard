@@ -33,7 +33,7 @@
 ```toml
 # mise.toml / mise.global.toml
 [tools]
-"github:rebuildup/guard" = "0.1.6"
+"github:rebuildup/guard" = "0.2.0"
 ```
 
 ```sh
@@ -43,6 +43,13 @@ mise install
 Release asset は `guard-<version>-<target>` 形式の archive と `SHA256SUMS` で公開される。対応 target は `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`。WSL は Linux artifact をそのまま使う。
 
 source からの build は repository root で `mise install && cargo build --release --locked` を実行する。
+
+### v0.2.0 への移行 (AG-GATE-002 Waiver 契約)
+
+v0.2.0 は保護面変更の承認契約を変更する。旧来の rule-wide な AG-GATE-002 waiver は不正宣言 (AG-WAIVER-001) となり何も免除しない。移行方法は次のとおりである。
+
+- 既存の広域 waiver を外す: `waivers:` entry の削除だけの差分は正規の撤回として通る (期限切れ・無承認の waiver も同様)。タイミングを分けて、まず撤回だけの PR を入れる。
+- これから保護面を変更する: 候補 diff 自身が発行した waiver は承認にならない。owner が先に対象変更 (exact path + before/after) に binding した `approved_change_sha256:` を持つ waiver を base branch へ記録し、候補はその正確な変更だけを適用して承認 entry を消費する。手順の正本は [docs/rule-catalog.md](docs/rule-catalog.md) の `AG-GATE-002` 項である。
 
 ## Usage
 
