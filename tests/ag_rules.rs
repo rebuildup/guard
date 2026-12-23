@@ -1928,7 +1928,10 @@ fn sot001_retired_subpath_and_owner_references_fail() {
         "owner:stablyai/orca",
     ] {
         let f = Fixture::new();
-        f.stage("config/tools.json", &format!("{{\"repo\": \"{reference}\"}}\n"));
+        f.stage(
+            "config/tools.json",
+            &format!("{{\"repo\": \"{reference}\"}}\n"),
+        );
         let v = f.violations_of(AgRuleId::AgSot001);
         assert_eq!(v.len(), 1, "{reference}: {v:?}");
     }
@@ -3832,8 +3835,7 @@ fn gate003_non_string_approval_binding_does_not_suppress() {
         );
         assert!(
             out.violations.iter().any(|v| {
-                v.rule_id == AgRuleId::AgWaiver001
-                    && v.message.contains("approved_change_sha256")
+                v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("approved_change_sha256")
             }),
             "{value}: {:?}",
             out.violations

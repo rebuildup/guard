@@ -240,13 +240,13 @@ fn ident_match(lower: &str, token: &str) -> Option<usize> {
     lower.match_indices(token).find_map(|(i, _)| {
         let prefix = &lower[..i];
         let suffix = &lower[i + token.len()..];
-        let before_ok = !prefix.chars().next_back().is_some_and(is_identifier_char);
-        let after_ok = !suffix.chars().next().is_some_and(is_identifier_char);
+        let before_ok = !prefix.chars().next_back().is_some_and(is_ident_char);
+        let after_ok = !suffix.chars().next().is_some_and(is_ident_char);
         (before_ok && after_ok && !is_brew_cask_namespace(prefix, token, suffix)).then_some(i)
     })
 }
 
-fn is_identifier_char(c: char) -> bool {
+fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
 }
 
@@ -262,7 +262,7 @@ fn is_brew_cask_namespace(prefix: &str, token: &str, suffix: &str) -> bool {
     if before_backend
         .chars()
         .next_back()
-        .is_some_and(is_identifier_char)
+        .is_some_and(is_ident_char)
     {
         return false;
     }
