@@ -309,9 +309,13 @@ pub fn load_waivers(
         // self-issued exemption this contract removes.
         // Malformed or misplaced declarations invalidate the whole waiver.
         let mut approved_valid = true;
-        let approved_change_sha256 = match field("approved_change_sha256") {
+        let approved_change_sha256 = match map
+            .iter()
+            .find(|(k, _)| k.as_str() == "approved_change_sha256")
+            .map(|(_, v)| v)
+        {
             None => None,
-            Some(hash) => {
+            Some(value) => {
                 if rule_id != Some(AgRuleId::AgGate002) {
                     out.push_violation(waiver_violation(
                         line,
@@ -319,7 +323,9 @@ pub fn load_waivers(
                     ));
                     approved_valid = false;
                     None
-                } else if is_sha256_hex(hash) {
+                } else if let Some(hash) = value.as_str()
+                    && is_sha256_hex(hash)
+                {
                     Some(hash.to_string())
                 } else {
                     out.push_violation(waiver_violation(
@@ -733,6 +739,22 @@ mod tests {
         );
         assert!(is_sha256_hex(&hash));
         assert!(!is_sha256_hex(&upper));
+    }
+
+    #[test]
+    fn non_string_approval_bindings_are_rejected() {
+        for value in ["42", "[]", "{}", "null", "true"] {
+            for rule in ["AG-GATE-002", "AG-GATE-003"] {
+                let profile = format!(
+                    "waivers:\n  - rule_id: \"{rule}\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n    paths:\n      - \"REVIEW.md\"\n    approved_change_sha256: {value}\n"
+                );
+                let (violations, valid) = audit(&profile);
+                assert!(valid.is_empty(), "{rule}: {value}");
+                assert_eq!(violations.len(), 1, "{rule}: {value}: {violations:?}");
+                assert_eq!(violations[0].rule_id, AgRuleId::AgWaiver001);
+                assert!(violations[0].message.contains("approved_change_sha256"));
+            }
+        }
     }
 
     #[test]

@@ -1921,6 +1921,32 @@ fn sot001_retired_ident_as_repo_slug_fails() {
 }
 
 #[test]
+fn sot001_retired_subpath_and_owner_references_fail() {
+    for reference in [
+        "https://github.com/stablyai/orca/tree/main",
+        "./orca-cli/bin/run",
+        "owner:stablyai/orca",
+    ] {
+        let f = Fixture::new();
+        f.stage("config/tools.json", &format!("{{\"repo\": \"{reference}\"}}\n"));
+        let v = f.violations_of(AgRuleId::AgSot001);
+        assert_eq!(v.len(), 1, "{reference}: {v:?}");
+    }
+}
+
+#[test]
+fn sot001_cask_does_not_hide_retired_reference_in_same_file() {
+    let f = Fixture::new();
+    f.stage(
+        "config/tools.json",
+        "{\"package\": \"brew-cask:stablyai/orca/orca\", \"repo\": \"https://github.com/stablyai/orca/tree/main\"}\n",
+    );
+    let v = f.violations_of(AgRuleId::AgSot001);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert!(v[0].message.contains("stablyai/orca"));
+}
+
+#[test]
 fn sot001_retired_ident_embedded_in_word_passes() {
     // `my-orca-cli-fork` is a different identifier; boundary matching must
     // not flag it.
@@ -3781,6 +3807,38 @@ fn gate003_valid_waiver_suppresses_and_expired_does_not() {
             .iter()
             .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
     );
+}
+
+#[test]
+fn gate003_non_string_approval_binding_does_not_suppress() {
+    for value in ["42", "[]", "null"] {
+        let f = Fixture::new();
+        f.stage(
+            ".github/workflows/ci.yml",
+            &gate003_workflow(&format!(" {PAT_OR_TRUE}")),
+        );
+        let waiver = format!(
+            "  - rule_id: \"AG-GATE-003\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-03-31\"\n    approved_change_sha256: {value}\n"
+        );
+        f.stage("quality-profile.yaml", &profile(LANES_OK, &waiver));
+        f.stage("mise.toml", MISE_TOML);
+        let out = f.audit(None);
+        assert!(
+            out.violations
+                .iter()
+                .any(|v| v.rule_id == AgRuleId::AgGate003),
+            "{value}: {:?}",
+            out.violations
+        );
+        assert!(
+            out.violations.iter().any(|v| {
+                v.rule_id == AgRuleId::AgWaiver001
+                    && v.message.contains("approved_change_sha256")
+            }),
+            "{value}: {:?}",
+            out.violations
+        );
+    }
 }
 
 // ---- AG-WAIVER-001 `paths:` scoping (issue #165) ----
