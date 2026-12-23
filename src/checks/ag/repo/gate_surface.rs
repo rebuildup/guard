@@ -29,10 +29,12 @@
 //!    mode/type makes the approval unusable for a different
 //!    before-content, a different path with identical bytes, or a
 //!    mode/type flip carrying approved bytes. Approvals are also
-//!    single-use: the candidate diff must remove exactly the used
-//!    approval entry from the profile (consumption), so an approval
-//!    cannot survive into the next base and authorize a later
-//!    re-application of the same A→B change after a revert. The owner
+//!    single-use: the candidate diff must remove the very valid
+//!    approval entry that granted authorization from the profile
+//!    (consumption — removing an expired same-binding duplicate while
+//!    the valid entry remains does not count), so an approval cannot
+//!    survive into the next base and authorize a later re-application
+//!    of the same A→B change after a revert. The owner
 //!    lands the approval on the base branch first — that is the
 //!    boundary a candidate cannot forge — and only the change the hash
 //!    names, consumed in the same diff, passes; anything else stays a
@@ -169,6 +171,7 @@ pub fn check(
                 base_profile.as_deref(),
                 &base_approvals,
                 &approval_digests,
+                today,
             )
         })
         .map(|path| {
@@ -199,6 +202,7 @@ fn is_authorized(
     base_profile: Option<&[u8]>,
     base_approvals: &[Waiver],
     approval_digests: &[(String, String)],
+    today: IsoDate,
 ) -> bool {
     let is_profile = path == "quality-profile.yaml";
     // The HEAD profile is needed on both routes: as the withdrawal
@@ -223,32 +227,37 @@ fn is_authorized(
     if !waiver_ok {
         return false;
     }
-    // Consumption (guard#149 supervisor re-audit): an approval is
-    // single-use. The candidate diff must remove exactly the used
-    // approval entry from the profile, so the approval cannot survive
+    // Consumption (guard#149 supervisor re-audits): an approval is
+    // single-use. The candidate diff must remove the very valid entry
+    // that granted this authorization, so the approval cannot survive
     // into the next base and authorize a later re-application of the
-    // same before→after change (A→B→A→B). Retaining the entry, and any
-    // other waiver-set change, fails closed. Deleting the profile
+    // same before→after change (A→B→A→B). Retaining the entry, removing
+    // only an expired duplicate while a valid twin stays behind, and
+    // any other waiver-set change fail closed. Deleting the profile
     // therefore never passes this route either.
     match (base_profile, head_profile.as_deref()) {
         (Some(base), Some(head)) => {
-            waiver_consumption_ok(base, head, path, &digest, approval_digests)
+            waiver_consumption_ok(base, head, path, &digest, approval_digests, today)
         }
         _ => false,
     }
 }
 
-/// Whether the candidate profile consumed approvals correctly: every
-/// removed entry must be an approval entry binding one of this diff's
-/// protected changes (`approval_digests`), at least the entry binding
-/// this `path`'s change must be among them, and nothing may be added
-/// or edited. Consumed approvals cannot be reused by a later diff.
+/// Whether the candidate profile consumed approvals correctly, with
+/// entry identity: every removed entry must itself validate (full
+/// waiver validation at `today`, expiry included) as the approval
+/// binding one of this diff's protected changes (`approval_digests`);
+/// the entry binding this `path`'s change must be among the removed;
+/// and no *valid* entry binding this `path`'s change may remain in the
+/// candidate profile. Removing an expired duplicate while the valid
+/// approval stays behind therefore does not count as consumption.
 fn waiver_consumption_ok(
     base: &[u8],
     head: &[u8],
     path: &str,
     digest: &str,
     approval_digests: &[(String, String)],
+    today: IsoDate,
 ) -> bool {
     let (Some((_, base_entries)), Some((_, head_entries))) =
         (profile_semantics(base), profile_semantics(head))
@@ -268,53 +277,39 @@ fn waiver_consumption_ok(
         && pool.iter().all(|entry| {
             approval_digests
                 .iter()
-                .any(|(p, d)| entry_is_consumed_approval(entry, p, d))
+                .any(|(p, d)| entry_validates_as_approval(entry, today, p, d))
         })
         && pool
             .iter()
-            .any(|entry| entry_is_consumed_approval(entry, path, digest))
+            .any(|entry| entry_validates_as_approval(entry, today, path, digest))
+        && !head_entries
+            .iter()
+            .any(|entry| entry_validates_as_approval(entry, today, path, digest))
 }
 
-/// Whether one raw waiver entry is the AG-GATE-002 approval binding
-/// `path` to the change named by `digest`.
-fn entry_is_consumed_approval(entry: &serde_yml::Value, path: &str, digest: &str) -> bool {
-    let Some(map) = entry.as_mapping() else {
+/// Whether one raw waiver entry, validated on its own through the same
+/// loader the base approvals went through (fields, issue reference,
+/// unexpired expiry, `paths:` + binding), is a valid AG-GATE-002
+/// approval for `path`'s change named by `digest`.
+fn entry_validates_as_approval(
+    entry: &serde_yml::Value,
+    today: IsoDate,
+    path: &str,
+    digest: &str,
+) -> bool {
+    let mut map = serde_yml::Mapping::new();
+    map.insert("waivers", serde_yml::Value::Sequence(vec![entry.clone()]));
+    let Ok(text) = serde_yml::to_string(&serde_yml::Value::Mapping(map)) else {
         return false;
     };
-    let field = |name: &str| -> Option<&str> {
-        map.iter()
-            .find(|(k, _)| k.as_str() == name)
-            .and_then(|(_, v)| v.as_str())
-    };
-    if field("rule_id") != Some("AG-GATE-002") || field("approved_change_sha256") != Some(digest) {
-        return false;
-    }
-    let Some(paths_value) = map
+    let mut sink = super::super::AuditOutcome::empty();
+    crate::checks::ag::waiver::load_waivers(&text, today, &mut sink)
         .iter()
-        .find(|(k, _)| k.as_str() == "paths")
-        .map(|(_, v)| v)
-    else {
-        return false;
-    };
-    let Some(patterns) = paths_value.as_sequence() else {
-        return false;
-    };
-    let mut builder = globset::GlobSetBuilder::new();
-    for pattern in patterns {
-        let Some(pattern) = pattern.as_str() else {
-            return false;
-        };
-        match globset::GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-        {
-            Ok(glob) => {
-                builder.add(glob);
-            }
-            Err(_) => return false,
-        }
-    }
-    builder.build().is_ok_and(|set| set.is_match(path))
+        .any(|w| {
+            w.rule_id == Some(AgRuleId::AgGate002)
+                && w.approved_change_sha256.as_deref() == Some(digest)
+                && w.path_matcher().is_some_and(|set| set.is_match(path))
+        })
 }
 
 /// Whether `path` has the same git mode at the base commit and at `HEAD`
@@ -1443,6 +1438,117 @@ mod tests {
         assert!(
             v.iter().any(|x| x.file == "quality-profile.yaml"),
             "profile deletion must stay a violation even with a bound approval: {v:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consumption_requires_the_valid_approval_itself() {
+        // Final audit (guard#149): the entry consumed must be the valid
+        // approval that granted authorization — not a same-binding
+        // duplicate. Removing an expired twin while the valid entry
+        // stays behind must not count, or the retained valid approval
+        // could be consumed later to re-apply A→B after a revert.
+        let before = "# Review criteria\n";
+        let approved = "# Review criteria, owner approved\n";
+        let dir0 = init_repo("identity-pre");
+        let hash = approval_digest(
+            "REVIEW.md",
+            &oid_token("100644", &blob_oid(&dir0, before)),
+            &oid_token("100644", &blob_oid(&dir0, approved)),
+        );
+        let _ = std::fs::remove_dir_all(&dir0);
+        let entry = |expires: &str| {
+            format!(
+                "  - rule_id: \"AG-GATE-002\"\n    reason: owner approved this exact change\n    issue: \"o/r#149\"\n    expires: \"{expires}\"\n    paths:\n      - \"REVIEW.md\"\n    approved_change_sha256: \"{hash}\"\n"
+            )
+        };
+        let valid_entry = entry("2027-03-31");
+        let expired_entry = entry("2026-12-17");
+
+        // Valid + expired duplicates: removing only the expired twin
+        // while the valid approval remains -> reject.
+        let dir = init_repo("identity-expired-twin");
+        let base_profile = format!("{PROFILE_NO_WAIVERS}waivers:\n{valid_entry}{expired_entry}");
+        let base = commit_files(
+            &dir,
+            &[
+                ("REVIEW.md", before),
+                ("quality-profile.yaml", &base_profile),
+            ],
+            "base",
+        );
+        commit_files(
+            &dir,
+            &[
+                ("REVIEW.md", approved),
+                (
+                    "quality-profile.yaml",
+                    &format!("{PROFILE_NO_WAIVERS}waivers:\n{valid_entry}"),
+                ),
+            ],
+            "candidate removes expired twin only",
+        );
+        let v = gate002_violations(&dir, &base);
+        assert!(
+            v.iter().any(|x| x.file == "REVIEW.md"),
+            "removing the expired duplicate must not consume the valid approval: {v:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Duplicate valid entries: consuming one while the other valid
+        // same-binding entry remains -> reject.
+        let dir = init_repo("identity-duplicate-valid");
+        let base_profile = format!("{PROFILE_NO_WAIVERS}waivers:\n{valid_entry}{valid_entry}");
+        let base = commit_files(
+            &dir,
+            &[
+                ("REVIEW.md", before),
+                ("quality-profile.yaml", &base_profile),
+            ],
+            "base",
+        );
+        commit_files(
+            &dir,
+            &[
+                ("REVIEW.md", approved),
+                (
+                    "quality-profile.yaml",
+                    &format!("{PROFILE_NO_WAIVERS}waivers:\n{valid_entry}"),
+                ),
+            ],
+            "candidate consumes one of two valid duplicates",
+        );
+        let v = gate002_violations(&dir, &base);
+        assert!(
+            v.iter().any(|x| x.file == "REVIEW.md"),
+            "retained duplicate valid approval must reject: {v:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Ordinary single valid approval consumed: passes (retention /
+        // reuse chain is covered by approval_cannot_be_reapplied_after_revert).
+        let dir = init_repo("identity-single");
+        let base_profile = format!("{PROFILE_NO_WAIVERS}waivers:\n{valid_entry}");
+        let base = commit_files(
+            &dir,
+            &[
+                ("REVIEW.md", before),
+                ("quality-profile.yaml", &base_profile),
+            ],
+            "base",
+        );
+        commit_files(
+            &dir,
+            &[
+                ("REVIEW.md", approved),
+                ("quality-profile.yaml", PROFILE_NO_WAIVERS),
+            ],
+            "candidate consumes the single valid approval",
+        );
+        assert!(
+            gate002_violations(&dir, &base).is_empty(),
+            "single valid approval consumed must pass"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
