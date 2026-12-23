@@ -2374,7 +2374,11 @@ fn gate002_codeowners_canonical_locations_all_fail() {
 }
 
 #[test]
-fn gate002_valid_waiver_suppresses_and_expired_does_not() {
+fn gate002_candidate_issued_waiver_never_suppresses() {
+    // Guard#149 ①: a waiver the candidate diff itself introduces cannot
+    // authorize the protected-surface change shipped alongside it, even
+    // when every field is well-formed. This is the ty-plus self-approval
+    // shape (#1051/#1053): candidate adds REVIEW.md change + waiver.
     let f = Fixture::new();
     f.commit_all("base");
     let base = f.head_sha();
@@ -2384,18 +2388,34 @@ fn gate002_valid_waiver_suppresses_and_expired_does_not() {
         &profile(LANES_OK, VALID_WAIVER_GATE002),
     );
     f.stage("mise.toml", MISE_TOML);
-    f.commit_all("modify review criteria with waiver");
+    f.commit_all("modify review criteria with self-issued waiver");
     let out = f.audit(Some(&base));
-    // AG-GATE-002 is suppressed; the waiver-suppressed run still flags the
-    // staged but unrelated things under their own rules only.
     assert!(
         out.violations
             .iter()
-            .all(|v| v.rule_id != AgRuleId::AgGate002),
+            .any(|v| v.rule_id == AgRuleId::AgGate002 && v.file == "REVIEW.md"),
+        "self-issued waiver must not suppress AG-GATE-002: {:?}",
+        out.violations
+    );
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgGate002 && v.file == "quality-profile.yaml"),
+        "adding the waiver entry is itself a protected change: {:?}",
+        out.violations
+    );
+    // The legacy rule-wide shape is also not a valid declaration.
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgWaiver001
+                && v.message.contains("AG-GATE-002 waiver must")),
         "{:?}",
         out.violations
     );
 
+    // An expired self-issued waiver likewise does not suppress, and its
+    // expiry is still reported.
     let f2 = Fixture::new();
     f2.commit_all("base");
     let base2 = f2.head_sha();
@@ -2416,6 +2436,53 @@ fn gate002_valid_waiver_suppresses_and_expired_does_not() {
         out2.violations
             .iter()
             .any(|v| v.rule_id == AgRuleId::AgWaiver001 && v.message.contains("expired"))
+    );
+}
+
+#[test]
+fn gate002_shrink_only_waiver_withdrawal_passes() {
+    // Guard#149 ④: removing an (even expired / unapproved) waiver entry
+    // without touching anything else in the profile is a legitimate
+    // revocation route — the removal itself is not blocked by AG-GATE-002.
+    for (name, waiver) in [
+        ("valid", VALID_WAIVER_GATE002),
+        ("expired", EXPIRED_WAIVER_GATE002),
+    ] {
+        let f = Fixture::new();
+        f.stage("quality-profile.yaml", &profile(LANES_OK, waiver));
+        f.stage("mise.toml", MISE_TOML);
+        f.commit_all("base with legacy gate waiver");
+        let base = f.head_sha();
+        f.stage("quality-profile.yaml", &profile(LANES_OK, ""));
+        f.commit_all(&format!("withdraw {name} gate waiver"));
+        let v = f.violations_for(Some(&base), AgRuleId::AgGate002);
+        assert!(v.is_empty(), "{name} waiver withdrawal must pass: {v:?}");
+    }
+}
+
+#[test]
+fn gate002_withdrawal_mixed_with_lane_change_still_fails() {
+    // Guard#149 ⑤: a withdrawal bundled with a lane weakening is not a
+    // shrink-only change; AG-GATE-002 remains on the profile.
+    let f = Fixture::new();
+    f.stage(
+        "quality-profile.yaml",
+        &profile(LANES_OK, VALID_WAIVER_GATE002),
+    );
+    f.stage("mise.toml", MISE_TOML);
+    f.commit_all("base with legacy gate waiver");
+    let base = f.head_sha();
+    let weakened_lanes =
+        LANES_OK.replace("mise run validate:fast", "mise run validate:fast --relaxed");
+    f.stage("quality-profile.yaml", &profile(&weakened_lanes, ""));
+    f.commit_all("withdraw waiver and weaken lane together");
+    let out = f.audit(Some(&base));
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgGate002 && v.file == "quality-profile.yaml"),
+        "mixed withdrawal must keep AG-GATE-002: {:?}",
+        out.violations
     );
 }
 
