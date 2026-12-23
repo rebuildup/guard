@@ -22,19 +22,30 @@
 //!    across the diff, where a token is `absent`, or
 //!    `<git-mode>:oid:<blob oid>` (for `quality-profile.yaml`, whose
 //!    approval record lives inside the file it describes, the token is
-//!    `<git-mode>:sha256:<SHA-256 of the content with the `waivers:`
-//!    block stripped>`). Binding the before side, the exact path, and
-//!    the mode/type makes the approval unusable for a different
-//!    before-content, a different path with identical bytes, a later
-//!    re-application, or a mode/type flip carrying approved bytes. The
-//!    owner lands the approval on the base branch first — that is the
+//!    `<git-mode>:sha256:<SHA-256 of the canonical non-waiver YAML
+//!    semantics>` — anchors/aliases are resolved by the YAML loader
+//!    before hashing, so the digest tracks exactly the interpreted
+//!    meaning). Binding the before side, the exact path, and the
+//!    mode/type makes the approval unusable for a different
+//!    before-content, a different path with identical bytes, or a
+//!    mode/type flip carrying approved bytes. Approvals are also
+//!    single-use: the candidate diff must remove exactly the used
+//!    approval entry from the profile (consumption), so an approval
+//!    cannot survive into the next base and authorize a later
+//!    re-application of the same A→B change after a revert. The owner
+//!    lands the approval on the base branch first — that is the
 //!    boundary a candidate cannot forge — and only the change the hash
-//!    names passes; anything else stays a violation. A waiver the
-//!    candidate diff adds, edits, or re-dates is never an authorization
-//!    (self-approval), however well-formed its fields are. Creation
-//!    (`absent` before), deletion (`absent` after), and each side of a
-//!    rename are ordinary changes under this route: a rename needs a
-//!    binding approval for the origin path and one for the destination.
+//!    names, consumed in the same diff, passes; anything else stays a
+//!    violation. A waiver the candidate diff adds, edits, or re-dates
+//!    is never an authorization (self-approval), however well-formed
+//!    its fields are. Creation (`absent` before), deletion (`absent`
+//!    after), and each side of a rename are ordinary changes under
+//!    this route: a rename needs a binding approval for the origin
+//!    path and one for the destination. The one deliberate exception
+//!    is `quality-profile.yaml` deletion itself: no approval route
+//!    authorizes deleting the profile (the consumption check requires
+//!    a HEAD profile), so deletion stays a violation under AG-GATE-002
+//!    (and AG-GATE-001) by design.
 //! 2. **Shrink-only waiver withdrawal.** A `quality-profile.yaml` change
 //!    whose only semantic effect is removing `waivers:` entries (mode
 //!    unchanged, every other key unchanged, the candidate waiver set a
@@ -47,10 +58,10 @@
 //! The two profile concerns are validated independently: a content
 //! approval of the profile's non-waiver part never also approves a
 //! candidate waiver addition/edit/reissue in the same diff (the
-//! candidate waiver set must be semantically identical to the base set
-//! for the approval route to apply), and a withdrawal never approves a
-//! non-waiver change. Combined approval+withdrawal diffs fail closed
-//! under both routes.
+//! candidate waiver set must be exactly the base set minus the single
+//! consumed approval entry for the approval route to apply), and a
+//! withdrawal never approves a non-waiver change. Any other combined
+//! waiver-set change fails closed under both routes.
 //!
 //! Protected surfaces (`guard-rules.md` registry, verbatim):
 //!
@@ -130,6 +141,23 @@ pub fn check(
         .as_deref()
         .map(|bytes| base_gate_approvals(bytes, today))
         .unwrap_or_default();
+    // Approval digests for every protected path in this diff, recomputed
+    // once: consumption checks validate removed profile entries against
+    // this whole set (a rename legitimately consumes two entries).
+    let approval_digests: Vec<(String, String)> = paths
+        .iter()
+        .filter(|path| is_protected(path))
+        .map(|path| {
+            (
+                path.clone(),
+                approval_digest(
+                    path,
+                    &side_token(cwd, &base_commit, path),
+                    &side_token(cwd, "HEAD", path),
+                ),
+            )
+        })
+        .collect();
     let violations = paths
         .iter()
         .filter(|path| is_protected(path))
@@ -140,6 +168,7 @@ pub fn check(
                 path,
                 base_profile.as_deref(),
                 &base_approvals,
+                &approval_digests,
             )
         })
         .map(|path| {
@@ -159,22 +188,22 @@ pub fn check(
 /// `approved_change_sha256:` names this exact change (path + before/after
 /// mode and object). The profile's waiver set is validated independently
 /// of its non-waiver content approval: the approval route requires the
-/// candidate waiver entries to be semantically identical to the base
-/// entries, so an approved non-waiver change can never carry a candidate
-/// waiver addition, edit, or reissue (guard#149 supervisor audit).
+/// candidate entries to be exactly the base entries minus the consumed
+/// approval entry, so an approved change can never carry a candidate
+/// waiver addition, edit, or reissue, and the approval cannot be reused
+/// (guard#149 supervisor audits).
 fn is_authorized(
     cwd: &Path,
     base_commit: &str,
     path: &str,
     base_profile: Option<&[u8]>,
     base_approvals: &[Waiver],
+    approval_digests: &[(String, String)],
 ) -> bool {
     let is_profile = path == "quality-profile.yaml";
-    let head_profile = if is_profile {
-        git_show_bytes(cwd, "HEAD", path)
-    } else {
-        None
-    };
+    // The HEAD profile is needed on both routes: as the withdrawal
+    // candidate and as the consumption evidence for an approval.
+    let head_profile = git_show_bytes(cwd, "HEAD", "quality-profile.yaml");
     if is_profile
         && let (Some(base), Some(head)) = (base_profile, head_profile.as_deref())
         && same_tree_mode(cwd, base_commit, path)
@@ -194,13 +223,98 @@ fn is_authorized(
     if !waiver_ok {
         return false;
     }
-    if is_profile {
-        return match (base_profile, head_profile.as_deref()) {
-            (Some(base), Some(head)) => waiver_entries_equal(base, head),
-            _ => false,
-        };
+    // Consumption (guard#149 supervisor re-audit): an approval is
+    // single-use. The candidate diff must remove exactly the used
+    // approval entry from the profile, so the approval cannot survive
+    // into the next base and authorize a later re-application of the
+    // same before→after change (A→B→A→B). Retaining the entry, and any
+    // other waiver-set change, fails closed. Deleting the profile
+    // therefore never passes this route either.
+    match (base_profile, head_profile.as_deref()) {
+        (Some(base), Some(head)) => {
+            waiver_consumption_ok(base, head, path, &digest, approval_digests)
+        }
+        _ => false,
     }
-    true
+}
+
+/// Whether the candidate profile consumed approvals correctly: every
+/// removed entry must be an approval entry binding one of this diff's
+/// protected changes (`approval_digests`), at least the entry binding
+/// this `path`'s change must be among them, and nothing may be added
+/// or edited. Consumed approvals cannot be reused by a later diff.
+fn waiver_consumption_ok(
+    base: &[u8],
+    head: &[u8],
+    path: &str,
+    digest: &str,
+    approval_digests: &[(String, String)],
+) -> bool {
+    let (Some((_, base_entries)), Some((_, head_entries))) =
+        (profile_semantics(base), profile_semantics(head))
+    else {
+        return false;
+    };
+    let mut pool: Vec<&serde_yml::Value> = base_entries.iter().collect();
+    for entry in &head_entries {
+        match pool.iter().position(|candidate| *candidate == entry) {
+            Some(index) => {
+                pool.remove(index);
+            }
+            None => return false,
+        }
+    }
+    !pool.is_empty()
+        && pool.iter().all(|entry| {
+            approval_digests
+                .iter()
+                .any(|(p, d)| entry_is_consumed_approval(entry, p, d))
+        })
+        && pool
+            .iter()
+            .any(|entry| entry_is_consumed_approval(entry, path, digest))
+}
+
+/// Whether one raw waiver entry is the AG-GATE-002 approval binding
+/// `path` to the change named by `digest`.
+fn entry_is_consumed_approval(entry: &serde_yml::Value, path: &str, digest: &str) -> bool {
+    let Some(map) = entry.as_mapping() else {
+        return false;
+    };
+    let field = |name: &str| -> Option<&str> {
+        map.iter()
+            .find(|(k, _)| k.as_str() == name)
+            .and_then(|(_, v)| v.as_str())
+    };
+    if field("rule_id") != Some("AG-GATE-002") || field("approved_change_sha256") != Some(digest) {
+        return false;
+    }
+    let Some(paths_value) = map
+        .iter()
+        .find(|(k, _)| k.as_str() == "paths")
+        .map(|(_, v)| v)
+    else {
+        return false;
+    };
+    let Some(patterns) = paths_value.as_sequence() else {
+        return false;
+    };
+    let mut builder = globset::GlobSetBuilder::new();
+    for pattern in patterns {
+        let Some(pattern) = pattern.as_str() else {
+            return false;
+        };
+        match globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+        {
+            Ok(glob) => {
+                builder.add(glob);
+            }
+            Err(_) => return false,
+        }
+    }
+    builder.build().is_ok_and(|set| set.is_match(path))
 }
 
 /// Whether `path` has the same git mode at the base commit and at `HEAD`
@@ -236,16 +350,16 @@ fn ls_tree_entry(cwd: &Path, rev: &str, path: &str) -> Option<TreeEntry> {
 /// The before/after token one side of the diff contributes to an approval
 /// digest: `absent` when the path does not exist at that revision,
 /// `<mode>:oid:<oid>` for ordinary paths, and
-/// `<mode>:sha256:<hash of the waivers-stripped content>` for the profile
-/// (its approval record lives in the profile itself, so the git oid of
-/// the whole file can never be named from inside it).
+/// `<mode>:sha256:<hash of the canonical non-waiver semantics>` for the
+/// profile (its approval record lives in the profile itself, so the git
+/// oid of the whole file can never be named from inside it).
 fn side_token(cwd: &Path, rev: &str, path: &str) -> String {
     let Some(entry) = ls_tree_entry(cwd, rev, path) else {
         return "absent".to_string();
     };
     if path == "quality-profile.yaml" {
-        return match git_show_bytes(cwd, rev, path) {
-            Some(bytes) => format!("{}:sha256:{}", entry.mode, profile_content_sha256(&bytes)),
+        return match git_show_bytes(cwd, rev, path).and_then(|bytes| profile_token_hash(&bytes)) {
+            Some(hash) => format!("{}:sha256:{}", entry.mode, hash),
             None => format!("{}:unreadable", entry.mode),
         };
     }
@@ -259,7 +373,9 @@ fn side_token(cwd: &Path, rev: &str, path: &str) -> String {
 /// `git ls-tree <base> -- <path>`, the after token from the intended
 /// content's `git hash-object` oid and intended mode (`absent` for a
 /// deletion), then hash the tuple as here. For the profile, token hashes
-/// are over the content with the `waivers:` block stripped.
+/// are over the canonical semantics of the non-`waivers` document (see
+/// `profile_token_hash`), and the candidate diff must consume (remove)
+/// the used approval entry so it cannot authorize a later re-application.
 fn approval_digest(path: &str, from_token: &str, to_token: &str) -> String {
     let mut input = Vec::new();
     for part in ["guard-ag-gate-002-approval:v1", path, from_token, to_token] {
@@ -274,11 +390,54 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// SHA-256 of the profile content with the `waivers:` block stripped, so
-/// an approval recorded *in* that block can name the rest of the profile
-/// without a self-reference.
-fn profile_content_sha256(bytes: &[u8]) -> String {
-    sha256_hex(strip_waivers_block(&String::from_utf8_lossy(bytes)).as_bytes())
+/// SHA-256 of the profile's non-`waivers` *semantics*, so an approval
+/// recorded *in* the waivers block can name the rest of the profile
+/// without a self-reference, and the digest tracks exactly what the
+/// YAML loader interprets — anchors/aliases crossing the waivers
+/// boundary resolve to their values before hashing, so swapping anchor
+/// definitions inside waivers cannot change the effective non-waiver
+/// meaning under an unchanged digest (guard#149 supervisor re-audit).
+/// Canonical form: the parsed non-waiver document converted to JSON
+/// (mapping keys must be strings) and serialized compactly with sorted
+/// keys — reproducible outside guard with any YAML loader plus sorted
+/// JSON encoding. `None` (unparseable, or non-string mapping keys)
+/// yields an unmatchable token: fail closed.
+fn profile_token_hash(bytes: &[u8]) -> Option<String> {
+    let (rest, _entries) = profile_semantics(bytes)?;
+    let json = yaml_to_json(&rest)?;
+    let canonical = serde_json::to_string(&json).ok()?;
+    Some(sha256_hex(canonical.as_bytes()))
+}
+
+fn yaml_to_json(value: &serde_yml::Value) -> Option<serde_json::Value> {
+    use serde_json::Value as Json;
+    match value {
+        serde_yml::Value::Null => Some(Json::Null),
+        serde_yml::Value::Bool(b) => Some(Json::Bool(*b)),
+        serde_yml::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(Json::Number(i.into()))
+            } else if let Some(u) = n.as_u64() {
+                Some(Json::Number(u.into()))
+            } else {
+                serde_json::Number::from_f64(n.as_f64()).map(Json::Number)
+            }
+        }
+        serde_yml::Value::String(s) => Some(Json::String(s.clone())),
+        serde_yml::Value::Sequence(seq) => seq
+            .iter()
+            .map(yaml_to_json)
+            .collect::<Option<Vec<_>>>()
+            .map(Json::Array),
+        serde_yml::Value::Mapping(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, val) in map.iter() {
+                out.insert(key.clone(), yaml_to_json(val)?);
+            }
+            Some(Json::Object(out))
+        }
+        serde_yml::Value::Tagged(tagged) => yaml_to_json(tagged.value()),
+    }
 }
 
 /// Valid AG-GATE-002 approvals recorded in the base profile. Loading goes
@@ -296,33 +455,6 @@ fn base_gate_approvals(profile_bytes: &[u8], today: IsoDate) -> Vec<Waiver> {
         .into_iter()
         .filter(|w| w.rule_id == Some(AgRuleId::AgGate002))
         .collect()
-}
-
-/// Remove the top-level `waivers:` block: from its key line up to (but not
-/// including) the next non-empty line at an indent less than or equal to
-/// the key's. Everything else is kept byte-for-byte, so the result is
-/// reproducible with plain text tools.
-fn strip_waivers_block(text: &str) -> String {
-    let mut out = String::new();
-    let mut in_waivers = false;
-    let mut waivers_indent = 0usize;
-    for line in text.split_inclusive('\n') {
-        let content = line.trim_end_matches(['\r', '\n']);
-        let indent = content.len() - content.trim_start().len();
-        let non_empty = !content.trim().is_empty();
-        if in_waivers && non_empty && indent <= waivers_indent {
-            in_waivers = false;
-        }
-        if !in_waivers && content.trim_start().starts_with("waivers:") && indent == 0 {
-            in_waivers = true;
-            waivers_indent = indent;
-            continue;
-        }
-        if !in_waivers {
-            out.push_str(line);
-        }
-    }
-    out
 }
 
 /// Split a profile document into its non-`waivers` remainder and its
@@ -355,18 +487,6 @@ fn entries_subset(superset: &[serde_yml::Value], subset: &[serde_yml::Value]) ->
         }
     }
     true
-}
-
-/// Whether the candidate profile's waiver entries are semantically the
-/// same multiset as the base entries (order and formatting may differ;
-/// any addition, edit, reissue, or removal may not).
-fn waiver_entries_equal(base: &[u8], head: &[u8]) -> bool {
-    match (profile_semantics(base), profile_semantics(head)) {
-        (Some((_, base_entries)), Some((_, head_entries))) => {
-            base_entries.len() == head_entries.len() && entries_subset(&base_entries, &head_entries)
-        }
-        _ => false,
-    }
 }
 
 /// Whether the base→HEAD profile change only shrinks the exemption
@@ -590,7 +710,8 @@ mod tests {
     fn base_approval_passes_only_the_exact_approved_change() {
         // ② approved change only: the base already records an approval
         // naming this exact REVIEW.md change (before → after); the
-        // candidate applies precisely it.
+        // candidate applies precisely it and consumes the approval
+        // entry (single-use), so it cannot be reused later.
         let before = "# Review criteria\n";
         let approved = "# Review criteria, owner approved\n";
         let dir0 = init_repo("approved-pre");
@@ -606,9 +727,30 @@ mod tests {
                 ("REVIEW.md", before),
                 ("quality-profile.yaml", &profile_with_approval(&hash)),
             ],
-            &[("REVIEW.md", approved)],
+            &[
+                ("REVIEW.md", approved),
+                ("quality-profile.yaml", PROFILE_NO_WAIVERS),
+            ],
         );
         assert!(gate002_violations(&dir, &base).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Same approved change but the approval entry is retained:
+        // unconsumed approvals fail closed (they could be reused after
+        // a later revert, A→B→A→B).
+        let (dir, base) = repo_with(
+            "approved-retained",
+            &[
+                ("REVIEW.md", before),
+                ("quality-profile.yaml", &profile_with_approval(&hash)),
+            ],
+            &[("REVIEW.md", approved)],
+        );
+        let v = gate002_violations(&dir, &base);
+        assert!(
+            v.iter().any(|x| x.file == "REVIEW.md"),
+            "retained (unconsumed) approval must not authorize: {v:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         // ③ same path, unapproved further change: the after side differs
@@ -771,14 +913,41 @@ mod tests {
         let other_waiver = format!(
             "{PROFILE_NO_WAIVERS}waivers:\n  - rule_id: \"AG-CI-001\"\n    reason: different\n"
         );
-        let h1 = profile_content_sha256(with_waiver.as_bytes());
-        let h2 = profile_content_sha256(other_waiver.as_bytes());
-        let h3 = profile_content_sha256(PROFILE_NO_WAIVERS.as_bytes());
+        let h1 = profile_token_hash(with_waiver.as_bytes()).unwrap();
+        let h2 = profile_token_hash(other_waiver.as_bytes()).unwrap();
+        let h3 = profile_token_hash(PROFILE_NO_WAIVERS.as_bytes()).unwrap();
         assert_eq!(h1, h2);
         assert_eq!(h1, h3);
         // ...but a lane change does move the hash.
         let lane_changed = with_waiver.replace("validate:fast\"", "validate:fast --x\"");
-        assert_ne!(h1, profile_content_sha256(lane_changed.as_bytes()));
+        assert_ne!(h1, profile_token_hash(lane_changed.as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn profile_token_hash_tracks_yaml_semantics_not_anchor_names() {
+        // Supervisor re-audit (guard#149): anchors/aliases crossing the
+        // waivers boundary resolve to values before hashing, so swapping
+        // anchor definitions inside waivers — which changes the
+        // effective lanes.fast — moves the digest, while entry
+        // semantics stay identical.
+        let anchored = "waivers:\n  - reason: &lane_a \"mise run validate:fast\"\n    issue: \"o/r#1\"\n  - reason: &lane_b \"mise run validate:fast --relaxed\"\n    issue: \"o/r#2\"\nlanes:\n  fast: *lane_a\n";
+        let swapped = "waivers:\n  - reason: &lane_b \"mise run validate:fast\"\n    issue: \"o/r#1\"\n  - reason: &lane_a \"mise run validate:fast --relaxed\"\n    issue: \"o/r#2\"\nlanes:\n  fast: *lane_a\n";
+        let plain = "lanes:\n  fast: \"mise run validate:fast\"\n";
+        assert_eq!(
+            profile_token_hash(anchored.as_bytes()),
+            profile_token_hash(plain.as_bytes())
+        );
+        assert_ne!(
+            profile_token_hash(anchored.as_bytes()),
+            profile_token_hash(swapped.as_bytes())
+        );
+        // The waiver entries themselves are semantically unchanged by
+        // the swap — only the resolved non-waiver meaning moved, which
+        // is exactly what the token hash (and only the hash) sees.
+        let (_, anchored_entries) = profile_semantics(anchored.as_bytes()).unwrap();
+        let (_, swapped_entries) = profile_semantics(swapped.as_bytes()).unwrap();
+        assert!(entries_subset(&anchored_entries, &swapped_entries));
+        assert!(entries_subset(&swapped_entries, &anchored_entries));
     }
 
     #[test]
@@ -793,11 +962,11 @@ mod tests {
             "quality-profile.yaml",
             &format!(
                 "100644:sha256:{}",
-                profile_content_sha256(rest_before.as_bytes())
+                profile_token_hash(rest_before.as_bytes()).unwrap()
             ),
             &format!(
                 "100644:sha256:{}",
-                profile_content_sha256(rest_after.as_bytes())
+                profile_token_hash(rest_after.as_bytes()).unwrap()
             ),
         );
         let ci_entry = "  - rule_id: \"AG-CI-001\"\n    reason: unrelated existing waiver\n    issue: \"o/r#7\"\n    expires: \"2027-01-01\"\n";
@@ -806,16 +975,30 @@ mod tests {
         );
         let base_profile = format!("{rest_before}waivers:\n{ci_entry}{gate_entry}");
 
-        // Approved non-waiver diff alone, waiver set untouched: passes.
+        // Approved non-waiver diff with the used approval consumed
+        // (removed), every other waiver untouched: passes.
         let dir = init_repo("profile-approved");
         let base = commit_files(&dir, &[("quality-profile.yaml", &base_profile)], "base");
-        let candidate = format!("{rest_after}waivers:\n{ci_entry}{gate_entry}");
+        let candidate = format!("{rest_after}waivers:\n{ci_entry}");
         commit_files(&dir, &[("quality-profile.yaml", &candidate)], "candidate");
         assert!(
             gate002_violations(&dir, &base)
                 .iter()
                 .all(|v| v.file != "quality-profile.yaml"),
-            "approved profile diff alone must pass"
+            "approved profile diff with consumption must pass"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Same approved diff but the approval entry is retained
+        // (unconsumed): fails closed so it cannot be reused later.
+        let dir = init_repo("profile-approved-retained");
+        let base = commit_files(&dir, &[("quality-profile.yaml", &base_profile)], "base");
+        let retained = format!("{rest_after}waivers:\n{ci_entry}{gate_entry}");
+        commit_files(&dir, &[("quality-profile.yaml", &retained)], "candidate");
+        let v = gate002_violations(&dir, &base);
+        assert!(
+            v.iter().any(|x| x.file == "quality-profile.yaml"),
+            "approved diff with retained approval must violate: {v:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -849,16 +1032,16 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Same approved diff + withdrawal of the approval entry itself:
-        // routes do not combine, so this also fails closed.
+        // Same approved diff but consumption bundled with removal of an
+        // unrelated waiver: only the single used entry may be consumed,
+        // so this fails closed.
         let dir = init_repo("profile-approved-minus-waiver");
         let base = commit_files(&dir, &[("quality-profile.yaml", &base_profile)], "base");
-        let shrunk = format!("{rest_after}waivers:\n{ci_entry}");
-        commit_files(&dir, &[("quality-profile.yaml", &shrunk)], "candidate");
+        commit_files(&dir, &[("quality-profile.yaml", rest_after)], "candidate");
         let v = gate002_violations(&dir, &base);
         assert!(
             v.iter().any(|x| x.file == "quality-profile.yaml"),
-            "approved diff + waiver removal must violate: {v:?}"
+            "approved diff + extra waiver removal must violate: {v:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -880,7 +1063,10 @@ mod tests {
                 "quality-profile.yaml",
                 &profile_with_approval_for(&create_hash, "CODEOWNERS"),
             )],
-            &[("CODEOWNERS", content)],
+            &[
+                ("CODEOWNERS", content),
+                ("quality-profile.yaml", PROFILE_NO_WAIVERS),
+            ],
         );
         assert!(gate002_violations(&dir, &base).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -926,6 +1112,7 @@ mod tests {
             "base",
         );
         std::fs::remove_file(dir.join("CODEOWNERS")).unwrap();
+        std::fs::write(dir.join("quality-profile.yaml"), PROFILE_NO_WAIVERS).unwrap();
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "delete codeowners"]);
         assert!(gate002_violations(&dir, &base).is_empty());
@@ -986,10 +1173,13 @@ mod tests {
             "base",
         );
         git(&dir, &["mv", "REVIEW.md", "CODEOWNERS"]);
+        // Consume both approval entries in the same candidate diff.
+        std::fs::write(dir.join("quality-profile.yaml"), PROFILE_NO_WAIVERS).unwrap();
+        git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "rename"]);
         assert!(
             gate002_violations(&dir, &base).is_empty(),
-            "rename with both bindings must pass"
+            "rename with both bindings consumed must pass"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1081,6 +1271,178 @@ mod tests {
         assert!(
             v.iter().any(|x| x.file == "quality-profile.yaml"),
             "withdrawal with mode flip must violate: {v:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_cannot_be_reapplied_after_revert() {
+        // Supervisor re-audit (guard#149): consumption makes approvals
+        // single-use across history. Chain on one repo:
+        //   base0: A + approval(A→B) recorded by owner
+        //   PR1:   B, approval consumed          -> passes, lands
+        //   owner: approval(B→A) recorded on top (REVIEW.md still B)
+        //   PR2:   A, second approval consumed   -> passes, lands
+        //   PR3:   B again with no live approval -> must violate
+        // The final A→B is the re-application the old content-only
+        // digest would have waved through with the stale first approval.
+        let a = "# Review criteria A\n";
+        let b = "# Review criteria B\n";
+        let dir0 = init_repo("reuse-pre");
+        let oid_a = blob_oid(&dir0, a);
+        let oid_b = blob_oid(&dir0, b);
+        let _ = std::fs::remove_dir_all(&dir0);
+        let hash_ab = approval_digest(
+            "REVIEW.md",
+            &oid_token("100644", &oid_a),
+            &oid_token("100644", &oid_b),
+        );
+        let hash_ba = approval_digest(
+            "REVIEW.md",
+            &oid_token("100644", &oid_b),
+            &oid_token("100644", &oid_a),
+        );
+
+        let dir = init_repo("reuse");
+        let base0 = commit_files(
+            &dir,
+            &[
+                ("REVIEW.md", a),
+                ("quality-profile.yaml", &profile_with_approval(&hash_ab)),
+            ],
+            "owner records A->B approval",
+        );
+        commit_files(
+            &dir,
+            &[
+                ("REVIEW.md", b),
+                ("quality-profile.yaml", PROFILE_NO_WAIVERS),
+            ],
+            "apply A->B consuming approval",
+        );
+        assert!(
+            gate002_violations(&dir, &base0).is_empty(),
+            "first application with consumption must pass"
+        );
+
+        // Owner records the revert approval on the then-current base.
+        let base1 = commit_files(
+            &dir,
+            &[("quality-profile.yaml", &profile_with_approval(&hash_ba))],
+            "owner records B->A approval",
+        );
+        commit_files(
+            &dir,
+            &[
+                ("REVIEW.md", a),
+                ("quality-profile.yaml", PROFILE_NO_WAIVERS),
+            ],
+            "apply B->A consuming approval",
+        );
+        assert!(
+            gate002_violations(&dir, &base1).is_empty(),
+            "revert with its own consumed approval must pass"
+        );
+
+        // Re-application: no live approval entry exists on this base.
+        let base2 = crate::checks::ag::gate_diff::git_out(&dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        commit_files(&dir, &[("REVIEW.md", b)], "re-apply A->B without approval");
+        let v = gate002_violations(&dir, &base2);
+        assert!(
+            v.iter().any(|x| x.file == "REVIEW.md"),
+            "A->B->A->B re-application without a new owner approval must violate: {v:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anchor_swap_cannot_smuggle_profile_change() {
+        // Supervisor re-audit (guard#149): swapping anchor labels inside
+        // waivers changes the resolved lanes.fast while the stripped
+        // text and the parsed waiver entries stay identical. The
+        // semantic token hash sees through it (see the unit test above);
+        // this fixes the end-to-end fixture.
+        let rest_after = "lanes:\n  fast: \"mise run validate:fast --owner-approved\"\n  integration: \"mise run validate:integration\"\n";
+        let anchored_entries = "waivers:\n  - reason: &lane_a \"mise run validate:fast\"\n    issue: \"o/r#1\"\n  - reason: &lane_b \"mise run validate:fast --relaxed\"\n    issue: \"o/r#2\"\n";
+        let base_rest =
+            "lanes:\n  fast: *lane_a\n  integration: \"mise run validate:integration\"\n";
+        let digest = approval_digest(
+            "quality-profile.yaml",
+            &format!(
+                "100644:sha256:{}",
+                profile_token_hash(format!("{anchored_entries}{base_rest}").as_bytes()).unwrap()
+            ),
+            &format!(
+                "100644:sha256:{}",
+                profile_token_hash(rest_after.as_bytes()).unwrap()
+            ),
+        );
+        let gate_entry = format!(
+            "  - rule_id: \"AG-GATE-002\"\n    reason: owner approved this exact profile change\n    issue: \"o/r#149\"\n    expires: \"2027-03-31\"\n    paths:\n      - \"quality-profile.yaml\"\n    approved_change_sha256: \"{digest}\"\n"
+        );
+        let base_profile = format!("{anchored_entries}{gate_entry}{base_rest}");
+
+        // Legitimate approved diff (plain after-text, approval consumed).
+        let dir = init_repo("anchor-legit");
+        let base = commit_files(&dir, &[("quality-profile.yaml", &base_profile)], "base");
+        let plain_entries = "waivers:\n  - reason: \"mise run validate:fast\"\n    issue: \"o/r#1\"\n  - reason: \"mise run validate:fast --relaxed\"\n    issue: \"o/r#2\"\n";
+        let candidate = format!("{plain_entries}{rest_after}");
+        commit_files(&dir, &[("quality-profile.yaml", &candidate)], "candidate");
+        assert!(
+            gate002_violations(&dir, &base)
+                .iter()
+                .all(|v| v.file != "quality-profile.yaml"),
+            "approved profile diff must pass"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Anchor-swap smuggle: anchor labels exchanged between the two
+        // waiver reasons, lanes.fast text unchanged, approval consumed.
+        // The resolved fast lane silently becomes the relaxed command.
+        let dir = init_repo("anchor-swap");
+        let base = commit_files(&dir, &[("quality-profile.yaml", &base_profile)], "base");
+        let swapped_entries = "waivers:\n  - reason: &lane_b \"mise run validate:fast\"\n    issue: \"o/r#1\"\n  - reason: &lane_a \"mise run validate:fast --relaxed\"\n    issue: \"o/r#2\"\n";
+        let smuggled = format!("{swapped_entries}{base_rest}");
+        commit_files(&dir, &[("quality-profile.yaml", &smuggled)], "candidate");
+        let v = gate002_violations(&dir, &base);
+        assert!(
+            v.iter().any(|x| x.file == "quality-profile.yaml"),
+            "anchor-swap smuggle must violate: {v:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_deletion_is_never_authorized() {
+        // Deliberate prohibition (documented in the catalog): even a
+        // change-bound approval naming (profile → absent) does not
+        // authorize deleting quality-profile.yaml itself.
+        let dir0 = init_repo("profile-delete-pre");
+        let before_token = format!(
+            "100644:sha256:{}",
+            profile_token_hash(PROFILE_NO_WAIVERS.as_bytes()).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir0);
+        let hash = approval_digest("quality-profile.yaml", &before_token, "absent");
+        let dir = init_repo("profile-delete");
+        let base = commit_files(
+            &dir,
+            &[(
+                "quality-profile.yaml",
+                &profile_with_approval_for(&hash, "quality-profile.yaml"),
+            )],
+            "base",
+        );
+        std::fs::remove_file(dir.join("quality-profile.yaml")).unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "delete profile"]);
+        let v = gate002_violations(&dir, &base);
+        assert!(
+            v.iter().any(|x| x.file == "quality-profile.yaml"),
+            "profile deletion must stay a violation even with a bound approval: {v:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
