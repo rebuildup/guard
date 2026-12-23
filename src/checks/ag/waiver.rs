@@ -10,6 +10,14 @@
 //! - `expires`: ISO-8601 date (`YYYY-MM-DD`); expired dates fail closed
 //! - `paths`: optional list of repo-root-relative glob patterns scoping the
 //!   exemption to matching violation files; absent means rule-wide
+//! - `approved_change_sha256`: AG-GATE-002 only (guard#149). A lower-case hex
+//!   SHA-256 binding the approval to one exact protected-surface *change*:
+//!   the exact path plus its before/after `(mode, object)` pair across the
+//!   diff (see `repo::gate_surface` for the token formula). AG-GATE-002
+//!   waivers must carry both `paths:` and `approved_change_sha256:`, and
+//!   they take effect only when present in the *base* profile — a waiver
+//!   introduced by the candidate diff itself never authorizes its own
+//!   protected-surface change.
 //!
 //! An expired waiver is itself a violation, and the exemption it declares
 //! does not apply.
@@ -125,6 +133,12 @@ pub struct Waiver {
     /// matches at least one pattern. Patterns are validated at load, so a
     /// `Some` value always compiles.
     pub paths: Option<Vec<String>>,
+    /// Optional SHA-256 (lower-case hex) of the exact approved change
+    /// (path + before/after mode and object; see `repo::gate_surface`).
+    /// Only meaningful — and only accepted — for AG-GATE-002 waivers,
+    /// which require it together with `paths:` (guard#149); validated at
+    /// load, so a `Some` value is always 64 lower-case hex characters.
+    pub approved_change_sha256: Option<String>,
 }
 
 impl Waiver {
@@ -287,10 +301,59 @@ pub fn load_waivers(
                 }
             },
         };
+        // `approved_change_sha256:` binds an AG-GATE-002 approval to one exact
+        // protected-surface change (path + before/after mode and object,
+        // guard#149). It is accepted only on AG-GATE-002 waivers, and
+        // AG-GATE-002 waivers require it together with a `paths:` scope: a
+        // rule-wide or change-free approval is exactly the broad
+        // self-issued exemption this contract removes.
+        // Malformed or misplaced declarations invalidate the whole waiver.
+        let mut approved_valid = true;
+        let approved_change_sha256 = match field("approved_change_sha256") {
+            None => None,
+            Some(hash) => {
+                if rule_id != Some(AgRuleId::AgGate002) {
+                    out.push_violation(waiver_violation(
+                        line,
+                        "waiver `approved_change_sha256` is only valid for AG-GATE-002 waivers",
+                    ));
+                    approved_valid = false;
+                    None
+                } else if is_sha256_hex(hash) {
+                    Some(hash.to_string())
+                } else {
+                    out.push_violation(waiver_violation(
+                        line,
+                        "waiver `approved_change_sha256` must be a 64-character lower-case hex SHA-256",
+                    ));
+                    approved_valid = false;
+                    None
+                }
+            }
+        };
+        let mut binding_valid = true;
+        if rule_id == Some(AgRuleId::AgGate002) {
+            if paths_valid && paths.is_none() {
+                out.push_violation(waiver_violation(
+                    line,
+                    "AG-GATE-002 waiver must declare a `paths:` scope; rule-wide protected-surface approvals are not accepted (guard#149)",
+                ));
+                binding_valid = false;
+            }
+            if approved_change_sha256.is_none() && approved_valid {
+                out.push_violation(waiver_violation(
+                    line,
+                    "AG-GATE-002 waiver must declare `approved_change_sha256` binding it to the exact approved protected-surface change (guard#149)",
+                ));
+                binding_valid = false;
+            }
+        }
         if let (Some(rule_id), Some(expires)) = (rule_id, expires)
             && !reason.is_empty()
             && !issue.is_empty()
             && paths_valid
+            && approved_valid
+            && binding_valid
         {
             valid.push(Waiver {
                 rule_id: Some(rule_id),
@@ -298,6 +361,7 @@ pub fn load_waivers(
                 issue,
                 expires,
                 paths,
+                approved_change_sha256,
             });
         }
     }
@@ -368,6 +432,13 @@ fn parse_waiver_paths(
         patterns.push(pattern.to_string());
     }
     Some(patterns)
+}
+
+/// Lower-case hex SHA-256: exactly 64 characters of `[0-9a-f]`.
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// `owner/repo#number`, with a non-empty owner/repo and a numeric issue.
@@ -583,6 +654,85 @@ mod tests {
         let (violations, _) = audit("waivers: \"oops\"\n");
         assert_eq!(violations.len(), 1);
         assert!(violations[0].message.contains("`waivers` must be a list"));
+    }
+
+    #[test]
+    fn gate002_waiver_requires_paths_and_content_binding() {
+        // Legacy rule-wide GATE-002 waiver: no paths, no hash — invalid.
+        let legacy = "waivers:\n  - rule_id: \"AG-GATE-002\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n";
+        let (violations, valid) = audit(legacy);
+        assert!(valid.is_empty());
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.message.contains("AG-GATE-002 waiver must"))
+        );
+
+        // Paths without the content binding still fails.
+        let unbound = "waivers:\n  - rule_id: \"AG-GATE-002\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n    paths:\n      - \"REVIEW.md\"\n";
+        let (violations, valid) = audit(unbound);
+        assert!(valid.is_empty());
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(
+            violations[0]
+                .message
+                .contains("must declare `approved_change_sha256`")
+        );
+
+        // Fully bound form loads.
+        let hash = "a".repeat(64);
+        let bound = format!(
+            "waivers:\n  - rule_id: \"AG-GATE-002\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n    paths:\n      - \"REVIEW.md\"\n    approved_change_sha256: \"{hash}\"\n"
+        );
+        let (violations, valid) = audit(&bound);
+        assert!(violations.is_empty(), "{violations:?}");
+        assert_eq!(valid.len(), 1);
+        assert_eq!(
+            valid[0].approved_change_sha256.as_deref(),
+            Some(hash.as_str())
+        );
+    }
+
+    #[test]
+    fn approved_change_sha256_format_and_placement_are_validated() {
+        // Malformed hash on a GATE-002 waiver.
+        let bad = "waivers:\n  - rule_id: \"AG-GATE-002\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n    paths:\n      - \"REVIEW.md\"\n    approved_change_sha256: \"XYZ\"\n";
+        let (violations, valid) = audit(bad);
+        assert!(valid.is_empty());
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.message.contains("64-character lower-case hex"))
+        );
+
+        // Upper-case hex is not the canonical form.
+        let upper = "b".repeat(64).to_uppercase();
+        let bad = format!(
+            "waivers:\n  - rule_id: \"AG-GATE-002\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n    paths:\n      - \"REVIEW.md\"\n    approved_change_sha256: \"{upper}\"\n"
+        );
+        let (violations, valid) = audit(&bad);
+        assert!(valid.is_empty());
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.message.contains("64-character lower-case hex"))
+        );
+
+        // The binding field on a non-GATE-002 waiver is rejected.
+        let hash = "c".repeat(64);
+        let misplaced = format!(
+            "waivers:\n  - rule_id: \"AG-CI-001\"\n    reason: r\n    issue: \"o/r#1\"\n    expires: \"2027-01-01\"\n    approved_change_sha256: \"{hash}\"\n"
+        );
+        let (violations, valid) = audit(&misplaced);
+        assert!(valid.is_empty());
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.message.contains("only valid for AG-GATE-002"))
+        );
+        assert!(is_sha256_hex(&hash));
+        assert!(!is_sha256_hex(&upper));
     }
 
     #[test]

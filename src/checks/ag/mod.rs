@@ -214,9 +214,11 @@ impl AgRuleId {
             }
             Self::AgGate002 => {
                 "revert this change to the protected gate-defining surface, or obtain explicit \
-                 user-approved authorization recorded as a waiver with an Issue and expiry \
-                 before re-applying it; do not add an agent-initiated `waivers:` entry to bypass \
-                 a block — fix the underlying violation instead, then re-run `guard check`"
+                 user-approved authorization recorded on the base branch as a path-scoped, \
+                 change-bound AG-GATE-002 waiver (`paths:` + `approved_change_sha256:` with Issue \
+                 and expiry) before re-applying it; do not add an agent-initiated `waivers:` \
+                 entry to bypass a block — fix the underlying violation instead, then re-run \
+                 `guard check`"
             }
             Self::AgWt001 => {
                 "remove the unsafe globs / secret-file entries from `.worktreeinclude`, or add \
@@ -487,11 +489,14 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     // `(rule, path scope)`: `None` scope is a rule-wide waiver, `Some(set)`
     // suppresses only violations whose `file` matches a `paths:` glob
     // (guard#165). Compiled once here; per-violation matching is a set
-    // lookup.
+    // lookup. AG-GATE-002 is excluded (guard#149): its authorization is
+    // decided inside `gate_surface` from the *base* profile only, so a
+    // waiver the candidate snapshot itself declares can never suppress
+    // the protected-surface change shipped in the same diff.
     let waived: Vec<(AgRuleId, Option<globset::GlobSet>)> = waivers
         .iter()
         .filter_map(|w| w.rule_id.map(|r| (r, w.path_matcher())))
-        .filter(|(r, _)| r.waiver_eligible())
+        .filter(|(r, _)| r.waiver_eligible() && *r != AgRuleId::AgGate002)
         .collect();
 
     // AG-CI-002: repository declaration contract. The rule targets
@@ -530,7 +535,7 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
             let (vs, ds) = gate_diff::check(cwd, base, input.base_strict);
             out.violations.extend(vs);
             out.diagnostics.extend(ds);
-            let (vs, ds) = gate_surface::check(cwd, base, input.base_strict);
+            let (vs, ds) = gate_surface::check(cwd, base, input.base_strict, input.today);
             out.violations.extend(vs);
             out.diagnostics.extend(ds);
         }
