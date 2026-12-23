@@ -39,14 +39,20 @@ use std::path::Path;
 
 /// Retired Orca / Linear integration identifiers
 /// (`docs/specs/github-only-source-of-truth.md`, migration section).
-const RETIRED_TOKENS: &[&str] = &[
+///
+/// Identifier tokens name an integration artifact and are matched at
+/// identifier boundaries, including path separators so references to
+/// descendants of retired artifacts still match. The explicit Homebrew
+/// cask namespace is a separate package identifier (guard#162).
+/// `linear.app` is a locator, not an identifier, and keeps substring matching.
+const RETIRED_IDENTS: &[&str] = &[
     "stablyai/orca",
     "orca-frontend",
     "orca-cli",
     "orca-per-workspace-env",
     "linear-release-control",
-    "linear.app",
 ];
+const RETIRED_LOCATORS: &[&str] = &["linear.app"];
 
 /// Configuration file extensions scanned for retired tracker identifiers.
 const CONFIG_EXTENSIONS: &[&str] = &[
@@ -120,7 +126,21 @@ pub fn check(
             Some(Ok(text)) => text,
         };
         let lower = text.to_lowercase();
-        for token in RETIRED_TOKENS {
+        for token in RETIRED_IDENTS {
+            if let Some(offset) = ident_match(&lower, token) {
+                violations.push(
+                    AgViolation::new(
+                        AgRuleId::AgSot001,
+                        path,
+                        format!(
+                            "retired tracker integration `{token}` reappears in {path}; GitHub is the only supported tracker/integration"
+                        ),
+                    )
+                    .at_line(line_at_byte(&lower, offset)),
+                );
+            }
+        }
+        for token in RETIRED_LOCATORS {
             if lower.contains(token) {
                 violations.push(
                     AgViolation::new(
@@ -210,6 +230,58 @@ pub fn check(
     }
 
     violations
+}
+
+/// Byte offset of the first boundary-respecting occurrence of `token`.
+/// Path separators are boundaries: a reference to a subpath of a retired
+/// artifact is still a reference to that artifact. Only the explicit
+/// Homebrew cask namespace is a distinct package identifier.
+fn ident_match(lower: &str, token: &str) -> Option<usize> {
+    lower.match_indices(token).find_map(|(i, _)| {
+        let prefix = &lower[..i];
+        let suffix = &lower[i + token.len()..];
+        let before_ok = !prefix.chars().next_back().is_some_and(is_ident_char);
+        let after_ok = !suffix.chars().next().is_some_and(is_ident_char);
+        (before_ok && after_ok && !is_brew_cask_namespace(prefix, token, suffix)).then_some(i)
+    })
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Exclude only `brew-cask:stablyai/orca/<cask>` package identifiers.
+/// Require the explicit backend prefix and a single nonempty cask segment.
+fn is_brew_cask_namespace(prefix: &str, token: &str, suffix: &str) -> bool {
+    if token != "stablyai/orca" {
+        return false;
+    }
+    let Some(before_backend) = prefix.strip_suffix("brew-cask:") else {
+        return false;
+    };
+    if before_backend
+        .chars()
+        .next_back()
+        .is_some_and(is_ident_char)
+    {
+        return false;
+    }
+    let Some(cask) = suffix.strip_prefix('/') else {
+        return false;
+    };
+    let end = cask
+        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | '+' | '@'))
+        .unwrap_or(cask.len());
+    end > 0 && !cask[end..].starts_with('/')
+}
+
+/// 1-based line number containing byte `offset` of `text`.
+fn line_at_byte(text: &str, offset: usize) -> u32 {
+    (text[..offset.min(text.len())]
+        .bytes()
+        .filter(|b| *b == b'\n')
+        .count()
+        + 1) as u32
 }
 
 /// First 1-based line containing `needle` (case-insensitive).

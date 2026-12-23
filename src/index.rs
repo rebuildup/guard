@@ -480,6 +480,11 @@ mod tests {
             .arg("-C")
             .arg(dir)
             .args(args)
+            // Fixture repos are not audit targets: keep ambient git config
+            // (e.g. a globally installed core.hooksPath) from firing hooks
+            // inside them (issue #157).
+            .env("GIT_CONFIG_GLOBAL", dir.join("guard-test-empty-gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
         assert!(
