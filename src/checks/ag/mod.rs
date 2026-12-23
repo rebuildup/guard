@@ -215,7 +215,7 @@ impl AgRuleId {
             Self::AgGate002 => {
                 "revert this change to the protected gate-defining surface, or obtain explicit \
                  user-approved authorization recorded on the base branch as a path-scoped, \
-                 content-bound AG-GATE-002 waiver (`paths:` + `approved_sha256:` with Issue \
+                 change-bound AG-GATE-002 waiver (`paths:` + `approved_change_sha256:` with Issue \
                  and expiry) before re-applying it; do not add an agent-initiated `waivers:` \
                  entry to bypass a block — fix the underlying violation instead, then re-run \
                  `guard check`"
