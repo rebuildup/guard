@@ -371,7 +371,12 @@ fn hints_in(path: &str, text: &str, scan_test_infrastructure: bool) -> Vec<AgVio
         for pattern in RISK_PATTERNS.iter() {
             // Check every candidate: one excluded host must not hide a
             // later external endpoint on the same line.
-            let flagged = if pattern.host_endpoint {
+            let flagged = if pattern.kind.contains("dangerouslySetInnerHTML") {
+                pattern
+                    .re
+                    .find_iter(line)
+                    .any(|hit| !inner_html_is_static(line, hit.start()))
+            } else if pattern.host_endpoint {
                 pattern.re.find_iter(line).any(|hit| {
                     let host = hit.as_str().trim_start_matches("http://");
                     !non_endpoint_host(host)
@@ -420,13 +425,58 @@ fn is_source_script(path: &str) -> bool {
         .is_some_and(|(_, ext)| SOURCE_EXTENSIONS.contains(&ext))
 }
 
-/// Whether a `http://` host is not an external endpoint (loopback or an
-/// XML/schema namespace identifier).
+/// Whether a `http://` host is not an external endpoint (loopback, a
+/// single-label internal/container-service name, or an XML/schema
+/// namespace identifier).
 fn non_endpoint_host(host: &str) -> bool {
-    NON_ENDPOINT_HOSTS.contains(&host)
+    // Single-label names (no dot) are intranet/container DNS identities
+    // such as `tastile-api`, never public internet endpoints.
+    !host.contains('.')
+        || NON_ENDPOINT_HOSTS.contains(&host)
         || NON_ENDPOINT_HOST_SUFFIXES
             .iter()
             .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+/// Whether the `dangerouslySetInnerHTML` occurrence at `hit_start` in
+/// `line` injects a provably static string: a quoted literal, a template
+/// literal without interpolation, or a bare identifier (a named constant
+/// whose definition is the audit surface, not this sink site).
+/// Interpolated templates, member accesses, and computed expressions
+/// stay flagged.
+fn inner_html_is_static(line: &str, hit_start: usize) -> bool {
+    let rest = &line[hit_start..];
+    let Some(html_at) = rest.find("__html") else {
+        return false;
+    };
+    let after = rest[html_at + "__html".len()..].trim_start();
+    let Some(after) = after.strip_prefix(':') else {
+        return false;
+    };
+    let after = after.trim_start();
+    let mut chars = after.chars();
+    match chars.next() {
+        Some('"') | Some('\'') => true,
+        Some('`') => {
+            // Template literal: static iff no interpolation appears before
+            // the closing backtick (or end of line for multi-line literals,
+            // where only this line's segment is judged).
+            let seg = after[1..].split('`').next().unwrap_or("");
+            !seg.contains("${")
+        }
+        Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$' => {
+            // Bare identifier only when the whole value is that identifier:
+            // the next non-name char must terminate the expression.
+            let name_len = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                .map(|c| c.len_utf8())
+                .sum::<usize>();
+            let tail = after[name_len..].trim_start();
+            tail.starts_with(',') || tail.starts_with('}') || tail.is_empty()
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -600,6 +650,50 @@ mod tests {
         assert_eq!(hints_in("src/client.go", &reversed, true).len(), 1);
         let only_local = format!("const urls = [\"{FIX_HTTP_LOCALHOST}\", \"{FIX_W3_NS}\"];\n");
         assert!(hints_in("src/client.go", &only_local, true).is_empty());
+    }
+
+    #[test]
+    fn single_label_internal_hosts_are_not_external_endpoints() {
+        assert!(non_endpoint_host("tastile-api"));
+        assert!(non_endpoint_host("postgres"));
+        assert!(!non_endpoint_host("api.example.com"));
+    }
+
+    #[test]
+    fn static_inner_html_sources_are_not_flagged() {
+        // Quoted literal and bare-identifier (named constant) sources are
+        // static by construction; interpolated / member-access sources
+        // remain flagged.
+        let lit = "return <div dangerouslySetInnerHTML={{ __html: \"<b>x</b>\" }} />;";
+        assert!(inner_html_is_static(
+            lit,
+            lit.find("dangerouslySetInnerHTML").unwrap()
+        ));
+        let tpl = "return <div dangerouslySetInnerHTML={{ __html: `<b>x</b>` }} />;";
+        assert!(inner_html_is_static(
+            tpl,
+            tpl.find("dangerouslySetInnerHTML").unwrap()
+        ));
+        let ident = "return <div dangerouslySetInnerHTML={{ __html: themeScript }} />;";
+        assert!(inner_html_is_static(
+            ident,
+            ident.find("dangerouslySetInnerHTML").unwrap()
+        ));
+        let dyn_tpl = "return <div dangerouslySetInnerHTML={{ __html: `<b>${user}</b>` }} />;";
+        assert!(!inner_html_is_static(
+            dyn_tpl,
+            dyn_tpl.find("dangerouslySetInnerHTML").unwrap()
+        ));
+        let member = "return <div dangerouslySetInnerHTML={{ __html: props.body }} />;";
+        assert!(!inner_html_is_static(
+            member,
+            member.find("dangerouslySetInnerHTML").unwrap()
+        ));
+        let bare = "const x = window.dangerouslySetInnerHTML;";
+        assert!(!inner_html_is_static(
+            bare,
+            bare.find("dangerouslySetInnerHTML").unwrap()
+        ));
     }
 
     #[test]
