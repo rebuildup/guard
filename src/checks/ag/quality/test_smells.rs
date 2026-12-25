@@ -322,13 +322,22 @@ mod tests {
         // The title's apostrophe must not truncate the strip: the leftover
         // `should load` is not assertion evidence.
         let js = "it(\"user's settings should load\", () => {});\nit('loads', () => {\n  expect(1).toBe(1);\n});\n";
-        assert_eq!(assertionless_blocks(js, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(js, &std::collections::HashSet::new()),
+            vec![1]
+        );
         // An escaped quote of the same kind inside the title is skipped.
         let esc = "it(\"say \\\"should\\\" now\", () => {});\n";
-        assert_eq!(assertionless_blocks(esc, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(esc, &std::collections::HashSet::new()),
+            vec![1]
+        );
         // A backtick title containing other quote kinds is stripped whole.
         let bt = "it(`says \"should\"`, () => {});\n";
-        assert_eq!(assertionless_blocks(bt, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(bt, &std::collections::HashSet::new()),
+            vec![1]
+        );
         // A real body assertion after a quoted title still counts.
         let body = "it(\"user's settings should load\", () => {\n  expect(x).toBe(1);\n});\n";
         assert!(assertionless_blocks(body, &std::collections::HashSet::new()).is_empty());
@@ -362,7 +371,10 @@ mod tests {
     #[test]
     fn assertionless_js_block_is_flagged() {
         let text = "it('loads the page', async () => {\n  const r = await load();\n  log(r);\n});\n\nit('asserts', () => {\n  expect(1).toBe(1);\n});\n";
-        assert_eq!(assertionless_blocks(text, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(text, &std::collections::HashSet::new()),
+            vec![1]
+        );
     }
 
     #[test]
@@ -377,14 +389,22 @@ mod tests {
         assert!(assertionless_blocks(fixture, &std::collections::HashSet::new()).is_empty());
         // A genuinely assertion-less block is still flagged.
         let empty = "test('does nothing', () => {\n  const x = 1;\n});\n";
-        assert_eq!(assertionless_blocks(empty, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(empty, &std::collections::HashSet::new()),
+            vec![1]
+        );
         // An inline `it(` inside a `describe(` callback on one line is a
         // real declaration and stays checked (guard#155).
         let inline = "describe('routes', () => { it(\"missing\", () => {}); });\n";
-        assert_eq!(assertionless_blocks(inline, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(inline, &std::collections::HashSet::new()),
+            vec![1]
+        );
         let inline_asserted =
             "describe('routes', () => { it(\"ok\", () => { expect(1).toBe(1); }); });\n";
-        assert!(assertionless_blocks(inline_asserted, &std::collections::HashSet::new()).is_empty());
+        assert!(
+            assertionless_blocks(inline_asserted, &std::collections::HashSet::new()).is_empty()
+        );
     }
 
     #[test]
@@ -396,11 +416,17 @@ mod tests {
         // The same call shape without a local definition is not proof of
         // an assertion: the name alone must not pass the check.
         let undefined_helper = "it('public-home', async () => expectCase('public-home', '/'));\n";
-        assert_eq!(assertionless_blocks(undefined_helper, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(undefined_helper, &std::collections::HashSet::new()),
+            vec![1]
+        );
         // `expectation(`-style non-assertion names do not count even when
         // a same-named binding exists.
         let nonassert = "function expectation(x: number) { return x; }\nit('computes', () => {\n  const y = expectation(1);\n});\n";
-        assert_eq!(assertionless_blocks(nonassert, &std::collections::HashSet::new()), vec![2]);
+        assert_eq!(
+            assertionless_blocks(nonassert, &std::collections::HashSet::new()),
+            vec![2]
+        );
     }
 
     #[test]
@@ -419,7 +445,10 @@ mod tests {
     #[test]
     fn assertionless_rust_block_is_flagged() {
         let text = "#[test]\nfn quiet_case() {\n  let x = 1;\n  log(x);\n}\n\n#[test]\nfn with_assert() {\n  assert_eq!(1, 1);\n}\n";
-        assert_eq!(assertionless_blocks(text, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(text, &std::collections::HashSet::new()),
+            vec![1]
+        );
     }
 
     #[test]
@@ -442,10 +471,16 @@ mod tests {
     fn title_and_fn_name_are_not_assertion_evidence() {
         // The JS title contains `should`; the block body has no assertion.
         let js = "it('should load', () => {});\nit('loads', () => {\n  expect(1).toBe(1);\n});\n";
-        assert_eq!(assertionless_blocks(js, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(js, &std::collections::HashSet::new()),
+            vec![1]
+        );
         // The Rust fn name contains `assert`; the block body has no
         // assertion.
         let rust = "#[test]\nfn test_assertion() {}\n\n#[test]\nfn with_assert() {\n  assert_eq!(1, 1);\n}\n";
-        assert_eq!(assertionless_blocks(rust, &std::collections::HashSet::new()), vec![1]);
+        assert_eq!(
+            assertionless_blocks(rust, &std::collections::HashSet::new()),
+            vec![1]
+        );
     }
 }

@@ -372,7 +372,10 @@ fn hints_in(path: &str, text: &str, scan_test_infrastructure: bool) -> Vec<AgVio
             // Check every candidate: one excluded host must not hide a
             // later external endpoint on the same line.
             let flagged = if pattern.kind.contains("dangerouslySetInnerHTML") {
-                pattern.re.find_iter(line).any(|hit| !inner_html_is_static(line, hit.start()))
+                pattern
+                    .re
+                    .find_iter(line)
+                    .any(|hit| !inner_html_is_static(line, hit.start()))
             } else if pattern.host_endpoint {
                 pattern.re.find_iter(line).any(|hit| {
                     let host = hit.as_str().trim_start_matches("http://");
@@ -662,17 +665,35 @@ mod tests {
         // static by construction; interpolated / member-access sources
         // remain flagged.
         let lit = "return <div dangerouslySetInnerHTML={{ __html: \"<b>x</b>\" }} />;";
-        assert!(inner_html_is_static(lit, lit.find("dangerouslySetInnerHTML").unwrap()));
+        assert!(inner_html_is_static(
+            lit,
+            lit.find("dangerouslySetInnerHTML").unwrap()
+        ));
         let tpl = "return <div dangerouslySetInnerHTML={{ __html: `<b>x</b>` }} />;";
-        assert!(inner_html_is_static(tpl, tpl.find("dangerouslySetInnerHTML").unwrap()));
+        assert!(inner_html_is_static(
+            tpl,
+            tpl.find("dangerouslySetInnerHTML").unwrap()
+        ));
         let ident = "return <div dangerouslySetInnerHTML={{ __html: themeScript }} />;";
-        assert!(inner_html_is_static(ident, ident.find("dangerouslySetInnerHTML").unwrap()));
+        assert!(inner_html_is_static(
+            ident,
+            ident.find("dangerouslySetInnerHTML").unwrap()
+        ));
         let dyn_tpl = "return <div dangerouslySetInnerHTML={{ __html: `<b>${user}</b>` }} />;";
-        assert!(!inner_html_is_static(dyn_tpl, dyn_tpl.find("dangerouslySetInnerHTML").unwrap()));
+        assert!(!inner_html_is_static(
+            dyn_tpl,
+            dyn_tpl.find("dangerouslySetInnerHTML").unwrap()
+        ));
         let member = "return <div dangerouslySetInnerHTML={{ __html: props.body }} />;";
-        assert!(!inner_html_is_static(member, member.find("dangerouslySetInnerHTML").unwrap()));
+        assert!(!inner_html_is_static(
+            member,
+            member.find("dangerouslySetInnerHTML").unwrap()
+        ));
         let bare = "const x = window.dangerouslySetInnerHTML;";
-        assert!(!inner_html_is_static(bare, bare.find("dangerouslySetInnerHTML").unwrap()));
+        assert!(!inner_html_is_static(
+            bare,
+            bare.find("dangerouslySetInnerHTML").unwrap()
+        ));
     }
 
     #[test]
