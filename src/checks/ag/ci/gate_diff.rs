@@ -256,6 +256,7 @@ pub fn check(
 
 fn is_gate_defining(path: &str) -> bool {
     path == "quality-profile.yaml"
+        || path.starts_with(".source/")
         || (path.starts_with(".github/workflows/") && path.ends_with(".yml"))
 }
 
