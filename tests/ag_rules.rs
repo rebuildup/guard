@@ -5094,3 +5094,28 @@ fn wt001_quoted_build_table_header_is_recognized() {
         assert!(v[0].contains("shared across worktrees"), "{v:?}");
     }
 }
+
+#[test]
+fn source_gate001_rename_loses_protected_path_but_copy_keeps_it() {
+    let f = Fixture::new();
+    let path = ".source/tsconfig.json";
+    git(&f.root, &["config", "diff.renames", "true"]);
+    f.stage(path, "{}");
+    f.commit_all("base");
+    git(&f.root, &["mv", path, "outside.json"]);
+    f.commit_all("move");
+    let out = f.audit(Some("HEAD~1"));
+    assert!(
+        out.violations
+            .iter()
+            .any(|v| v.rule_id == AgRuleId::AgGate001 && v.file == path)
+    );
+    f.stage(path, "{}");
+    f.commit_all("restore");
+    f.stage("copy.json", "{}");
+    f.commit_all("copy");
+    assert!(
+        f.violations_for(Some("HEAD~1"), AgRuleId::AgGate001)
+            .is_empty()
+    );
+}
