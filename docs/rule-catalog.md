@@ -98,3 +98,19 @@ status の意味: `adopted` は所有者 repository へ反映済み、`proposed`
 - `hygiene/barrel-files` の「参照されない再 export」「循環」は knip の `exports`/`cycles` issue type で検出する。「透過再 export のみの任意 index」の判定は ast-grep の構文パターンで表現し、表現できない残余は未対応として明示する。
 - `code/lint-baseline` の具体的な rule 集合は対象 repository の stack に依存する。v0.1.0 では adapter 契約と代表 rule のみを確定し、repo ごとの rule 選定は導入時に行う。
 - receiver と重複する意味の判定など、既存規則にも明示的構文パターンにもない意味判断は規約化しない (#8 受入条件)。
+
+## Source native CI（guard #184 / aude-skills #375）
+
+既存 GitHub 検査と独立に、index の `.source/` で Source 検査を開始する。`AG-CI-001` は verify.ts の ticket と freeze.ts の quality を要求する。`AG-CI-004` は下記の静的形式だけを受理し、未知の構文、動的 import、追加 workflow、追跡された .modules、不一致の lock は必須診断にする。検査対象は実行しない。
+
+```ts
+import {defineWorkflow,pullRequest} from '@tanstack-source/ci'
+import {ticket} from 'src:rebuildup/native-steps-375@9e7d332f97bda1973224705bf1c852d643a886ac/jobs.ts'
+export default defineWorkflow('verify',{on:[pullRequest({branches:['release-0-1-1']})]}).job('ticket',ticket)
+```
+
+`.source/workflows/verify.ts` は上の3行を用いる。release の数字、所有者、repo 名、40桁小文字 hex の commit は対象に合わせる。2行目の末尾には ` // shared` を許す。freeze.ts は同じ形式で verify → freeze、ticket → quality、release-X-Y-Z → main とする。両方が同じ `jobs.ts` を参照し、`.source/src.lock` は version 1、imports 1件で参照と commit が一致し、tree と sha256 が正しい形式であることを確認する。
+
+`AG-GATE-001` は `.source/**` の削除、`AG-GATE-002` はその全変更を base..HEAD で検査する。設定と共有入力も含む。完全削除の検出には信頼できる base が必要。実際の対象 SHA、現在の release 名、共有 job の中身と取得物の integrity、更新後の再評価（AG-CI-003 相当）は Source の信頼済み plan と hosted 証跡で別途照合する。静的検査だけでは保証しない。
+
+候補は同一 commit で `cargo build --locked --release` し、commit、OS、guard version、binary の SHA-256、使用した aude-skills 規約の revision を local / hosted の証跡に残す。version 表示だけで正式配備と判定しない。

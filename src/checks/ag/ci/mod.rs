@@ -8,6 +8,7 @@
 //! re-exports in `ag/mod.rs`.
 
 pub mod gate_diff;
+pub(crate) mod native;
 pub mod profile;
 pub mod workflow;
 pub mod workflow_honesty;

@@ -68,6 +68,7 @@
 //! Protected surfaces (`guard-rules.md` registry, verbatim):
 //!
 //! - `.github/workflows/**`
+//! - `.source/**` (Source native workflows, shared bindings and config)
 //! - `quality-profile.yaml`
 //! - `REVIEW.md`
 //! - `.claude/settings*.json`
@@ -518,7 +519,7 @@ pub(crate) fn is_protected(path: &str) -> bool {
     if path == "quality-profile.yaml" || path == "REVIEW.md" {
         return true;
     }
-    if path.starts_with(".github/workflows/") {
+    if path.starts_with(".github/workflows/") || path.starts_with(".source/") || path == ".source" {
         return true;
     }
     // `.claude/settings*.json` is not a recursive glob: `*` must not match

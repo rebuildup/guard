@@ -518,6 +518,7 @@ pub fn run_audit(input: &AuditInput) -> AuditOutcome {
     }
 
     // AG-CI-001 / AG-CI-003: PR workflow routing and concurrency.
+    ci::native::check(input.snapshot, cwd, &mut out);
     for v in workflow::check(input.snapshot, cwd, &mut out) {
         out.push_violation(v);
     }
