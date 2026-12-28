@@ -211,10 +211,22 @@ pub fn check(
         }
     };
     for entry in parse_name_status(&name_status) {
-        if entry.status.contains('D') && is_gate_defining(&entry.path) {
+        // Moving a Source gate loses the protected path even for R100.
+        // Copies retain their source. Preserve the existing GitHub diff policy.
+        let deleted = if entry.status.starts_with('R') {
+            entry
+                .orig_path
+                .as_deref()
+                .filter(|p| p.starts_with(".source/"))
+        } else if entry.status.contains('D') && is_gate_defining(&entry.path) {
+            Some(entry.path.as_str())
+        } else {
+            None
+        };
+        if let Some(path) = deleted {
             violations.push(AgViolation::new(
                 AgRuleId::AgGate001,
-                &entry.path,
+                path,
                 "gate-defining file deleted on the base..HEAD diff",
             ));
         }
@@ -256,6 +268,7 @@ pub fn check(
 
 fn is_gate_defining(path: &str) -> bool {
     path == "quality-profile.yaml"
+        || path.starts_with(".source/")
         || (path.starts_with(".github/workflows/") && path.ends_with(".yml"))
 }
 
