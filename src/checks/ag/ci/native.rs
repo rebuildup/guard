@@ -22,6 +22,7 @@ pub(crate) fn check(snapshot: &IndexSnapshot, cwd: &Path, out: &mut AuditOutcome
     }
     for e in &snapshot.entries {
         if (e.path.starts_with(".source/workflows/") && !matches!(e.path.as_str(), VERIFY | FREEZE))
+            || e.path == ".source/.modules"
             || e.path.starts_with(".source/.modules/")
         {
             out.push_diagnostic(
@@ -92,6 +93,28 @@ struct Binding {
     hash: String,
 }
 
+// Derived struct deserializers also accept positional arrays. Require a map
+// at each struct boundary, retaining serde's duplicate-field rejection.
+struct Object<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Source lock object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
 // Reject duplicate keys as well as extra imports instead of keeping the last.
 fn single_import<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(String, Binding), D::Error> {
     struct One;
@@ -105,22 +128,22 @@ fn single_import<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(String, Bin
             mut map: M,
         ) -> Result<Self::Value, M::Error> {
             use serde::de::Error;
-            let pair = map
+            let (key, Object(item)) = map
                 .next_entry()?
                 .ok_or_else(|| M::Error::custom("empty imports"))?;
             if map.next_key::<String>()?.is_some() {
                 return Err(M::Error::custom("extra imports"));
             }
-            Ok(pair)
+            Ok((key, item))
         }
     }
     de.deserialize_map(One)
 }
 fn valid_lock(text: &str, pins: &[String]) -> bool {
-    let Ok(Lock {
+    let Ok(Object(Lock {
         version: 1,
         imports: (key, item),
-    }) = serde_json::from_str(text)
+    })) = serde_json::from_str(text)
     else {
         return false;
     };
@@ -160,6 +183,26 @@ mod tests {
             "hash":"sha256:7dddeb9b4936c37ed85277c78a13f8e514e6974d6390e440641af28b99a1107b"
         }}
     }"#;
+
+    #[test]
+    fn object_shapes_and_unique_lock_fields_are_required() {
+        let mut lock: serde_json::Value = serde_json::from_str(BINDING).unwrap();
+        let pins = [format!("rebuildup/native-steps-375@{SHA}")];
+        assert!(valid_lock(BINDING, &pins));
+        let positional = serde_json::json!([1, lock["imports"]]);
+        assert!(!valid_lock(&positional.to_string(), &pins));
+        let item = &mut lock["imports"][&pins[0]];
+        *item = serde_json::json!([item["commit"], item["tree"], item["hash"]]);
+        assert!(!valid_lock(&lock.to_string(), &pins));
+        let duplicate =
+            BINDING.replace("\"commit\":", &format!("\"commit\":\"{SHA}\",\"commit\":"));
+        assert!(!valid_lock(&duplicate, &pins));
+        let imports =
+            serde_json::from_str::<serde_json::Value>(BINDING).unwrap()["imports"].to_string();
+        let pair = &imports[1..imports.len() - 1];
+        let repeated = format!(r#"{{"version":1,"imports":{{{pair},{pair}}}}}"#);
+        assert!(!valid_lock(&repeated, &pins));
+    }
 
     #[test]
     fn rejects_false_green_and_wrong_sha() {
@@ -224,6 +267,21 @@ mod tests {
         fs::write(root.join(VERIFY), "export default dynamic()").unwrap();
         let clean = audit();
         assert!(clean.diagnostics.is_empty() && clean.violations.is_empty());
+        for mode in ["100644", "120000", "160000"] {
+            let mut snapshot = load_snapshot(&root).unwrap();
+            let mut entry = snapshot.entries[0].clone();
+            entry.path = ".source/.modules".into();
+            entry.mode = mode.into();
+            snapshot.entries.push(entry);
+            let mut out = AuditOutcome::empty();
+            check(&snapshot, &root, &mut out);
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.required && d.rule_id == "AG-CI-004"),
+                "{mode}"
+            );
+        }
         git(&["add", VERIFY]);
         assert!(
             audit()
